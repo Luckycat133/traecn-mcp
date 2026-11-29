@@ -1,5 +1,21 @@
 # TraeCN 真实 DOM 发现（v0.4.0 起点）
 
+## Trae CN 3.4.25 on macOS
+
+On 2026-11-29 the existing local profile exposed app version `3.4.25`,
+engine `1.107.1`, and the `/solo/solo-lite.html` Agent renderer. Structural
+inspection found the composer, send button, new-task control, and chat panel.
+The profile was signed out: preflight returned `ready:false`,
+`canDelegate:false`, and `login_required`. No model request was submitted.
+This version remains unverified; structural visibility does not establish
+conversation identity, model selection, or completed task execution.
+
+The initial disconnected status incorrectly inherited the verified legacy
+workbench adapter from the engine string alone. Status now carries the
+discovered window identity through the shared environment detector. It reports
+degraded compatibility for an unprobed Agent or unavailable target metadata;
+a connected product probe remains the authoritative adapter selection.
+
 ## Trae CN 3.4.15 on macOS
 
 On 2026-11-06 the normal restart of the signed-in desktop profile exposed

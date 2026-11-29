@@ -37,7 +37,6 @@ const {
   detectTraeEnvironment,
   isKnownStandaloneAgentVersion,
   mergeAdapterConfig,
-  parseTraeVersion,
   selectTraeAdapter
 } = require('../trae-adapters');
 
@@ -1982,13 +1981,16 @@ class Gateway {
     let cdpVersion = null;
     let cdpReachable = false;
     let surface = null;
+    let target = null;
 
     try {
       const endpoint = await resolveCDPEndpoint();
       cdpVersion = endpoint.version;
       cdpReachable = true;
       try {
-        surface = describeCDPSurface(await fetchCDPTargets(endpoint.host, endpoint.port));
+        const targets = await fetchCDPTargets(endpoint.host, endpoint.port);
+        surface = describeCDPSurface(targets);
+        target = targets.find(item => item.id === surface.targetId) || null;
       } catch (e) {
         // The targets endpoint is optional metadata; we still report
         // cdpReachable=true based on /json/version succeeding. Log so an
@@ -2005,13 +2007,10 @@ class Gateway {
 
     let activeAdapter = this.traeAdapter;
     if (!activeAdapter && cdpVersion) {
-      activeAdapter = this.selectTraeAdapter({
-        product: 'Trae CN',
-        traeVersion: parseTraeVersion(cdpVersion),
-        platform: process.platform,
-        mode: null,
-        versionSource: parseTraeVersion(cdpVersion) ? 'cdp' : 'unknown'
-      });
+      // CDP reports the engine version, not the standalone Agent app version.
+      // Preserve target identity even before a product probe is available.
+      const environment = await this.detectTraeEnvironment({ cdpVersion, target });
+      activeAdapter = this.selectTraeAdapter(environment);
     }
 
     const taskStoreDurability = this.taskQueueService.getPersistenceHealth();
