@@ -52,6 +52,14 @@ npm run lint
 npm test
 ```
 
+The locked development dependencies include the independent MCP client used by
+conformance tests. `test-exclude` 8 still requests vulnerable glob/minimatch
+versions, so `package.json` scopes patched-version overrides to that dependency.
+Remove these overrides when its upstream ranges include the fixes. When changing
+them, compare synchronous/asynchronous coverage file selection and negated patterns,
+then run `npm run verify` and `npm audit`; do not narrow the instrumented source
+set or lower thresholds to make an upgrade pass. Runtime dependencies are separate.
+
 Use mock mode for gateway work that should not require TraeCN:
 
 ```sh

@@ -24,6 +24,9 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ### Fixed
 
+- Update the independent MCP test client and ESLint to patched versions. Scope
+  temporary glob/minimatch overrides to the coverage tool's `test-exclude`
+  dependency while its upstream ranges still select vulnerable versions.
 - Preserve completion requirements when constructing `TaskOrchestrator` without
   custom normalizers; include normalized requirements in task identity so a
   retry cannot silently substitute different completion criteria.
