@@ -121,13 +121,18 @@ const docs = [
 ].join('\n');
 assert.ok(!docs.includes('batch.runTasks'), 'JS SDK batch.runTasks must not be documented as an MCP tool');
 
+assert.strictEqual(packageJson.scripts.test, 'node scripts/run-tests.js');
+const testList = spawnSync(process.execPath, ['scripts/run-tests.js', '--list'], { cwd: repoRoot, encoding: 'utf8' });
+assert.strictEqual(testList.status, 0, testList.stderr || testList.stdout);
+const discoveredTests = new Set(testList.stdout.trim().split(/\r?\n/));
+
 for (const testFile of [
   'skills/traecn-mcp/scripts/start-mcp.test.js',
   'skills/traecn-mcp/scripts/setup-mcp.test.js',
   'skills/traecn-mcp/scripts/mcp-stdio-smoke.test.js',
   'skills/traecn-mcp/scripts/skill-contract.test.js'
 ]) {
-  assert.ok(packageJson.scripts.test.includes(testFile), `${testFile} must run in npm test`);
+  assert.ok(discoveredTests.has(testFile), `${testFile} must run in npm test`);
 }
 
 const stdioSmoke = spawnSync('npm', ['run', 'test:mcp-stdio-smoke', '--silent'], {

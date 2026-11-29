@@ -2,6 +2,7 @@
 'use strict';
 
 const crypto = require('crypto');
+const { sha256File: sha256, updateHashFromFile } = require('./lib/file-checksum');
 const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
@@ -39,12 +40,6 @@ function run(command, args, options = {}) {
   return { available: true, stdout: result.stdout.trim() };
 }
 
-function sha256(filePath) {
-  const hash = crypto.createHash('sha256');
-  hash.update(fs.readFileSync(filePath));
-  return hash.digest('hex');
-}
-
 function artifact(filePath) {
   return {
     path: path.relative(repoRoot, filePath),
@@ -66,7 +61,7 @@ function treeSha256(rootPath) {
       } else if (entry.isFile()) {
         hash.update(childRelative.split(path.sep).join('/'));
         hash.update('\0');
-        hash.update(fs.readFileSync(childPath));
+        updateHashFromFile(hash, childPath);
         hash.update('\0');
       }
     }

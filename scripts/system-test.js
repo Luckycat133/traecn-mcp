@@ -16,6 +16,10 @@ process.env.TRAECN_TASK_EVENT_PERSISTENCE_PATH = path.join(dataRoot, 'events.jso
 process.env.TRAECN_TASK_HISTORY_PERSISTENCE_PATH = path.join(dataRoot, 'history.json');
 process.env.TRAECN_AUDIT_LOG_DIR = path.join(dataRoot, 'audit');
 
+// The system fixture models a gateway with no desktop attached.
+require('node:test').mock.method(require('../src/cdp/discovery'), 'resolveCDPEndpoint', async () => {
+  throw new Error('No desktop in system fixture');
+});
 const { startGateway } = require('../src/http/gateway');
 
 function request(port, method, path, body = null, headers = {}) {
@@ -49,7 +53,7 @@ function request(port, method, path, body = null, headers = {}) {
     req.on('error', reject);
     req.on('timeout', () => {
       req.destroy();
-      reject(new Error('request timeout'));
+      reject(new Error(`request timeout: ${method} ${path}`));
     });
     if (payload) req.write(payload);
     req.end();
@@ -67,6 +71,7 @@ function request(port, method, path, body = null, headers = {}) {
     const status = await request(port, 'GET', '/api/status');
     assert.strictEqual(status.status, 200);
     assert.strictEqual(status.data.mockBridge, true);
+    assert.strictEqual(status.data.cdpReachable, false);
     assert.strictEqual(status.headers['x-content-type-options'], 'nosniff');
 
     const capabilities = await request(port, 'GET', '/api/capabilities');

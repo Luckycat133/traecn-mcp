@@ -31,6 +31,17 @@ try {
   );
   assert.strictEqual(fs.existsSync(path.join(localSkill, 'agents/openai.yaml')), true);
 
+  if (process.platform !== 'win32') {
+    const setup = path.join(localSkill, 'scripts/setup-mcp.js');
+    const originalMode = fs.statSync(setup).mode & 0o777;
+    fs.chmodSync(setup, originalMode ^ 0o100);
+    assert.deepStrictEqual(synchronizeLocalSkill({ destinationRoot: localSkill, check: true }), [
+      { path: 'scripts/setup-mcp.js', reason: 'executable-bit-differs' }
+    ]);
+    assert.deepStrictEqual(synchronizeLocalSkill({ destinationRoot: localSkill }), []);
+    assert.strictEqual(fs.statSync(setup).mode & 0o777, originalMode);
+  }
+
   fs.appendFileSync(path.join(localSkill, 'SKILL.md'), '\nlocal drift\n');
   fs.unlinkSync(path.join(localSkill, 'references/mcp-tool-contracts.json'));
   fs.writeFileSync(path.join(localSkill, 'obsolete.md'), 'stale resource\n');

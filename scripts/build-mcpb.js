@@ -10,7 +10,7 @@
  * host/port, an optional bearer token, and an optional client ID.
  */
 
-const crypto = require('crypto');
+const { sha256File } = require('./lib/file-checksum');
 const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
@@ -134,10 +134,6 @@ function sortedStagedFiles(stagingRoot) {
   }
   visit(stagingRoot);
   return files;
-}
-
-function sha256File(filePath) {
-  return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
 }
 
 function buildMcpb({ outDir, revision, packageInfo, smitheryCompatible = false }) {

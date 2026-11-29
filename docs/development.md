@@ -189,7 +189,7 @@ normal release.
 
 The public MCP Skill source is `skills/traecn-mcp`. Its project-local
 `.codex/skills/traecn-mcp` copy is generated as a complete package, including
-UI metadata, references and helpers. After source changes, run
+UI metadata, references and helpers. This copy and the public mirror must work when installed independently of the checkout. Mirror checks compare the files, their contents and their Git executable bits. After source changes, run
 `npm run sync:skill-contracts` when MCP metadata changed, then
 `npm run sync:local-skill`. `verify:static` checks both generated surfaces
 without modifying them.

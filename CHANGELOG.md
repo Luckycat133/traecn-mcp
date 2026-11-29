@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ### Changed
 
+- OpenAPI operations reuse equivalent schemas. Release builders and verifiers hash files in bounded chunks.
+- The default test command discovers the 103 suites previously enumerated across two npm lifecycle scripts. Full verification runs the standard suite once under coverage. A custom coverage workload still runs alongside the standard suite. The clean-room install retains its dedicated command.
+- Runtime Skill mirror checks now detect changes to the executable bit on shipped helpers.
 - Shortened MCP discovery descriptions without changing tool contracts; moved
   conditional host setup and result-review details out of the public Skill entry.
 

@@ -159,7 +159,11 @@ assertArrayIncludesAll(cliSource, [
   '/api/preflight'
 ], 'CLI source');
 
-assert.ok(packageJson.scripts.test.includes('scripts/traecn-cli.test.js'), 'npm test must include CLI tests');
+assert.strictEqual(packageJson.scripts.test, 'node scripts/run-tests.js');
+const testFiles = execFileSync(process.execPath, ['scripts/run-tests.js', '--list'], {
+  cwd: root, encoding: 'utf8'
+}).trim().split(/\r?\n/);
+assert.ok(testFiles.includes('scripts/traecn-cli.test.js'), 'npm test must include CLI tests');
 assert.ok(packageJson.scripts['test:uat'].includes('coverage-audit'), 'test:uat must include coverage audit');
 assert.ok(packageJson.scripts['test:uat'].includes('contract:audit'), 'test:uat must include contract audit');
 assert.strictEqual(

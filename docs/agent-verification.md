@@ -5,7 +5,7 @@ Select evidence for the changed behavior. The maintainer reports PASS for `check
 ## Focused checks
 
 - Maintainer docs: frontmatter name/directory, relative references, IDE symlinks, active-name scan and changed-file scope.
-- Runtime Skill changes: `npm run check:local-skill` and the contract test at the actual runtime Skill path. At the reviewed remote baseline that path is `skills/traecnclaw-mcp/scripts/skill-contract.test.js`.
+- Runtime Skill changes: `npm run check:local-skill` and `node skills/traecn-mcp/scripts/skill-contract.test.js`. To check a standalone launcher using temporary fixture roots, run `node skills/traecn-mcp/scripts/start-mcp.test.js`.
 - Recovery changes: `node src/http/task-restart-retry.test.js`, `node src/http/task-store.test.js`, relevant `gateway-polling.test.js` / workflow tests and `node scripts/long-queue-proof.test.js`, with new targeted failpoints.
 - Context changes: project/unified-agent handler tests plus cross-entry workspace ownership tests.
 - MCP/schema changes: `npm run check:skill-contracts`, `npm run test:mcp-conformance`, `npm run test:mcp-stdio-smoke`.
