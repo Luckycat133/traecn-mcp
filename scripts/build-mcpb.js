@@ -10,7 +10,7 @@
  * host/port, an optional bearer token, and an optional client ID.
  */
 
-const crypto = require('crypto');
+const { sha256File } = require('./lib/file-checksum');
 const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
@@ -48,22 +48,22 @@ function run(command, args, options = {}) {
   return result.stdout;
 }
 
-function buildMcpbManifest({ version, description, keywords, includeToolSummaries = true }) {
+function buildMcpbManifest(
+  { version, description, keywords, includeToolSummaries = true },
+  published = publicPackageJson(require('../package.json'))
+) {
   const manifest = {
     manifest_version: '0.3',
     name: 'traecn-mcp',
-    display_name: require('../package.json').displayName,
+    display_name: published.displayName,
     version,
     description,
     author: { name: 'Luckycat133', url: 'https://github.com/Luckycat133' },
-    repository: {
-      type: 'git',
-      url: 'https://github.com/Luckycat133/traecn-mcp.git'
-    },
-    homepage: 'https://github.com/Luckycat133/traecn-mcp',
-    documentation: 'https://github.com/Luckycat133/traecn-mcp#readme',
-    support: 'https://github.com/Luckycat133/traecn-mcp/issues',
-    license: 'MIT',
+    repository: published.repository,
+    homepage: published.homepage,
+    documentation: `${published.homepage}#readme`,
+    support: published.bugs.url,
+    license: published.license,
     keywords,
     server: {
       type: 'node',
@@ -111,8 +111,8 @@ function buildMcpbManifest({ version, description, keywords, includeToolSummarie
       }
     },
     compatibility: {
-      platforms: ['darwin'],
-      runtimes: { node: '>=22' }
+      platforms: published.os,
+      runtimes: { node: published.engines.node }
     }
   };
   if (includeToolSummaries) {
@@ -136,15 +136,13 @@ function sortedStagedFiles(stagingRoot) {
   return files;
 }
 
-function sha256File(filePath) {
-  return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
-}
-
 function buildMcpb({ outDir, revision, packageInfo, smitheryCompatible = false }) {
   const workRoot = fs.mkdtempSync(path.join(require('os').tmpdir(), 'traecn-mcpb-'));
   const stagingRoot = path.join(workRoot, 'staging');
   const suffix = smitheryCompatible ? '-smithery' : '';
   const outPath = path.join(outDir, `traecn-mcp-${packageInfo.version}${suffix}.mcpb`);
+  let candidateDir;
+  let needsRecovery = false;
   try {
     fs.mkdirSync(stagingRoot, { recursive: true });
     fs.mkdirSync(outDir, { recursive: true });
@@ -167,9 +165,10 @@ function buildMcpb({ outDir, revision, packageInfo, smitheryCompatible = false }
     );
 
     run('npm', ['ci', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: stagingRoot });
+    const published = publicPackageJson(packageInfo);
     fs.writeFileSync(
       path.join(stagingRoot, 'package.json'),
-      `${JSON.stringify(publicPackageJson(packageInfo), null, 2)}\n`,
+      `${JSON.stringify(published, null, 2)}\n`,
       'utf8'
     );
     fs.writeFileSync(
@@ -187,7 +186,7 @@ function buildMcpb({ outDir, revision, packageInfo, smitheryCompatible = false }
       // preserves official MCPB 0.3 conformance; Smithery discovers the real
       // 20-tool contract from the running server after import.
       includeToolSummaries: !smitheryCompatible
-    });
+    }, published);
     fs.writeFileSync(path.join(stagingRoot, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
     assertNoSecrets(stagingRoot);
 
@@ -202,7 +201,6 @@ function buildMcpb({ outDir, revision, packageInfo, smitheryCompatible = false }
       }
     }
     pinMtimes(stagingRoot);
-    fs.rmSync(outPath, { force: true });
     // npm 11 removed the historical `npm exec --yes --package ... --` form.
     // `--call` works across the supported npm eras; quote each generated path
     // before npm invokes the pinned official CLI through the POSIX shell.
@@ -225,14 +223,20 @@ function buildMcpb({ outDir, revision, packageInfo, smitheryCompatible = false }
     fs.mkdirSync(normalizedRoot, { recursive: true });
     run('unzip', ['-q', officialPackPath, '-d', normalizedRoot]);
     pinMtimes(normalizedRoot);
-    run('zip', ['-X', '-q', outPath, ...sortedStagedFiles(normalizedRoot)], {
+    // One writer per output pair. The staging directory shares its filesystem
+    // with the destination, so each final rename replaces one complete file.
+    const pendingDir = path.resolve(outDir, `.${path.basename(outPath)}.pending`);
+    fs.mkdirSync(pendingDir);
+    candidateDir = pendingDir;
+    const candidate = path.join(candidateDir, path.basename(outPath));
+    run('zip', ['-X', '-q', candidate, ...sortedStagedFiles(normalizedRoot)], {
       cwd: normalizedRoot
     });
 
     const meta = {
       file: path.basename(outPath),
-      bytes: fs.statSync(outPath).size,
-      sha256: sha256File(outPath),
+      bytes: fs.statSync(candidate).size,
+      sha256: sha256File(candidate),
       version: packageInfo.version,
       contractVersion: MCP_CONTRACT_VERSION,
       toolCount: MCP_TOOL_NAMES.length,
@@ -240,13 +244,32 @@ function buildMcpb({ outDir, revision, packageInfo, smitheryCompatible = false }
       deterministicMtime: FIXED_MTIME.toISOString()
     };
     if (smitheryCompatible) meta.smitheryCompatible = true;
-    fs.writeFileSync(
-      path.join(outDir, `${path.basename(outPath)}.meta.json`),
-      `${JSON.stringify(meta, null, 2)}\n`,
-      'utf8'
-    );
+    const candidateMeta = `${candidate}.meta.json`;
+    fs.writeFileSync(candidateMeta, `${JSON.stringify(meta, null, 2)}\n`, 'utf8');
+
+    const previous = path.join(candidateDir, 'previous.mcpb');
+    let hadPrevious = true;
+    try {
+      fs.linkSync(outPath, previous);
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      hadPrevious = false;
+    }
+    fs.renameSync(candidate, outPath);
+    needsRecovery = true;
+    try {
+      fs.renameSync(candidateMeta, `${outPath}.meta.json`);
+    } catch (error) {
+      if (hadPrevious) fs.renameSync(previous, outPath);
+      else fs.unlinkSync(outPath);
+      needsRecovery = false;
+      throw error;
+    }
+    needsRecovery = false;
     return { outPath, meta };
   } finally {
+    // Preserve the backup and exclude more writers if rollback itself failed.
+    if (candidateDir && !needsRecovery) fs.rmSync(candidateDir, { recursive: true, force: true });
     fs.rmSync(workRoot, { recursive: true, force: true });
   }
 }

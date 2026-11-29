@@ -1,4 +1,4 @@
-# TRAECNclaw verification reference
+# TraeCN MCP verification reference
 
 Read for runtime, protocol, package or release work. Select evidence for the changed surface; metadata and mock results do not prove live desktop compatibility. Documentation-only edits do not require a live task.
 
@@ -6,6 +6,9 @@ Read for runtime, protocol, package or release work. Select evidence for the cha
 
 - `npm ci`: install the exact lockfile graph.
 - `npm run verify:static`: check versions, generated configuration, Skill contracts, and release scanning.
+- `npm run check:local-skill` and `node skills/traecn-mcp/scripts/skill-contract.test.js`: check the generated Skill copy and its runtime contract.
+- `node skills/traecn-mcp/scripts/start-mcp.test.js`: exercise the standalone launcher with temporary fixtures.
+- `node scripts/run-tests.js --list`: list the files the default test run discovers.
 - `node scripts/public-mirror.test.js`: verify generated public distribution files.
 - `npm run test:mcp-conformance`: test supported protocol eras with independent clients.
 - `npm run test:trae-adapters`: replay sanitized TraeCN fixtures.

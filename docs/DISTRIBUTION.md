@@ -1,6 +1,6 @@
-# TRAECNclaw Distribution
+# TraeCN MCP Distribution
 
-TRAECNclaw has one runtime and several independent publication surfaces. A
+TraeCN MCP has one runtime and several independent publication surfaces. A
 source version, tag, GitHub Release, npm package, Homebrew formula, MCPB bundle,
 Skill listing, and MCP directory entry are separate facts. Never call a release
 complete until each selected surface has been inspected and its generated
@@ -45,8 +45,8 @@ npm run pack:skill
 - `dist/traecn-mcp-<version>.mcpb`, validated with the pinned official
   MCPB CLI and normalized for byte-identical rebuilds;
 - `dist/traecnclaw-<version>.tgz`, whose internal npm identity is
-  `@luckycat133/traecnclaw` even though the canonical source package remains
-  private and unscoped;
+  `@luckycat133/traecnclaw` while the public source checkout uses
+  the unscoped, npm-private `traecn-mcp` package;
 - `dist/traecn-mcp-release.json`, recording source revision, dirty state,
   artifact size, SHA-256, package identity, and install hints.
 
@@ -157,6 +157,11 @@ npm run build:mcpb
 npm exec --package=@anthropic-ai/mcpb@2.1.2 \
   --call='mcpb validate dist/traecn-mcp-<version>.mcpb'
 ```
+
+The builder stages the archive and its SHA-256 sidecar together under the output
+directory. If a process is killed during publication and a `.<bundle>.pending`
+directory remains, confirm the writer has exited, then move that directory aside
+before retrying. Verify the completed archive against its sidecar before use.
 
 Install the exact bundle into a clean compatible desktop host and verify all 20
 tools before publishing it through Smithery Local. Smithery URL mode is not

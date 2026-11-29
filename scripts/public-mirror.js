@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 'use strict';
 
-const crypto = require('crypto');
+const { sha256File: sha256 } = require('./lib/file-checksum');
 const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
@@ -29,10 +29,6 @@ function listTree(rootPath) {
   return files;
 }
 
-function sha256(filePath) {
-  return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
-}
-
 function compareTrees(expectedRoot, actualRoot) {
   const expectedFiles = listTree(expectedRoot);
   const actualFiles = listTree(actualRoot);
@@ -45,6 +41,8 @@ function compareTrees(expectedRoot, actualRoot) {
       differences.push({ path: relativePath, reason: 'unexpected' });
     } else if (!fs.existsSync(actualPath)) {
       differences.push({ path: relativePath, reason: 'missing' });
+    } else if ((fs.statSync(expectedPath).mode & 0o100) !== (fs.statSync(actualPath).mode & 0o100)) {
+      differences.push({ path: relativePath, reason: 'executable-bit-differs' });
     } else if (sha256(expectedPath) !== sha256(actualPath)) {
       differences.push({ path: relativePath, reason: 'bytes-differ' });
     }
@@ -168,7 +166,10 @@ function buildPublicMirror({ mirrorRoot, sourceRevision }) {
 function verifyPublicMirror({ mirrorRoot, sourceRevision }) {
   assertRevision(sourceRevision);
   const violations = compareTrees(canonicalSkillRoot, path.join(mirrorRoot, mirrorSkillPath))
-    .map(detail => ({ rule: 'skill-byte-mismatch', ...detail }));
+    .map(detail => ({
+      rule: detail.reason === 'executable-bit-differs' ? 'skill-executable-mismatch' : 'skill-byte-mismatch',
+      ...detail
+    }));
   if (fs.existsSync(path.join(mirrorRoot, formerMirrorSkillPath))) {
     violations.push({ rule: 'obsolete-mirrored-skill', path: formerMirrorSkillPath });
   }

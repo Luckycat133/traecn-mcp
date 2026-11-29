@@ -110,4 +110,18 @@ assert.strictEqual(
   'MCPB package must be deterministic across rebuilds'
 );
 
+// A rejected rebuild must leave the previously verified bundle and its metadata intact.
+const bundlePath = path.join(repoRoot, mcpb.path);
+const metadataPath = bundlePath + '.meta.json';
+const previousMetadata = fs.readFileSync(metadataPath);
+const { buildMcpb } = require('./build-mcpb');
+const { sha256File } = require('./lib/file-checksum');
+assert.throws(() => buildMcpb({
+  outDir: path.dirname(bundlePath),
+  revision: manifest.sourceRevision,
+  packageInfo: { ...require('../package.json'), description: null },
+}), /npm exec.*validate.*failed/);
+assert.strictEqual(sha256File(bundlePath), mcpb.sha256);
+assert.deepStrictEqual(fs.readFileSync(metadataPath), previousMetadata);
+
 console.log('[package-skill.test.js] PASS');

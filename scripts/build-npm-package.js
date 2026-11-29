@@ -6,7 +6,7 @@
  * canonical private-source package publishable by accident.
  */
 
-const crypto = require('crypto');
+const { sha256File } = require('./lib/file-checksum');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -85,10 +85,6 @@ function publicReadme({ packageInfo, revision, template = fs.readFileSync(PUBLIC
     .replaceAll('{{SOURCE_REVISION}}', revision);
   if (rendered.includes('{{')) throw new Error('public README still contains template markers');
   return rendered;
-}
-
-function sha256File(filePath) {
-  return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
 }
 
 function buildNpmPackage({

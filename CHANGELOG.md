@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Changed
+
+- OpenAPI operations reuse equivalent schemas. Release builders and verifiers
+  share a streaming SHA-256 implementation.
+- The default test command discovers test files. Full verification runs the
+  standard suite once under coverage. The Verify workflow runs the clean-room
+  install as a separate step.
+- Runtime Skill copy checks now compare executable bits as well as file contents.
+- The MCPB builder prepares the bundle and checksum before replacing an existing
+  pair and detects concurrent writers targeting the same bundle.
+
 ## [0.7.1] - 2026-11-22
 
 ### Changed

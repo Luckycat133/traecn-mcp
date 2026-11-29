@@ -25,6 +25,94 @@ const completionChecksSchema = {
   }
 };
 
+function driverActionPath(operationId, summary, properties) {
+  return {
+    post: {
+      summary,
+      operationId,
+      security: [{ bearerAuth: [] }],
+      requestBody: {
+        required: true,
+        content: {
+          'application/json': { schema: { type: 'object', required: ['action'], properties } }
+        }
+      },
+      responses: {
+        '200': {
+          description: 'Action result',
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                properties: {
+                  ok: { type: 'boolean' },
+                  driver: { type: 'string' },
+                  action: { type: 'string' },
+                  result: {}
+                }
+              }
+            }
+          }
+        },
+        '400': { description: 'Missing or unknown action, or invalid JSON body' },
+        '500': { description: 'Driver invocation failed' }
+      }
+    }
+  };
+}
+
+function cleanupQueuePath(operationId) {
+  return {
+    post: {
+      summary: 'Find and optionally delete foreign queue-probe Solo conversations',
+      operationId,
+      security: [{ bearerAuth: [] }],
+      requestBody: {
+        required: false,
+        content: {
+          'application/json': {
+            schema: {
+              type: 'object',
+              properties: {
+                dryRun: { type: 'boolean', description: 'List matches without deleting them' },
+                execute: { type: 'boolean', description: 'Delete matched queue-probe conversations when true' },
+                maxPasses: { type: 'integer', minimum: 1, maximum: 20, description: 'Repeat list/stop/delete passes to catch queue-probe chats revealed after earlier deletions' },
+                settleMs: { type: 'integer', minimum: 0, maximum: 5000, description: 'Delay between cleanup passes' }
+              }
+            }
+          }
+        }
+      },
+      responses: {
+        '200': { description: 'Cleanup result' },
+        '501': { description: 'Current driver cannot delete Solo chats' }
+      }
+    }
+  };
+}
+
+function taskResultResponses() {
+  return {
+    '200': {
+      description: 'Task result',
+      content: {
+        'application/json': {
+          schema: {
+            type: 'object',
+            properties: {
+              text: { type: 'string' },
+              stable: { type: 'boolean' },
+              elapsedMs: { type: 'number' },
+              timedOut: { type: 'boolean' },
+              processText: { type: 'string' }
+            }
+          }
+        }
+      }
+    }
+  };
+}
+
 function generateOpenAPISpec() {
   const spec = {
     openapi: '3.0.3',
@@ -362,25 +450,7 @@ function generateOpenAPISpec() {
               }
             }
           },
-          responses: {
-            '200': {
-              description: 'Task result',
-              content: {
-                'application/json': {
-                  schema: {
-                    type: 'object',
-                    properties: {
-                      text: { type: 'string' },
-                      stable: { type: 'boolean' },
-                      elapsedMs: { type: 'number' },
-                      timedOut: { type: 'boolean' },
-                      processText: { type: 'string' }
-                    }
-                  }
-                }
-              }
-            }
-          }
+          responses: taskResultResponses()
         }
       },
       '/api/tasks/submit': {
@@ -523,25 +593,7 @@ function generateOpenAPISpec() {
               }
             }
           },
-          responses: {
-            '200': {
-              description: 'Task result',
-              content: {
-                'application/json': {
-                  schema: {
-                    type: 'object',
-                    properties: {
-                      text: { type: 'string' },
-                      stable: { type: 'boolean' },
-                      elapsedMs: { type: 'number' },
-                      timedOut: { type: 'boolean' },
-                      processText: { type: 'string' }
-                    }
-                  }
-                }
-              }
-            }
-          }
+          responses: taskResultResponses()
         }
       },
       '/api/delegate-async': {
@@ -723,60 +775,8 @@ function generateOpenAPISpec() {
           }
         }
       },
-      '/api/solo/chats/cleanup-foreign-queue': {
-        post: {
-          summary: 'Find and optionally delete foreign queue-probe Solo conversations',
-          operationId: 'cleanupForeignSoloQueue',
-          security: [{ bearerAuth: [] }],
-          requestBody: {
-            required: false,
-            content: {
-              'application/json': {
-                schema: {
-                  type: 'object',
-                  properties: {
-                    dryRun: { type: 'boolean', description: 'List matches without deleting them' },
-                    execute: { type: 'boolean', description: 'Delete matched queue-probe conversations when true' },
-                    maxPasses: { type: 'integer', minimum: 1, maximum: 20, description: 'Repeat list/stop/delete passes to catch queue-probe chats revealed after earlier deletions' },
-                    settleMs: { type: 'integer', minimum: 0, maximum: 5000, description: 'Delay between cleanup passes' }
-                  }
-                }
-              }
-            }
-          },
-          responses: {
-            '200': { description: 'Cleanup result' },
-            '501': { description: 'Current driver cannot delete Solo chats' }
-          }
-        }
-      },
-      '/api/solo/chats/cleanup_foreign_solo_queue': {
-        post: {
-          summary: 'Find and optionally delete foreign queue-probe Solo conversations',
-          operationId: 'cleanupForeignSoloQueueAlias',
-          security: [{ bearerAuth: [] }],
-          requestBody: {
-            required: false,
-            content: {
-              'application/json': {
-                schema: {
-                  type: 'object',
-                  properties: {
-                    dryRun: { type: 'boolean', description: 'List matches without deleting them' },
-                    execute: { type: 'boolean', description: 'Delete matched queue-probe conversations when true' },
-                    maxPasses: { type: 'integer', minimum: 1, maximum: 20, description: 'Repeat list/stop/delete passes to catch queue-probe chats revealed after earlier deletions' },
-                    settleMs: { type: 'integer', minimum: 0, maximum: 5000, description: 'Delay between cleanup passes' }
-                  }
-                }
-              }
-            }
-          },
-          responses: {
-            '200': { description: 'Cleanup result' },
-            '501': { description: 'Current driver cannot delete Solo chats' }
-          }
-        }
-      },
+      '/api/solo/chats/cleanup-foreign-queue': cleanupQueuePath('cleanupForeignSoloQueue'),
+      '/api/solo/chats/cleanup_foreign_solo_queue': cleanupQueuePath('cleanupForeignSoloQueueAlias'),
       '/api/solo/chats/submit': {
         post: {
           summary: 'Submit a task into a real Solo-mode conversation and track it for queued-result collection',
@@ -1989,437 +1989,122 @@ function generateOpenAPISpec() {
         }
       },
       // Driver endpoints — added 2026-06-21
-      '/api/editor': {
-        post: {
-          summary: 'Invoke an editor driver action',
-          operationId: 'invokeEditor',
-          security: [{ bearerAuth: [] }],
-          requestBody: {
-            required: true,
-            content: {
-              'application/json': {
-                schema: {
-                  type: 'object',
-                  required: ['action'],
-                  properties: {
-                    action: {
-                      type: 'string',
-                      description: 'Editor action name. One of: acceptAll, rejectAll, acceptNext, rejectNext, readApplyState, save, saveAll, saveAs, revertFile, revertAll, closeActive, closeAll, newFile, revealInExplorer, copyPathOfActive, reloadWindow, toggleSidebar, togglePanel, splitEditor, showCommands, undo, redo, formatDocument, formatSelection, commentLine, copyLinesDown, copyLinesUp, moveLinesDown, moveLinesUp, insertCursorAbove, insertCursorBelow, insertCursorAtEachMatchSelection, expandLineSelection, shrinkSelection, addSelectionToNextFindMatch, addSelectionToPreviousFindMatch, selectAll, triggerSuggest, showHover, gotoLine, revealDefinition, peekDefinition, showReferences, renameSymbol, findAllReferences, implementInterface, quickFix, refactor, fold, unfold, foldAll, unfoldAll, foldRecursively, unfoldRecursively, readActive, writeActive, listActive.'
-                    },
-                    value: { type: 'string', description: 'Used by writeActive to set the active editor buffer contents.' }
-                  }
-                }
-              }
-            }
+      '/api/editor': driverActionPath(
+        'invokeEditor', 'Invoke an editor driver action',
+        {
+          action: {
+            type: 'string',
+            description: 'Editor action name. One of: acceptAll, rejectAll, acceptNext, rejectNext, readApplyState, save, saveAll, saveAs, revertFile, revertAll, closeActive, closeAll, newFile, revealInExplorer, copyPathOfActive, reloadWindow, toggleSidebar, togglePanel, splitEditor, showCommands, undo, redo, formatDocument, formatSelection, commentLine, copyLinesDown, copyLinesUp, moveLinesDown, moveLinesUp, insertCursorAbove, insertCursorBelow, insertCursorAtEachMatchSelection, expandLineSelection, shrinkSelection, addSelectionToNextFindMatch, addSelectionToPreviousFindMatch, selectAll, triggerSuggest, showHover, gotoLine, revealDefinition, peekDefinition, showReferences, renameSymbol, findAllReferences, implementInterface, quickFix, refactor, fold, unfold, foldAll, unfoldAll, foldRecursively, unfoldRecursively, readActive, writeActive, listActive.'
           },
-          responses: {
-            '200': {
-              description: 'Action result',
-              content: {
-                'application/json': {
-                  schema: {
-                    type: 'object',
-                    properties: {
-                      ok: { type: 'boolean' },
-                      driver: { type: 'string' },
-                      action: { type: 'string' },
-                      result: {}
-                    }
-                  }
-                }
-              }
-            },
-            '400': { description: 'Missing or unknown action, or invalid JSON body' },
-            '500': { description: 'Driver invocation failed' }
-          }
+          value: { type: 'string', description: 'Used by writeActive to set the active editor buffer contents.' }
         }
-      },
-      '/api/file': {
-        post: {
-          summary: 'Invoke a file driver action',
-          operationId: 'invokeFile',
-          security: [{ bearerAuth: [] }],
-          requestBody: {
-            required: true,
-            content: {
-              'application/json': {
-                schema: {
-                  type: 'object',
-                  required: ['action'],
-                  properties: {
-                    action: {
-                      type: 'string',
-                      description: 'File action name. One of: closeActive, closeAll, closeOthers, newFile, revertFile, revealInExplorer, copyPath, save, saveAll, saveAs, openFileByPath, listOpenEditors, listExplorerVisible, readDisk, writeDisk, deleteDisk, mkdirDisk, listTreeDisk, renameDisk.'
-                    },
-                    filePath: { type: 'string', description: 'Used by openFileByPath, readDisk, writeDisk, deleteDisk.' },
-                    content: { type: 'string', description: 'Used by writeDisk.' },
-                    dirPath: { type: 'string', description: 'Used by mkdirDisk.' },
-                    rootPath: { type: 'string', description: 'Used by listTreeDisk.' },
-                    opts: { description: 'Options bag passed through to listTreeDisk.', oneOf: [{ type: 'object' }, { type: 'string' }] },
-                    oldPath: { type: 'string', description: 'Used by renameDisk.' },
-                    newPath: { type: 'string', description: 'Used by renameDisk.' }
-                  }
-                }
-              }
-            }
+      ),
+      '/api/file': driverActionPath(
+        'invokeFile', 'Invoke a file driver action',
+        {
+          action: {
+            type: 'string',
+            description: 'File action name. One of: closeActive, closeAll, closeOthers, newFile, revertFile, revealInExplorer, copyPath, save, saveAll, saveAs, openFileByPath, listOpenEditors, listExplorerVisible, readDisk, writeDisk, deleteDisk, mkdirDisk, listTreeDisk, renameDisk.'
           },
-          responses: {
-            '200': {
-              description: 'Action result',
-              content: {
-                'application/json': {
-                  schema: {
-                    type: 'object',
-                    properties: {
-                      ok: { type: 'boolean' },
-                      driver: { type: 'string' },
-                      action: { type: 'string' },
-                      result: {}
-                    }
-                  }
-                }
-              }
-            },
-            '400': { description: 'Missing or unknown action, or invalid JSON body' },
-            '500': { description: 'Driver invocation failed' }
-          }
+          filePath: { type: 'string', description: 'Used by openFileByPath, readDisk, writeDisk, deleteDisk.' },
+          content: { type: 'string', description: 'Used by writeDisk.' },
+          dirPath: { type: 'string', description: 'Used by mkdirDisk.' },
+          rootPath: { type: 'string', description: 'Used by listTreeDisk.' },
+          opts: { description: 'Options bag passed through to listTreeDisk.', oneOf: [{ type: 'object' }, { type: 'string' }] },
+          oldPath: { type: 'string', description: 'Used by renameDisk.' },
+          newPath: { type: 'string', description: 'Used by renameDisk.' }
         }
-      },
-      '/api/terminal': {
-        post: {
-          summary: 'Invoke a terminal driver action',
-          operationId: 'invokeTerminal',
-          security: [{ bearerAuth: [] }],
-          requestBody: {
-            required: true,
-            content: {
-              'application/json': {
-                schema: {
-                  type: 'object',
-                  required: ['action'],
-                  properties: {
-                    action: {
-                      type: 'string',
-                      description: 'Terminal action name. One of: toggleTerminal, newTerminal, killTerminal, clearTerminal, splitTerminal, focusTerminal, snapshot, tail, send, sendLine, sendKey, sendCtrlC, sendCtrlD, sendCtrlL, sendCtrlZ, selectTab.'
-                    },
-                    lines: { type: 'number', description: 'Used by tail to specify how many trailing lines to read.' },
-                    text: { type: 'string', description: 'Used by send and sendLine.' },
-                    key: { type: 'string', description: 'Used by sendKey.' },
-                    code: { type: 'string', description: 'Used by sendKey.' },
-                    wvk: { description: 'Used by sendKey.' },
-                    modifiers: { type: 'array', items: { type: 'string' }, description: 'Used by sendKey.' },
-                    title: { type: 'string', description: 'Used by selectTab.' }
-                  }
-                }
-              }
-            }
+      ),
+      '/api/terminal': driverActionPath(
+        'invokeTerminal', 'Invoke a terminal driver action',
+        {
+          action: {
+            type: 'string',
+            description: 'Terminal action name. One of: toggleTerminal, newTerminal, killTerminal, clearTerminal, splitTerminal, focusTerminal, snapshot, tail, send, sendLine, sendKey, sendCtrlC, sendCtrlD, sendCtrlL, sendCtrlZ, selectTab.'
           },
-          responses: {
-            '200': {
-              description: 'Action result',
-              content: {
-                'application/json': {
-                  schema: {
-                    type: 'object',
-                    properties: {
-                      ok: { type: 'boolean' },
-                      driver: { type: 'string' },
-                      action: { type: 'string' },
-                      result: {}
-                    }
-                  }
-                }
-              }
-            },
-            '400': { description: 'Missing or unknown action, or invalid JSON body' },
-            '500': { description: 'Driver invocation failed' }
-          }
+          lines: { type: 'number', description: 'Used by tail to specify how many trailing lines to read.' },
+          text: { type: 'string', description: 'Used by send and sendLine.' },
+          key: { type: 'string', description: 'Used by sendKey.' },
+          code: { type: 'string', description: 'Used by sendKey.' },
+          wvk: { description: 'Used by sendKey.' },
+          modifiers: { type: 'array', items: { type: 'string' }, description: 'Used by sendKey.' },
+          title: { type: 'string', description: 'Used by selectTab.' }
         }
-      },
-      '/api/git': {
-        post: {
-          summary: 'Invoke a git driver action',
-          operationId: 'invokeGit',
-          security: [{ bearerAuth: [] }],
-          requestBody: {
-            required: true,
-            content: {
-              'application/json': {
-                schema: {
-                  type: 'object',
-                  required: ['action'],
-                  properties: {
-                    action: {
-                      type: 'string',
-                      description: 'Git action name. One of: openSCM, focusSCM, refreshSCM, stageAll, unstageAll, commit, commitAmend, commitSignedOff, push, pull, sync, fetch, clone, init, checkout, branch, merge, rebase, stash, stashPop, stashApply, showOutput, showLog, diff, commitWithMessage, readStatus, readCurrentBranch, execGit.'
-                    },
-                    message: { type: 'string', description: 'Used by commitWithMessage.' },
-                    args: { type: 'array', items: { type: 'string' }, description: 'Used by execGit to pass arbitrary git CLI arguments.' },
-                    opts: { type: 'object', description: 'Options bag for execGit.' }
-                  }
-                }
-              }
-            }
+      ),
+      '/api/git': driverActionPath(
+        'invokeGit', 'Invoke a git driver action',
+        {
+          action: {
+            type: 'string',
+            description: 'Git action name. One of: openSCM, focusSCM, refreshSCM, stageAll, unstageAll, commit, commitAmend, commitSignedOff, push, pull, sync, fetch, clone, init, checkout, branch, merge, rebase, stash, stashPop, stashApply, showOutput, showLog, diff, commitWithMessage, readStatus, readCurrentBranch, execGit.'
           },
-          responses: {
-            '200': {
-              description: 'Action result',
-              content: {
-                'application/json': {
-                  schema: {
-                    type: 'object',
-                    properties: {
-                      ok: { type: 'boolean' },
-                      driver: { type: 'string' },
-                      action: { type: 'string' },
-                      result: {}
-                    }
-                  }
-                }
-              }
-            },
-            '400': { description: 'Missing or unknown action, or invalid JSON body' },
-            '500': { description: 'Driver invocation failed' }
-          }
+          message: { type: 'string', description: 'Used by commitWithMessage.' },
+          args: { type: 'array', items: { type: 'string' }, description: 'Used by execGit to pass arbitrary git CLI arguments.' },
+          opts: { type: 'object', description: 'Options bag for execGit.' }
         }
-      },
-      '/api/search': {
-        post: {
-          summary: 'Invoke a search driver action',
-          operationId: 'invokeSearch',
-          security: [{ bearerAuth: [] }],
-          requestBody: {
-            required: true,
-            content: {
-              'application/json': {
-                schema: {
-                  type: 'object',
-                  required: ['action'],
-                  properties: {
-                    action: {
-                      type: 'string',
-                      description: 'Search action name. One of: openSearch, findInFiles, closeSearch, toggleCaseSensitive, toggleWholeWord, toggleRegex, collapseAll, find, readResults.'
-                    },
-                    query: { type: 'string', description: 'Used by find to specify the search query.' },
-                    opts: { type: 'object', description: 'Search options for find (e.g. include/exclude globs, maxResults).' },
-                    maxResults: { type: 'number', description: 'Used by readResults to cap returned matches.' }
-                  }
-                }
-              }
-            }
+      ),
+      '/api/search': driverActionPath(
+        'invokeSearch', 'Invoke a search driver action',
+        {
+          action: {
+            type: 'string',
+            description: 'Search action name. One of: openSearch, findInFiles, closeSearch, toggleCaseSensitive, toggleWholeWord, toggleRegex, collapseAll, find, readResults.'
           },
-          responses: {
-            '200': {
-              description: 'Action result',
-              content: {
-                'application/json': {
-                  schema: {
-                    type: 'object',
-                    properties: {
-                      ok: { type: 'boolean' },
-                      driver: { type: 'string' },
-                      action: { type: 'string' },
-                      result: {}
-                    }
-                  }
-                }
-              }
-            },
-            '400': { description: 'Missing or unknown action, or invalid JSON body' },
-            '500': { description: 'Driver invocation failed' }
-          }
+          query: { type: 'string', description: 'Used by find to specify the search query.' },
+          opts: { type: 'object', description: 'Search options for find (e.g. include/exclude globs, maxResults).' },
+          maxResults: { type: 'number', description: 'Used by readResults to cap returned matches.' }
         }
-      },
-      '/api/diagnostics': {
-        post: {
-          summary: 'Invoke a diagnostics driver action',
-          operationId: 'invokeDiagnostics',
-          security: [{ bearerAuth: [] }],
-          requestBody: {
-            required: true,
-            content: {
-              'application/json': {
-                schema: {
-                  type: 'object',
-                  required: ['action'],
-                  properties: {
-                    action: {
-                      type: 'string',
-                      description: 'Diagnostics action name. One of: openProblems, focusProblems, nextProblem, prevProblem, nextInFiles, showErrors, readAll, readModelMarkers, count, hover.'
-                    },
-                    max: { type: 'number', description: 'Maximum number of problems or markers to return for readAll/readModelMarkers.' },
-                    line: { type: 'number', description: 'Line coordinate for hover.' },
-                    column: { type: 'number', description: 'Column coordinate for hover.' }
-                  }
-                }
-              }
-            }
+      ),
+      '/api/diagnostics': driverActionPath(
+        'invokeDiagnostics', 'Invoke a diagnostics driver action',
+        {
+          action: {
+            type: 'string',
+            description: 'Diagnostics action name. One of: openProblems, focusProblems, nextProblem, prevProblem, nextInFiles, showErrors, readAll, readModelMarkers, count, hover.'
           },
-          responses: {
-            '200': {
-              description: 'Action result',
-              content: {
-                'application/json': {
-                  schema: {
-                    type: 'object',
-                    properties: {
-                      ok: { type: 'boolean' },
-                      driver: { type: 'string' },
-                      action: { type: 'string' },
-                      result: {}
-                    }
-                  }
-                }
-              }
-            },
-            '400': { description: 'Missing or unknown action, or invalid JSON body' },
-            '500': { description: 'Driver invocation failed' }
-          }
+          max: { type: 'number', description: 'Maximum number of problems or markers to return for readAll/readModelMarkers.' },
+          line: { type: 'number', description: 'Line coordinate for hover.' },
+          column: { type: 'number', description: 'Column coordinate for hover.' }
         }
-      },
-      '/api/snapshot': {
-        post: {
-          summary: 'Invoke a snapshot driver action',
-          operationId: 'invokeSnapshot',
-          security: [{ bearerAuth: [] }],
-          requestBody: {
-            required: true,
-            content: {
-              'application/json': {
-                schema: {
-                  type: 'object',
-                  required: ['action'],
-                  properties: {
-                    action: {
-                      type: 'string',
-                      description: 'Snapshot action name. One of: dom, text, layout, pageHash, screenshot, screenshotElement.'
-                    },
-                    selector: { type: 'string', description: 'CSS selector for dom/text/screenshotElement.' },
-                    opts: { type: 'object', description: 'Layout options for layout (e.g. include/exclude, regions).' },
-                    targetPath: { type: 'string', description: 'Filesystem path for screenshot/screenshotElement output.' }
-                  }
-                }
-              }
-            }
+      ),
+      '/api/snapshot': driverActionPath(
+        'invokeSnapshot', 'Invoke a snapshot driver action',
+        {
+          action: {
+            type: 'string',
+            description: 'Snapshot action name. One of: dom, text, layout, pageHash, screenshot, screenshotElement.'
           },
-          responses: {
-            '200': {
-              description: 'Action result',
-              content: {
-                'application/json': {
-                  schema: {
-                    type: 'object',
-                    properties: {
-                      ok: { type: 'boolean' },
-                      driver: { type: 'string' },
-                      action: { type: 'string' },
-                      result: {}
-                    }
-                  }
-                }
-              }
-            },
-            '400': { description: 'Missing or unknown action, or invalid JSON body' },
-            '500': { description: 'Driver invocation failed' }
-          }
+          selector: { type: 'string', description: 'CSS selector for dom/text/screenshotElement.' },
+          opts: { type: 'object', description: 'Layout options for layout (e.g. include/exclude, regions).' },
+          targetPath: { type: 'string', description: 'Filesystem path for screenshot/screenshotElement output.' }
         }
-      },
-      '/api/extension': {
-        post: {
-          summary: 'Invoke an extension driver action',
-          operationId: 'invokeExtension',
-          security: [{ bearerAuth: [] }],
-          requestBody: {
-            required: true,
-            content: {
-              'application/json': {
-                schema: {
-                  type: 'object',
-                  required: ['action'],
-                  properties: {
-                    action: {
-                      type: 'string',
-                      description: 'Extension action name. One of: openExtensions, focusExtensions, openMarketplace, install, uninstall, enable, enableAll, enableAllWorkspace, disable, disableAll, disableAllWorkspace, showInstalled, showEnabled, showDisabled, showOutdated, updateAll, searchMarketplace, readVisible, listViaCLI, installViaCLI, uninstallViaCLI.'
-                    },
-                    query: { type: 'string', description: 'Search query for searchMarketplace.' },
-                    opts: { description: 'Options bag for searchMarketplace/listViaCLI.', oneOf: [{ type: 'object' }, { type: 'string' }] },
-                    max: { type: 'number', description: 'Maximum results returned by readVisible.' },
-                    extensionId: { type: 'string', description: 'Extension identifier for installViaCLI/uninstallViaCLI.' },
-                    version: { type: 'string', description: 'Extension version for installViaCLI.' }
-                  }
-                }
-              }
-            }
+      ),
+      '/api/extension': driverActionPath(
+        'invokeExtension', 'Invoke an extension driver action',
+        {
+          action: {
+            type: 'string',
+            description: 'Extension action name. One of: openExtensions, focusExtensions, openMarketplace, install, uninstall, enable, enableAll, enableAllWorkspace, disable, disableAll, disableAllWorkspace, showInstalled, showEnabled, showDisabled, showOutdated, updateAll, searchMarketplace, readVisible, listViaCLI, installViaCLI, uninstallViaCLI.'
           },
-          responses: {
-            '200': {
-              description: 'Action result',
-              content: {
-                'application/json': {
-                  schema: {
-                    type: 'object',
-                    properties: {
-                      ok: { type: 'boolean' },
-                      driver: { type: 'string' },
-                      action: { type: 'string' },
-                      result: {}
-                    }
-                  }
-                }
-              }
-            },
-            '400': { description: 'Missing or unknown action, or invalid JSON body' },
-            '500': { description: 'Driver invocation failed' }
-          }
+          query: { type: 'string', description: 'Search query for searchMarketplace.' },
+          opts: { description: 'Options bag for searchMarketplace/listViaCLI.', oneOf: [{ type: 'object' }, { type: 'string' }] },
+          max: { type: 'number', description: 'Maximum results returned by readVisible.' },
+          extensionId: { type: 'string', description: 'Extension identifier for installViaCLI/uninstallViaCLI.' },
+          version: { type: 'string', description: 'Extension version for installViaCLI.' }
         }
-      },
-      '/api/command': {
-        post: {
-          summary: 'Invoke a command palette action',
-          operationId: 'invokeCommand',
-          security: [{ bearerAuth: [] }],
-          requestBody: {
-            required: true,
-            content: {
-              'application/json': {
-                schema: {
-                  type: 'object',
-                  required: ['action'],
-                  properties: {
-                    action: {
-                      type: 'string',
-                      description: 'Command action name. One of: open, close, run, runSequence.'
-                    },
-                    commandId: { type: 'string', description: 'Command identifier used by run.' },
-                    commandIds: { type: 'array', items: { type: 'string' }, description: 'Ordered list of command identifiers used by runSequence.' },
-                    opts: { type: 'object', description: 'Options bag for run.' }
-                  }
-                }
-              }
-            }
+      ),
+      '/api/command': driverActionPath(
+        'invokeCommand', 'Invoke a command palette action',
+        {
+          action: {
+            type: 'string',
+            description: 'Command action name. One of: open, close, run, runSequence.'
           },
-          responses: {
-            '200': {
-              description: 'Action result',
-              content: {
-                'application/json': {
-                  schema: {
-                    type: 'object',
-                    properties: {
-                      ok: { type: 'boolean' },
-                      driver: { type: 'string' },
-                      action: { type: 'string' },
-                      result: {}
-                    }
-                  }
-                }
-              }
-            },
-            '400': { description: 'Missing or unknown action, or invalid JSON body' },
-            '500': { description: 'Driver invocation failed' }
-          }
+          commandId: { type: 'string', description: 'Command identifier used by run.' },
+          commandIds: { type: 'array', items: { type: 'string' }, description: 'Ordered list of command identifiers used by runSequence.' },
+          opts: { type: 'object', description: 'Options bag for run.' }
         }
-      }
+      )
     },
     components: {
       securitySchemes: {

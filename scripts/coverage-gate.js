@@ -60,6 +60,10 @@ const TEST_COMMAND = (process.env.TRAECN_COVERAGE_TEST_CMD
 ).split(' ');
 
 function runTests() {
+  // A custom coverage workload may exercise only part of the repository.
+  if (process.argv.includes('--full-suite') && process.env.TRAECN_COVERAGE_TEST_CMD) {
+    execFileSync('npm', ['test'], { stdio: 'inherit', cwd: root });
+  }
   const c8Bin = path.join(root, 'node_modules', '.bin', 'c8');
   const args = [
     '--reporter=json',

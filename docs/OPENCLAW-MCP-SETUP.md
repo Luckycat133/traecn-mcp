@@ -41,26 +41,12 @@ npm run setup:mcp -- --output ./traecn-mcp.json
 Merge the resulting `mcpServers.traecn` entry into the host configuration and
 restart or reconnect the host. A standalone Skill installation can run
 `node scripts/setup-mcp.js`; setup fails before writing when it cannot locate a
-matching repository server, installed `traecnclaw` package, or
-`traecn-mcp` executable.
+matching server.
 
-The generated entry uses the skill launcher:
-
-```json
-{
-  "mcpServers": {
-    "traecn": {
-      "command": "node",
-      "args": ["/absolute/path/to/TRAECNclaw/skills/traecn-mcp/scripts/start-mcp.js"],
-      "env": {
-        "TRAECN_GATEWAY_HOST": "127.0.0.1",
-        "TRAECN_GATEWAY_PORT": "8788",
-        "TRAECN_GATEWAY_TOKEN": ""
-      }
-    }
-  }
-}
-```
+Setup renders the [client configuration template](../skills/traecn-mcp/assets/mcp-client-config.json)
+with the absolute path to this installation's `scripts/start-mcp.js`. The
+[Skill setup guide](../skills/traecn-mcp/SKILL.md) describes the supported
+runtime packages and executable lookup.
 
 The MCP surface contains focused work, context, conversation, question, and
 approval and UI-backed settings tools. See

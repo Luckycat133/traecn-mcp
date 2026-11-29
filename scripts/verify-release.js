@@ -1,16 +1,12 @@
 #!/usr/bin/env node
 'use strict';
 
-const crypto = require('crypto');
+const { sha256File: sha256 } = require('./lib/file-checksum');
 const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
 
 const DEFAULT_REPO_ROOT = path.resolve(__dirname, '..');
-
-function sha256(filePath) {
-  return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
-}
 
 function gitRevision(repoRoot) {
   const result = spawnSync('git', ['rev-parse', 'HEAD'], {

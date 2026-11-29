@@ -35,8 +35,8 @@ function write(relative, contents, mode) {
 }
 
 try {
-  for (const dir of ['bin', 'scripts', 'dist', '.release']) mkdirSync(path.join(fixture, dir));
-  for (const file of ['verify-release.js', 'build-npm-package.js', 'package-security.js']) {
+  for (const dir of ['bin', 'scripts/lib', 'dist', '.release']) mkdirSync(path.join(fixture, dir), { recursive: true });
+  for (const file of ['verify-release.js', 'build-npm-package.js', 'package-security.js', 'lib/file-checksum.js']) {
     cpSync(path.join(__dirname, file), path.join(fixture, 'scripts', file));
   }
   write('package.json', JSON.stringify({ version: '0.7.1' }));
@@ -110,7 +110,8 @@ esac
     assert.match(refused.stderr, /Release launch refused:/);
   }
   assert.throws(() => readFileSync(path.join(fixture, 'writes')), /ENOENT/);
-  assert.equal(run('artifacts').status, 0);
+  const artifacts = run('artifacts');
+  assert.equal(artifacts.status, 0, artifacts.stderr);
   const raced = run('publish', { TEST_REF_RACE: 'yes' });
   assert.notEqual(raced.status, 0);
   assert.throws(() => readFileSync(path.join(fixture, 'writes')), /ENOENT/);
