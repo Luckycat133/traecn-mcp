@@ -20,6 +20,15 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 - The active queue, history, and event stores share the same durable snapshot
   writer. The npm runtime and MCPB bundle omit the source-only release builder.
 
+## [0.7.3] - 2026-11-29
+
+### Fixed
+
+- Before a CDP connection is established, status now selects compatibility from
+  the discovered window type as well as the engine version. Standalone Agent
+  windows and unavailable target lists no longer inherit verified workbench
+  capabilities from Electron metadata. Product-probed adapters remain authoritative.
+
 ## [0.7.2] - 2026-11-29
 
 ### Fixed
