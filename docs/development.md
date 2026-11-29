@@ -16,6 +16,11 @@ TRAECNclaw is split into maintained components with explicit ownership:
 - `src/skill`: programmatic JavaScript and TypeScript-facing automation APIs.
 - `integrations/openclaw-traecn-plugin`: OpenClaw tool and slash command registration.
 
+`src/http/completion-checks.js` owns completion requirement normalization and
+presence rules used by the gateway, task orchestrator, and CLI. Its validation
+reads workspace files; it does not change task state or decide retries. Custom
+orchestrator normalizers remain injectable, with the shared rules as defaults.
+
 The production path is `MCP/CLI/web/OpenClaw -> HTTP gateway -> CDP WebSocket -> TraeCN DOM`.
 The MCP Skill is the primary Agent entry point. The Web Control Console is the
 single human control surface, with diagnostics in Advanced; `traecnclaw` handles
