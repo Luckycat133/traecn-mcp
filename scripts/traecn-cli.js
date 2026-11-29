@@ -11,6 +11,7 @@ const {
   isTerminalTaskStatus
 } = require('../src/client/traecnapi-client');
 const { DEFAULT_HOST, DEFAULT_PORT, resolveGatewayToken } = require('./lib/cli-config');
+const { hasCompletionChecks } = require('../src/http/completion-checks');
 
 const COLORS = {
   reset: '\x1b[0m',
@@ -259,11 +260,6 @@ function addRequiredTextCheck(completionChecks, spec) {
   const includes = spec.slice(separator + 1);
   if (!Array.isArray(completionChecks.requiredText)) completionChecks.requiredText = [];
   completionChecks.requiredText.push({ filePath, includes });
-}
-
-function hasCompletionChecks(completionChecks) {
-  return (Array.isArray(completionChecks.requiredFiles) && completionChecks.requiredFiles.length > 0)
-    || (Array.isArray(completionChecks.requiredText) && completionChecks.requiredText.length > 0);
 }
 
 function parsePositiveMs(raw, fallback, { allowZero = false } = {}) {

@@ -7,6 +7,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { URL } = require('url');
 const packageInfo = require('../../package.json');
+const { normalizeCompletionChecks, hasCompletionChecks, validateCompletionChecks } = require('./completion-checks');
 const { discoverTarget, connectToTarget, resolveCDPEndpoint, fetchCDPTargets, describeCDPSurface } = require('../cdp/discovery');
 const { DomDriver, getConfig } = require('../cdp/dom-driver');
 const { NATIVE_TURN_OWNERSHIP } = require('../cdp/dom-handlers/response-collection');
@@ -180,8 +181,6 @@ class Gateway {
       taskQueueService: this.taskQueueService,
       getDriverConfig: () => this.driver?.config || {},
       normalizeFollowupTasks: items => this._normalizeFollowupTasks(items),
-      normalizeCompletionChecks: input => this._normalizeCompletionChecks(input),
-      hasCompletionChecks: checks => this._hasCompletionChecks(checks),
       normalizeFallbackModels: (items, autoModelFallback) => this._normalizeFallbackModels(items, autoModelFallback),
       modelProbeIntervalMs: value => this._modelProbeIntervalMs(value),
       normalizeAutoApproveDialog: value => this._normalizeAutoApproveDialog(value),
@@ -420,7 +419,7 @@ class Gateway {
           return { task: item, reviewRequired: true };
         }
         if (!item || typeof item !== 'object' || typeof item.task !== 'string') return null;
-        const completionChecks = this._normalizeCompletionChecks(item.completionChecks || item);
+        const completionChecks = normalizeCompletionChecks(item.completionChecks || item);
         const normalized = {
           task: item.task,
           reviewRequired: item.reviewRequired !== false,
@@ -429,7 +428,7 @@ class Gateway {
         };
         const autoApproveDialog = this._normalizeAutoApproveDialog(item.autoApproveDialog);
         if (autoApproveDialog !== null) normalized.autoApproveDialog = autoApproveDialog;
-        if (this._hasCompletionChecks(completionChecks)) normalized.completionChecks = completionChecks;
+        if (hasCompletionChecks(completionChecks)) normalized.completionChecks = completionChecks;
         return normalized;
       })
       .filter(item => item && item.task && item.task.length <= 100000)
@@ -441,64 +440,6 @@ class Gateway {
     if (value === false || value === null || value === undefined || value === '') return null;
     if (typeof value === 'string') return value.trim() || null;
     return null;
-  }
-
-  _normalizeCompletionChecks(input = {}) {
-    const source = input && typeof input === 'object' ? input : {};
-    const checks = source.completionChecks && typeof source.completionChecks === 'object'
-      ? source.completionChecks
-      : source;
-    const requiredFiles = Array.isArray(checks.requiredFiles)
-      ? checks.requiredFiles.filter(filePath => typeof filePath === 'string' && filePath.trim()).map(filePath => filePath.trim()).slice(0, 50)
-      : [];
-    const requiredText = Array.isArray(checks.requiredText)
-      ? checks.requiredText.map(item => {
-        if (!item || typeof item !== 'object' || typeof item.filePath !== 'string') return null;
-        const includes = Array.isArray(item.includes) ? item.includes : [item.includes];
-        const normalizedIncludes = includes.filter(value => typeof value === 'string' && value.length > 0).slice(0, 20);
-        if (!item.filePath.trim() || normalizedIncludes.length === 0) return null;
-        return { filePath: item.filePath.trim(), includes: normalizedIncludes };
-      }).filter(Boolean).slice(0, 50)
-      : [];
-    return { requiredFiles, requiredText };
-  }
-
-  _hasCompletionChecks(checks) {
-    return !!checks
-      && ((Array.isArray(checks.requiredFiles) && checks.requiredFiles.length > 0)
-        || (Array.isArray(checks.requiredText) && checks.requiredText.length > 0));
-  }
-
-  _resolveCompletionCheckPath(task, filePath) {
-    if (path.isAbsolute(filePath)) return path.normalize(filePath);
-    return path.resolve(task.projectPath || process.cwd(), filePath);
-  }
-
-  _validateCompletionChecks(task) {
-    const checks = task?.completionChecks;
-    if (!this._hasCompletionChecks(checks)) return { ok: true, missingFiles: [], missingText: [] };
-    const missingFiles = [];
-    const missingText = [];
-
-    for (const filePath of checks.requiredFiles || []) {
-      const resolved = this._resolveCompletionCheckPath(task, filePath);
-      if (!fs.existsSync(resolved)) missingFiles.push(filePath);
-    }
-
-    for (const check of checks.requiredText || []) {
-      const resolved = this._resolveCompletionCheckPath(task, check.filePath);
-      let content = '';
-      try {
-        content = fs.readFileSync(resolved, 'utf8');
-      } catch {
-        missingText.push({ filePath: check.filePath, includes: check.includes });
-        continue;
-      }
-      const absent = check.includes.filter(value => !content.includes(value));
-      if (absent.length > 0) missingText.push({ filePath: check.filePath, includes: absent });
-    }
-
-    return { ok: missingFiles.length === 0 && missingText.length === 0, missingFiles, missingText };
   }
 
   async _assertProjectWorkspace(projectPath) {
@@ -3510,7 +3451,7 @@ class Gateway {
       });
     } else if (task.reviewRequired || (task.followupTasks && task.followupTasks.length > 0)) {
       if (this._isReviewableTaskResult(result, task)) {
-        const validation = this._validateCompletionChecks(task);
+        const validation = validateCompletionChecks(task);
         if (!validation.ok) {
           if (await this._retryBackgroundTaskAfterCompletionCheckFailure(taskId, task, result, validation)) return;
           await this._finalizeBackgroundTask(taskId, task, 'error', {
@@ -3537,7 +3478,7 @@ class Gateway {
         });
       }
     } else if (this._isSuccessfulTaskResult(result, task)) {
-      const validation = this._validateCompletionChecks(task);
+      const validation = validateCompletionChecks(task);
       if (!validation.ok) {
         if (await this._retryBackgroundTaskAfterCompletionCheckFailure(taskId, task, result, validation)) return;
         await this._finalizeBackgroundTask(taskId, task, 'error', {

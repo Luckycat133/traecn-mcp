@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('crypto');
+const completionChecksPolicy = require('./completion-checks');
 const { isGenericQueueProbeTask, withoutTaskTrace } = require('../shared/utils');
 const { TraeCNAutomationError } = require('../cdp/errors');
 
@@ -12,9 +13,9 @@ const { TraeCNAutomationError } = require('../cdp/errors');
  *
  *   validate -> create history identity -> build candidate -> persist -> mirror
  *
- * All normalisation and persistence dependencies are injected so the same
- * transaction can be exercised without a live browser or process-global
- * state.
+ * Normalisation remains overridable; completion requirements use the shared
+ * policy by default. Persistence is injected so the transaction can be
+ * exercised without a live browser or process-global state.
  */
 class TaskOrchestrator {
   constructor({
@@ -23,8 +24,8 @@ class TaskOrchestrator {
     taskQueueService,
     getDriverConfig = () => ({}),
     normalizeFollowupTasks = (items) => (Array.isArray(items) ? items : []),
-    normalizeCompletionChecks = () => ({ requiredFiles: [], requiredText: [] }),
-    hasCompletionChecks = (checks) => Boolean(checks),
+    normalizeCompletionChecks = completionChecksPolicy.normalizeCompletionChecks,
+    hasCompletionChecks = completionChecksPolicy.hasCompletionChecks,
     normalizeFallbackModels = (items) => (Array.isArray(items) ? items : []),
     modelProbeIntervalMs = (value) => Number(value) || 60000,
     normalizeAutoApproveDialog = (value) => value || null,

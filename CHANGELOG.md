@@ -20,6 +20,20 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 - The active queue, history, and event stores share the same durable snapshot
   writer. The npm runtime and MCPB bundle omit the source-only release builder.
 
+## [0.7.2] - 2026-11-29
+
+### Fixed
+
+- Preserve completion requirements when constructing `TaskOrchestrator` without
+  custom normalizers; include normalized requirements in task identity so a
+  retry cannot silently substitute different completion criteria.
+
+### Changed
+
+- Share completion requirement normalization and presence checks across task
+  acceptance, workflow follow-ups, and CLI input. Workspace file validation is
+  isolated from gateway lifecycle; retry and finalization remain gateway-owned.
+
 ## [0.7.1] - 2026-11-22
 
 ### Changed
