@@ -6,7 +6,27 @@ function getHistogramBuckets() {
   return [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000];
 }
 
-class Counter {
+function metricHeader(name, help, type) {
+  return [`# HELP ${name} ${help}`, `# TYPE ${name} ${type}`];
+}
+
+function renderSamples(lines, name, values) {
+  for (const [key, value] of values) {
+    const labels = key === '_total' ? '' : `{${key}}`;
+    lines.push(`${name}${labels} ${value}`);
+  }
+}
+
+function labelKey(names, labels) {
+  if (names.length === 0) return '_total';
+  const parts = [];
+  for (const name of names) {
+    parts.push(`${name}="${labels[name] || 'unknown'}"`);
+  }
+  return parts.join(',');
+}
+
+class ScalarMetric {
   constructor(name, help, labels = []) {
     this.name = name;
     this.help = help;
@@ -14,13 +34,15 @@ class Counter {
     this.values = new Map();
   }
 
-  inc(labels = {}) {
-    const key = this._labelKey(labels);
-    const current = this.values.get(key) || 0;
-    this.values.set(key, current + 1);
+  _labelKey(labels) {
+    return labelKey(this.labels, labels);
   }
 
-  incBy(value, labels = {}) {
+  inc(labels = {}) {
+    this._add(1, labels);
+  }
+
+  _add(value, labels) {
     const key = this._labelKey(labels);
     const current = this.values.get(key) || 0;
     this.values.set(key, current + value);
@@ -42,47 +64,26 @@ class Counter {
     this.values.clear();
   }
 
-  _labelKey(labels) {
-    if (this.labels.length === 0) return '_total';
-    const parts = [];
-    for (const label of this.labels) {
-      parts.push(`${label}="${labels[label] || 'unknown'}"`);
-    }
-    return parts.join(',');
-  }
-
-  toPrometheus() {
-    const lines = [];
-    lines.push(`# HELP ${this.name} ${this.help}`);
-    lines.push(`# TYPE ${this.name} counter`);
-    for (const [key, value] of this.values) {
-      if (key === '_total') {
-        lines.push(`${this.name} ${value}`);
-      } else {
-        lines.push(`${this.name}{${key}} ${value}`);
-      }
-    }
+  _render(type) {
+    const lines = metricHeader(this.name, this.help, type);
+    renderSamples(lines, this.name, this.values);
     return lines.join('\n');
   }
 }
 
-class Gauge {
-  constructor(name, help, labels = []) {
-    this.name = name;
-    this.help = help;
-    this.labels = labels;
-    this.values = new Map();
+class Counter extends ScalarMetric {
+  incBy(value, labels = {}) {
+    this._add(value, labels);
   }
 
+  toPrometheus() {
+    return this._render('counter');
+  }
+}
+
+class Gauge extends ScalarMetric {
   set(value, labels = {}) {
-    const key = this._labelKey(labels);
-    this.values.set(key, value);
-  }
-
-  inc(labels = {}) {
-    const key = this._labelKey(labels);
-    const current = this.values.get(key) || 0;
-    this.values.set(key, current + 1);
+    this.values.set(this._labelKey(labels), value);
   }
 
   dec(labels = {}) {
@@ -91,43 +92,8 @@ class Gauge {
     this.values.set(key, current - 1);
   }
 
-  get(labels = {}) {
-    return this.values.get(this._labelKey(labels)) || 0;
-  }
-
-  getAll() {
-    const result = {};
-    for (const [key, value] of this.values) {
-      result[key] = value;
-    }
-    return result;
-  }
-
-  reset() {
-    this.values.clear();
-  }
-
-  _labelKey(labels) {
-    if (this.labels.length === 0) return '_total';
-    const parts = [];
-    for (const label of this.labels) {
-      parts.push(`${label}="${labels[label] || 'unknown'}"`);
-    }
-    return parts.join(',');
-  }
-
   toPrometheus() {
-    const lines = [];
-    lines.push(`# HELP ${this.name} ${this.help}`);
-    lines.push(`# TYPE ${this.name} gauge`);
-    for (const [key, value] of this.values) {
-      if (key === '_total') {
-        lines.push(`${this.name} ${value}`);
-      } else {
-        lines.push(`${this.name}{${key}} ${value}`);
-      }
-    }
-    return lines.join('\n');
+    return this._render('gauge');
   }
 }
 
@@ -142,19 +108,24 @@ class Histogram {
     this.totalCounts = new Map();
   }
 
+  _labelKey(labels) {
+    return labelKey(this.labels, labels);
+  }
+
   observe(value, labels = {}) {
     const key = this._labelKey(labels);
 
-    if (!this.counts.has(key)) {
-      this.counts.set(key, new Map());
+    let bucketCounts = this.counts.get(key);
+    if (!bucketCounts) {
+      bucketCounts = new Map();
+      this.counts.set(key, bucketCounts);
       this.sums.set(key, 0);
       this.totalCounts.set(key, 0);
       for (const bucket of this.buckets) {
-        this.counts.get(key).set(bucket, 0);
+        bucketCounts.set(bucket, 0);
       }
     }
 
-    const bucketCounts = this.counts.get(key);
     for (const bucket of this.buckets) {
       if (value <= bucket) {
         bucketCounts.set(bucket, bucketCounts.get(bucket) + 1);
@@ -194,39 +165,21 @@ class Histogram {
     this.totalCounts.clear();
   }
 
-  _labelKey(labels) {
-    if (this.labels.length === 0) return '_total';
-    const parts = [];
-    for (const label of this.labels) {
-      parts.push(`${label}="${labels[label] || 'unknown'}"`);
-    }
-    return parts.join(',');
-  }
-
   toPrometheus() {
-    const lines = [];
-    lines.push(`# HELP ${this.name} ${this.help}`);
-    lines.push(`# TYPE ${this.name} histogram`);
+    const lines = metricHeader(this.name, this.help, 'histogram');
 
     for (const [key, bucketMap] of this.counts) {
+      const otherLabels = key === '_total' ? '' : `,${key}`;
       let lastCount = 0;
       for (const bucket of this.buckets) {
         lastCount = bucketMap.get(bucket) || 0;
-        lines.push(`${this.name}_bucket{le="${bucket}"${key !== '_total' ? ',' + key : ''}} ${lastCount}`);
+        lines.push(`${this.name}_bucket{le="${bucket}"${otherLabels}} ${lastCount}`);
       }
-      lines.push(`${this.name}_bucket{le="+Inf"${key !== '_total' ? ',' + key : ''}} ${lastCount}`);
+      lines.push(`${this.name}_bucket{le="+Inf"${otherLabels}} ${lastCount}`);
     }
 
-    for (const [key, sum] of this.sums) {
-      const labelPart = key === '_total' ? '' : `{${key}}`;
-      lines.push(`${this.name}_sum${labelPart} ${sum}`);
-    }
-
-    for (const [key, count] of this.totalCounts) {
-      const labelPart = key === '_total' ? '' : `{${key}}`;
-      lines.push(`${this.name}_count${labelPart} ${count}`);
-    }
-
+    renderSamples(lines, `${this.name}_sum`, this.sums);
+    renderSamples(lines, `${this.name}_count`, this.totalCounts);
     return lines.join('\n');
   }
 }
