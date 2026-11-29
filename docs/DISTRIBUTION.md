@@ -175,6 +175,11 @@ npm exec --package=@anthropic-ai/mcpb@2.1.2 \
   --call='mcpb validate dist/traecn-mcp-<version>.mcpb'
 ```
 
+The builder stages the archive and its SHA-256 sidecar together under the output
+directory. If a process is killed during publication and a `.<bundle>.pending`
+directory remains, confirm the writer has exited, then move that directory aside
+before retrying. Verify the completed archive against its sidecar before use.
+
 Install the exact bundle into a clean compatible desktop host and verify all 20
 tools before publishing it through Smithery Local. Smithery URL mode is not
 valid because TRAECNclaw does not expose a public Streamable HTTP service.
