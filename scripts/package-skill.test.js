@@ -32,6 +32,7 @@ for (const required of [
   'package/LICENSE',
   'package/scripts/gateway-service.js',
   'package/src/mcp/contract.js',
+  'package/src/shared/snapshot-store.js',
   'package/scripts/start-gateway.js'
 ]) {
   assert.ok(entries.includes(required), `${required} missing from server package`);
@@ -57,7 +58,8 @@ assert.doesNotMatch(publicReadme.stdout, /Luckycat133\/TRAECNclaw/);
 for (const excluded of [
   'package/docs/CHANNEL-LEDGER.md',
   'package/docs/DISTRIBUTION.md',
-  'package/docs/LAUNCH-KIT.md'
+  'package/docs/LAUNCH-KIT.md',
+  'package/scripts/package-skill.js'
 ]) {
   assert.ok(!entries.includes(excluded), `${excluded} must not ship in the public npm package`);
 }
@@ -69,7 +71,10 @@ const mcpbEntries = spawnSync('unzip', ['-Z1', path.join(repoRoot, mcpb.path)], 
   encoding: 'utf8'
 });
 assert.strictEqual(mcpbEntries.status, 0, mcpbEntries.stderr);
-assert.ok(mcpbEntries.stdout.trim().split('\n').includes('LICENSE'));
+const bundleFiles = mcpbEntries.stdout.trim().split('\n');
+assert.ok(bundleFiles.includes('LICENSE'));
+assert.ok(bundleFiles.includes('src/shared/snapshot-store.js'));
+assert.ok(!bundleFiles.includes('scripts/package-skill.js'));
 const mcpbPackageJson = spawnSync('unzip', [
   '-p',
   path.join(repoRoot, mcpb.path),

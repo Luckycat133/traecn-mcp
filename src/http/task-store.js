@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { SnapshotStore } = require('../shared/snapshot-store');
 const { getEnvWithFallback, isGenericQueueProbeTask, parsePositiveInt } = require('../shared/utils');
 const { runtimeDefault } = require('../config/runtime-schema');
 
@@ -33,7 +34,7 @@ function resolveTaskStorePath(configuredPath = '') {
   return path.join(os.homedir(), '.traecnclaw', 'active-queue.json');
 }
 
-class TaskStore {
+class TaskStore extends SnapshotStore {
   constructor({
     logger = console,
     persistencePath = null,
@@ -42,12 +43,11 @@ class TaskStore {
     terminalReplayTtlMs = DEFAULT_TERMINAL_REPLAY_TTL_MS,
     now = () => Date.now()
   } = {}) {
-    this.logger = logger;
+    super({ label: 'TaskStore', logger, onWritePhase });
     this.persistencePath = resolveTaskStorePath(persistencePath || '');
     this.isTerminalStatus = typeof isTerminalStatus === 'function'
       ? isTerminalStatus
       : () => Boolean(isTerminalStatus);
-    this.onWritePhase = typeof onWritePhase === 'function' ? onWritePhase : null;
     this.terminalReplayTtlMs = parsePositiveInt(terminalReplayTtlMs, DEFAULT_TERMINAL_REPLAY_TTL_MS);
     this.now = typeof now === 'function' ? now : () => Date.now();
     this.terminalReplays = new Map();
@@ -129,39 +129,16 @@ class TaskStore {
   writeTasks(tasks) {
     if (!this.persistencePath) return false;
     const primaryPath = this.persistencePath;
-    const tempPath = `${primaryPath}.tmp`;
-    const backupPath = `${primaryPath}.bak`;
-    const backupTempPath = `${backupPath}.tmp`;
-    const dirPath = path.dirname(primaryPath);
     const document = this._createDocument(Array.isArray(tasks) ? tasks : []);
     const serialized = `${JSON.stringify(document, null, 2)}\n`;
     let snapshotCommitted = false;
 
     try {
-      fs.mkdirSync(dirPath, { recursive: true });
+      fs.mkdirSync(path.dirname(primaryPath), { recursive: true });
       this._acquireLock();
-      this._removeIfExists(tempPath);
-      this._removeIfExists(backupTempPath);
-      this._writeDurableTemp(tempPath, serialized);
-
-      if (fs.existsSync(primaryPath)) {
-        const current = this._readCandidate(primaryPath);
-        if (current.ok) {
-          this._copyDurable(primaryPath, backupTempPath);
-          fs.renameSync(backupTempPath, backupPath);
-          this._fsyncDirectory(dirPath);
-          this._emitWritePhase('backup_committed');
-        } else {
-          this._quarantine(primaryPath, current.error);
-        }
-      }
-
-      fs.renameSync(tempPath, primaryPath);
-      snapshotCommitted = true;
-      this._emitWritePhase('primary_committed');
-      this._fsyncDirectory(dirPath);
-      this._emitWritePhase('directory_fsynced');
-      this._removeIfExists(backupTempPath);
+      this._commitSnapshot(primaryPath, serialized, () => {
+        snapshotCommitted = true;
+      });
       this.taskStoreWritable = true;
       this.lastSuccessfulPersistAt = new Date().toISOString();
       this.lastPersistError = null;
@@ -344,77 +321,6 @@ class TaskStore {
         this.terminalReplays.delete(key);
       }
     }
-  }
-
-  _writeDurableTemp(filePath, serialized) {
-    const bytes = Buffer.from(serialized, 'utf8');
-    let fd;
-    try {
-      fd = fs.openSync(filePath, 'w', 0o600);
-      this._emitWritePhase('temp_opened');
-      let offset = 0;
-      while (offset < bytes.length) {
-        offset += fs.writeSync(fd, bytes, offset, bytes.length - offset);
-      }
-      this._emitWritePhase('temp_written');
-      fs.fsyncSync(fd);
-      this._emitWritePhase('temp_fsynced');
-    } finally {
-      if (fd !== undefined) fs.closeSync(fd);
-    }
-  }
-
-  _copyDurable(sourcePath, destinationPath) {
-    fs.copyFileSync(sourcePath, destinationPath);
-    const fd = fs.openSync(destinationPath, 'r');
-    try {
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
-    }
-  }
-
-  _fsyncDirectory(dirPath) {
-    let fd;
-    try {
-      fd = fs.openSync(dirPath, 'r');
-      fs.fsyncSync(fd);
-    } catch (err) {
-      if (!['EINVAL', 'ENOTSUP', 'EPERM', 'EISDIR'].includes(err.code)) throw err;
-      this.logger.warn(`[TaskStore] Directory fsync unavailable: ${err.message}`);
-    } finally {
-      if (fd !== undefined) fs.closeSync(fd);
-    }
-  }
-
-  _quarantine(filePath, reason) {
-    if (!fs.existsSync(filePath)) return null;
-    let quarantinePath = `${filePath}.corrupt-${Date.now()}-${process.pid}`;
-    let suffix = 0;
-    while (fs.existsSync(quarantinePath)) {
-      suffix += 1;
-      quarantinePath = `${filePath}.corrupt-${Date.now()}-${process.pid}-${suffix}`;
-    }
-    try {
-      fs.renameSync(filePath, quarantinePath);
-      this.logger.error(`[TaskStore] Quarantined corrupt snapshot ${path.basename(filePath)}: ${reason}`);
-      return quarantinePath;
-    } catch (err) {
-      this.logger.error(`[TaskStore] Failed to quarantine ${path.basename(filePath)}: ${err.message}`);
-      return null;
-    }
-  }
-
-  _removeIfExists(filePath) {
-    try {
-      fs.unlinkSync(filePath);
-    } catch (err) {
-      if (err.code !== 'ENOENT') throw err;
-    }
-  }
-
-  _emitWritePhase(phase) {
-    if (this.onWritePhase) this.onWritePhase(phase);
   }
 
   _recordWriteFailure(error = {}, snapshotCommitted = false) {

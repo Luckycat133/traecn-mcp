@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 - Runtime Skill copy checks now compare executable bits as well as file contents.
 - The MCPB builder prepares the bundle and checksum before replacing an existing
   pair and detects concurrent writers targeting the same bundle.
+- The active queue, history, and event stores share the same durable snapshot
+  writer. The npm runtime and MCPB bundle omit the source-only release builder.
 
 ## [0.7.1] - 2026-11-22
 
