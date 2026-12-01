@@ -89,3 +89,5 @@ Run `npm run verify` for local, non-live validation. See the
 [distribution runbook](docs/DISTRIBUTION.md), and
 [channel ledger](docs/CHANNEL-LEDGER.md). For upgrades from 0.3.x, see the
 [migration guide](docs/MIGRATING-TO-0.5.md).
+
+0.7.4 maintenance updates the WebSocket runtime and locked subprocess dependencies; the 20-tool MCP contract is unchanged.

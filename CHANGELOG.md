@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## Unreleased
 
+## 0.7.4 - 2026-12-02
+
+- Update ws to 8.23.1 and locked cross-spawn to 7.1.2 for the current pong-buffer exhaustion and Windows batch-spawn advisories.
+
 - Share synchronous/asynchronous delegation request construction. Preserve route-specific targeting, queue options, auto-start policy and response unwrapping; no MCP tool contract changes.
 
 ## [Unreleased]

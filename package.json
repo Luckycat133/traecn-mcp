@@ -1,6 +1,6 @@
 {
   "name": "traecn-mcp",
-  "version": "0.7.3",
+  "version": "0.7.4",
   "mcpName": "io.github.Luckycat133/traecnclaw",
   "private": true,
   "displayName": "TraeCN MCP",
@@ -148,7 +148,7 @@
     "check:local-skill": "node scripts/public-mirror.js --check-local-skill"
   },
   "dependencies": {
-    "ws": "^8.21.1"
+    "ws": "^8.23.1"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
