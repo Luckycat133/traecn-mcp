@@ -36,6 +36,26 @@ function isTerminalTaskStatus(status) {
   return TERMINAL_TASK_STATUSES.includes(String(status || '').toLowerCase());
 }
 
+function delegationBody(task, options) {
+  const body = { task };
+  if (options.projectPath) body.projectPath = options.projectPath;
+  if (options.sessionId) body.sessionId = options.sessionId;
+  if (options.includeProcessText) body.includeProcessText = true;
+  if (options.waitForQueue !== undefined) body.waitForQueue = options.waitForQueue;
+  if (options.background === true) body.background = true;
+  if (options.forceBackground === true) body.forceBackground = true;
+  if (options.reviewRequired === true) body.reviewRequired = true;
+  if (options.autoContinue === true) body.autoContinue = true;
+  if (Array.isArray(options.followupTasks)) body.followupTasks = options.followupTasks;
+  if (options.completionChecks && typeof options.completionChecks === 'object') body.completionChecks = options.completionChecks;
+  if (options.autoApproveDialog !== undefined) body.autoApproveDialog = options.autoApproveDialog;
+  if (options.notifyUrl) body.notifyUrl = options.notifyUrl;
+  if (Array.isArray(options.fallbackModels)) body.fallbackModels = options.fallbackModels;
+  if (options.autoModelFallback === true) body.autoModelFallback = true;
+  if (options.modelProbeIntervalMs !== undefined) body.modelProbeIntervalMs = options.modelProbeIntervalMs;
+  return body;
+}
+
 class TraeCNApiClient {
   constructor(options = {}) {
     this.host = options.host || DEFAULT_HOST;
@@ -223,23 +243,8 @@ class TraeCNApiClient {
   }
 
   async delegate(task, options = {}) {
-    const body = { task };
-    if (options.projectPath) body.projectPath = options.projectPath;
-    if (options.sessionId) body.sessionId = options.sessionId;
+    const body = delegationBody(task, options);
     if (options.allowAutoStart) body.allowAutoStart = true;
-    if (options.includeProcessText) body.includeProcessText = true;
-    if (options.waitForQueue !== undefined) body.waitForQueue = options.waitForQueue;
-    if (options.background === true) body.background = true;
-    if (options.forceBackground === true) body.forceBackground = true;
-    if (options.reviewRequired === true) body.reviewRequired = true;
-    if (options.autoContinue === true) body.autoContinue = true;
-    if (Array.isArray(options.followupTasks)) body.followupTasks = options.followupTasks;
-    if (options.completionChecks && typeof options.completionChecks === 'object') body.completionChecks = options.completionChecks;
-    if (options.autoApproveDialog !== undefined) body.autoApproveDialog = options.autoApproveDialog;
-    if (options.notifyUrl) body.notifyUrl = options.notifyUrl;
-    if (Array.isArray(options.fallbackModels)) body.fallbackModels = options.fallbackModels;
-    if (options.autoModelFallback === true) body.autoModelFallback = true;
-    if (options.modelProbeIntervalMs !== undefined) body.modelProbeIntervalMs = options.modelProbeIntervalMs;
     // gateway wraps result in { status: 'done', text, ... };
     // unwrap the HTTP envelope for clean access by the caller
     const response = await this._request('POST', '/api/delegate', body);
@@ -247,30 +252,15 @@ class TraeCNApiClient {
   }
 
   async delegateAsync(task, options = {}) {
-    const body = { task };
-    if (options.projectPath) body.projectPath = options.projectPath;
-    if (options.sessionId) body.sessionId = options.sessionId;
+    const body = delegationBody(task, options);
     if (options.chatId) body.chatId = options.chatId;
     if (options.soloChat && typeof options.soloChat === 'object') body.soloChat = options.soloChat;
     if (Number.isInteger(options.soloChatIndex)) body.soloChatIndex = options.soloChatIndex;
     if (options.soloChatTitleIncludes) body.soloChatTitleIncludes = options.soloChatTitleIncludes;
     if (options.soloChatTextIncludes) body.soloChatTextIncludes = options.soloChatTextIncludes;
     if (options.newChat === false) body.newChat = false;
-    if (options.includeProcessText) body.includeProcessText = true;
-    if (options.waitForQueue !== undefined) body.waitForQueue = options.waitForQueue;
-    if (options.background === true) body.background = true;
-    if (options.forceBackground === true) body.forceBackground = true;
-    if (options.reviewRequired === true) body.reviewRequired = true;
-    if (options.autoContinue === true) body.autoContinue = true;
-    if (Array.isArray(options.followupTasks)) body.followupTasks = options.followupTasks;
-    if (options.completionChecks && typeof options.completionChecks === 'object') body.completionChecks = options.completionChecks;
-    if (options.autoApproveDialog !== undefined) body.autoApproveDialog = options.autoApproveDialog;
-    if (options.notifyUrl) body.notifyUrl = options.notifyUrl;
     if (options.maxQueueWaitMs !== undefined) body.maxQueueWaitMs = options.maxQueueWaitMs;
     if (options.queueMaxWaitMs !== undefined) body.queueMaxWaitMs = options.queueMaxWaitMs;
-    if (Array.isArray(options.fallbackModels)) body.fallbackModels = options.fallbackModels;
-    if (options.autoModelFallback === true) body.autoModelFallback = true;
-    if (options.modelProbeIntervalMs !== undefined) body.modelProbeIntervalMs = options.modelProbeIntervalMs;
     return this._request('POST', '/api/delegate-async', body);
   }
 
