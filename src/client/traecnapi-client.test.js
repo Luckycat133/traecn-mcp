@@ -519,6 +519,24 @@ test('TraeCNApiClient constructor accepts custom options', () => {
     } finally { Date.now = originalNow; }
   });
 
+  await asyncTest('explicit zero wait timeout takes precedence over the legacy alias', async () => {
+    const originalNow = Date.now;
+    try {
+      let now = 0;
+      let reads = 0;
+      Date.now = () => now;
+      const client = new TraeCNApiClient();
+      client.getTaskStatus = async () => {
+        now += 20;
+        return { status: 200, data: { status: ++reads === 1 ? 'running' : 'done' } };
+      };
+      const result = await client.waitForTask('unlimited', { timeoutMs: 0, waitTimeoutMs: 10, pollMs: 1 });
+      assert.strictEqual(result.wait.timedOut, false);
+      assert.strictEqual(result.wait.timeoutMs, 0);
+      assert.strictEqual(reads, 2);
+    } finally { Date.now = originalNow; }
+  });
+
   await asyncTest('review gate helpers use /api/trae/review-gate', async () => {
     const port = await createMockServer((req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/json' });
