@@ -278,7 +278,7 @@ class TraeCNApiClient {
 
     const pollMs = normalizeWaitMs(options.pollMs || options.pollIntervalMs, DEFAULT_TASK_POLL_MS);
     const timeoutMs = normalizeWaitMs(
-      options.timeoutMs || options.waitTimeoutMs,
+      options.timeoutMs ?? options.waitTimeoutMs,
       DEFAULT_TASK_WAIT_TIMEOUT_MS,
       { allowZero: true }
     );
