@@ -287,8 +287,18 @@ class TraeCNApiClient {
     const autoApproveDialog = options.autoApproveDialog || options.approveDialogAction || null;
     let attempts = 0;
     let lastSnapshot;
+    let lastStatus = 'unknown';
+    const expired = () => deadline && Date.now() >= deadline;
+    const timedOut = () => ({
+      taskId,
+      status: lastStatus,
+      wait: { terminal: false, timedOut: true, attempts,
+        elapsedMs: Date.now() - startedAt, pollMs, timeoutMs },
+      lastSnapshot
+    });
 
     while (true) {
+      if (attempts > 0 && expired()) return timedOut();
       attempts++;
       const response = await this.getTaskStatus(taskId);
       const data = response.data || {};
@@ -296,6 +306,8 @@ class TraeCNApiClient {
       const persistencePending = Boolean(data.statePersistencePending || data.cancelPersistencePending);
       const elapsedMs = Date.now() - startedAt;
       lastSnapshot = data;
+      lastStatus = status;
+      let approvedDialog = false;
 
       if (typeof options.onSnapshot === 'function') {
         await options.onSnapshot({
@@ -311,6 +323,7 @@ class TraeCNApiClient {
       }
 
       if (!persistencePending && status === 'approval_required' && autoApproveDialog) {
+        if (expired()) return timedOut();
         const dialogResponse = await this.dialogStatus();
         if (typeof options.onSnapshot === 'function') {
           await options.onSnapshot({
@@ -327,6 +340,7 @@ class TraeCNApiClient {
 
         const dialog = dialogResponse.data || {};
         if (dialog.hasDialog) {
+          if (expired()) return timedOut();
           const action = typeof autoApproveDialog === 'string' ? autoApproveDialog : 'auto';
           const approvalResponse = await this.approveDialog(action);
           if (typeof options.onSnapshot === 'function') {
@@ -342,12 +356,11 @@ class TraeCNApiClient {
               data: approvalResponse.data || {}
             });
           }
-          await sleep(Math.min(pollMs, 3000));
-          continue;
+          approvedDialog = true;
         }
       }
 
-      if (!persistencePending && isTerminalTaskStatus(status)) {
+      if (!approvedDialog && !persistencePending && isTerminalTaskStatus(status)) {
         return {
           ...data,
           taskId: data.taskId || taskId,
@@ -363,24 +376,10 @@ class TraeCNApiClient {
         };
       }
 
-      if (deadline && Date.now() >= deadline) {
-        return {
-          taskId,
-          status,
-          wait: {
-            terminal: false,
-            timedOut: true,
-            attempts,
-            elapsedMs: Date.now() - startedAt,
-            pollMs,
-            timeoutMs
-          },
-          lastSnapshot
-        };
-      }
-
-      const remainingMs = deadline ? Math.max(0, deadline - Date.now()) : pollMs;
-      await sleep(deadline ? Math.min(pollMs, remainingMs) : pollMs);
+      if (expired()) return timedOut();
+      const interval = approvedDialog ? Math.min(pollMs, 3000) : pollMs;
+      const remainingMs = deadline ? Math.max(0, deadline - Date.now()) : interval;
+      await sleep(Math.min(interval, remainingMs));
     }
   }
 

@@ -90,4 +90,6 @@ Run `npm run verify` for local, non-live validation. See the
 [channel ledger](docs/CHANNEL-LEDGER.md). For upgrades from 0.3.x, see the
 [migration guide](docs/MIGRATING-TO-0.5.md).
 
+0.7.5 stops new polling and dialog approval after the configured wait deadline; it does not cancel the underlying task.
+
 0.7.4 maintenance updates the WebSocket runtime and locked subprocess dependencies; the 20-tool MCP contract is unchanged.

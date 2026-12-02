@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## Unreleased
 
+## 0.7.5 - 2026-12-02
+
+- Share task-wait delay and timeout handling across ordinary polling and dialog approval. Stop new polling/approval after the observation deadline, including when a snapshot callback or dialog lookup consumes the remaining time. The underlying task remains recoverable.
+
 ## 0.7.4 - 2026-12-02
 
 - Update ws to 8.23.1 and locked cross-spawn to 7.1.2 for the current pong-buffer exhaustion and Windows batch-spawn advisories.
