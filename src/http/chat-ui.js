@@ -21,21 +21,21 @@ const WEB_CONSOLE_ASSETS = new Map([
   [
     '/assets/web-console/styles.css',
     {
-      file: 'styles.css',
+      files: ['styles.css'],
       contentType: 'text/css; charset=utf-8',
     },
   ],
   [
     '/assets/web-console/state.js',
     {
-      file: 'state.js',
+      files: ['state.js'],
       contentType: 'text/javascript; charset=utf-8',
     },
   ],
   [
     '/assets/web-console/app.js',
     {
-      file: 'app.js',
+      files: ['transport.js', 'views.js', 'dialogs.js', 'app.js'],
       contentType: 'text/javascript; charset=utf-8',
     },
   ],
@@ -52,8 +52,9 @@ function renderChatUI() {
 function getWebConsoleAsset(pathname) {
   const descriptor = WEB_CONSOLE_ASSETS.get(pathname);
   if (!descriptor) return null;
+  const files = descriptor.files || [descriptor.file];
   return {
-    body: readConsoleFile(descriptor.file),
+    body: files.map(readConsoleFile).join('\n'),
     contentType: descriptor.contentType,
   };
 }

@@ -174,6 +174,8 @@ async function _typeIntoAgentInput(client, label, text) {
   const focused = await _agentSettingControl(client, label, 'text', 'focus');
   if (focused !== true) return typeof focused === 'string' ? focused : `input not focused: ${label}`;
   let blurred;
+  let primaryError = null;
+  let blurError = null;
   try {
     if (text) await client.send('Input.insertText', { text });
     else {
@@ -186,9 +188,17 @@ async function _typeIntoAgentInput(client, label, text) {
       await client.send('Input.dispatchKeyEvent', { ...key, type: 'keyDown' });
       await client.send('Input.dispatchKeyEvent', { ...key, type: 'keyUp' });
     }
+  } catch (err) {
+    primaryError = err;
   } finally {
-    blurred = await _agentSettingControl(client, label, 'text', 'blur');
+    try {
+      blurred = await _agentSettingControl(client, label, 'text', 'blur');
+    } catch (err) {
+      blurError = err;
+    }
   }
+  if (primaryError) throw primaryError;
+  if (blurError) throw blurError;
   if (blurred !== true) return `input commit not confirmed: ${label}`;
   return `typed: ${text}`;
 }

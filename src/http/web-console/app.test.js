@@ -495,16 +495,34 @@ asyncTest('changing an uncertain instruction creates a distinct submission ident
 
 test('browser application source avoids executable HTML and persistent token writes', () => {
   const source = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
-  assert.doesNotMatch(source, /\.innerHTML\s*=/);
-  assert.doesNotMatch(source, /\.insertAdjacentHTML\s*\(/);
-  assert.doesNotMatch(source, /localStorage\?*\.setItem|localStorage\.setItem/);
-  assert.doesNotMatch(source, /[?&](?:token|auth|authorization)=/i);
+  const { getWebConsoleAsset } = require('../chat-ui');
+  const bundle = getWebConsoleAsset('/assets/web-console/app.js').body;
+  const moduleFiles = ['state.js', 'transport.js', 'views.js', 'dialogs.js', 'app.js'];
+  for (const fileName of moduleFiles) {
+    const modSource = fs.readFileSync(path.join(__dirname, fileName), 'utf8');
+    assert.doesNotMatch(modSource, /\.innerHTML\s*=/, fileName);
+    assert.doesNotMatch(modSource, /\.insertAdjacentHTML\s*\(/, fileName);
+    assert.doesNotMatch(modSource, /localStorage\?*\.setItem|localStorage\.setItem/, fileName);
+    assert.doesNotMatch(modSource, /[?&](?:token|auth|authorization)=/i, fileName);
+  }
+  assert.doesNotMatch(bundle, /\.innerHTML\s*=/);
+  assert.doesNotMatch(bundle, /\.insertAdjacentHTML\s*\(/);
+  assert.doesNotMatch(bundle, /localStorage\?*\.setItem|localStorage\.setItem/);
+  assert.doesNotMatch(bundle, /[?&](?:token|auth|authorization)=/i);
   assert.match(source, /sessionStorage/);
   assert.match(source, /Idempotency-Key/);
   assert.match(source, /interactionRequestId/);
   assert.match(source, /acknowledgeRisk/);
   assert.match(source, /document\.hidden/);
   assert.match(source, /querySelector\('dialog\[open\]'\)/);
+
+  const vm = require('vm');
+  const browserGlobal = { URL, AbortController, AbortSignal, TextEncoder, btoa };
+  browserGlobal.globalThis = browserGlobal;
+  vm.runInNewContext(getWebConsoleAsset('/assets/web-console/state.js').body, browserGlobal);
+  vm.runInNewContext(bundle, browserGlobal);
+  assert.strictEqual(typeof browserGlobal.TraecnConsoleApp?.ConsoleController, 'function');
+  assert.strictEqual(typeof browserGlobal.TraecnConsoleApp?.bootstrap, 'function');
 });
 
 asyncTest('a storage failure refreshes the same task without retrying its mutation', async () => {

@@ -5,22 +5,17 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog v1.1.0](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
-
-## 0.7.5 - 2026-12-02
-
-- Share task-wait delay and timeout handling across ordinary polling and dialog approval. Stop new polling/approval after the observation deadline, including when a snapshot callback or dialog lookup consumes the remaining time. The underlying task remains recoverable.
-
-## 0.7.4 - 2026-12-02
-
-- Update ws to 8.23.1 and locked cross-spawn to 7.1.2 for the current pong-buffer exhaustion and Windows batch-spawn advisories.
-
-- Share synchronous/asynchronous delegation request construction. Preserve route-specific targeting, queue options, auto-start policy and response unwrapping; no MCP tool contract changes.
-
 ## [Unreleased]
 
 ### Changed
 
+- Decomposed `src/http/gateway.js` into focused Solo conversation ownership,
+  CDP connection/mode/workspace lifecycle, background task state transitions,
+  background polling, surface/status HTTP handlers, and direct route-table
+  dispatch.
+- Split `src/http/openapi.js`, `src/cdp/settings-driver.js`, and
+  `src/http/web-console/app.js` into focused domain submodules while preserving
+  all 74 OpenAPI routes, fixed Web Control Console asset URLs, and strict CSP.
 - OpenAPI operations reuse equivalent schemas. Release builders and verifiers
   share a streaming SHA-256 implementation.
 - The default test command discovers test files. Full verification runs the
@@ -31,6 +26,40 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
   pair and detects concurrent writers targeting the same bundle.
 - The active queue, history, and event stores share the same durable snapshot
   writer. The npm runtime and MCPB bundle omit the source-only release builder.
+
+### Fixed
+
+- Preserved explicit `0` / `'0'` unlimited task and queue wait overrides while
+  preventing blank strings, booleans, or objects from coercing to `0` and
+  shadowing fallback wait limits.
+- Guaranteed task-lock release and preserved `sessionId`, `completionChecks`,
+  and queue-wait settings across synchronous delegation timeout and workflow
+  follow-up handoffs.
+- Prevented secondary settings restoration or dropdown/blur cleanup failures in
+  `finally` blocks from masking primary CDP or validation errors.
+
+## [0.7.5] - 2026-12-02
+
+### Fixed
+
+- Share task-wait delay and timeout handling across ordinary polling and dialog
+  approval, and preserve explicit zero (`timeoutMs: 0`) unlimited waits over
+  legacy aliases. Stop new polling/approval after a positive observation
+  deadline, including when a snapshot callback or dialog lookup consumes the
+  remaining time; the underlying task remains recoverable.
+
+## [0.7.4] - 2026-12-02
+
+### Changed
+
+- Share synchronous/asynchronous delegation request construction. Preserve
+  route-specific targeting, queue options, auto-start policy and response
+  unwrapping; no MCP tool contract changes.
+
+### Security
+
+- Update `ws` to `8.23.1` and locked `cross-spawn` to `7.1.2` for the current
+  pong-buffer exhaustion and Windows batch-spawn advisories.
 
 ## [0.7.3] - 2026-11-29
 

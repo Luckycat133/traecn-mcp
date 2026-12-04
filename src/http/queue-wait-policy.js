@@ -24,13 +24,37 @@ function isTerminalGatewayTaskStatus(status) {
 }
 
 /**
+ * Return true when `value` carries an explicit numeric or non-blank string
+ * wait setting (including `0` / `'0'`), excluding `undefined`, `null`,
+ * booleans, objects, and whitespace-only strings that `Number()` would
+ * otherwise coerce to `0`.
+ */
+function hasExplicitWaitValue(value) {
+  if (value === undefined || value === null) return false;
+  if (typeof value === 'boolean' || typeof value === 'object') return false;
+  if (typeof value === 'string') return value.trim().length > 0;
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+/**
+ * Return the first explicitly provided wait candidate (preserving `0` / `'0'`),
+ * skipping blank strings, booleans, objects, `null`, and `undefined`.
+ */
+function pickFirstWaitOption(...candidates) {
+  for (const candidate of candidates) {
+    if (hasExplicitWaitValue(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+/**
  * Normalize a polling/wait duration in milliseconds.
  * When `allowZero` is true, explicit `0` (or `'0'`) is preserved as `0` to
  * represent an unlimited wait (no client-side deadline).
  */
 function normalizeWaitDurationMs(value, fallback, { allowZero = false } = {}) {
-  if (value === undefined || value === null || value === '') return fallback;
-  const parsed = Number(value);
+  if (!hasExplicitWaitValue(value)) return fallback;
+  const parsed = typeof value === 'string' ? Number(value.trim()) : Number(value);
   if (!Number.isFinite(parsed)) return fallback;
   if (parsed === 0 && allowZero) return 0;
   return parsed > 0 ? parsed : fallback;
@@ -39,14 +63,20 @@ function normalizeWaitDurationMs(value, fallback, { allowZero = false } = {}) {
 /**
  * Compute initial `deadline` and `maxDeadline` for a queued background task.
  * Omitted or non-positive `maxQueueWaitMs` / `queueMaxWaitMs` keeps both
- * deadlines `null` (unlimited local queue wait).
+ * deadlines `null` (unlimited local queue wait), while blank strings fall
+ * through to alias/config defaults rather than coercing to `0`.
  */
 function resolveQueueWaitDeadlines(body = {}, driverConfig = {}, now = Date.now()) {
   const perTaskTimeoutMs =
     driverConfig?.queuePerTaskTimeoutMs || DEFAULT_QUEUE_PER_TASK_TIMEOUT_MS;
-  const explicitQueueMaxWaitMs = Number(
-    body?.maxQueueWaitMs ?? body?.queueMaxWaitMs ?? driverConfig?.queueMaxWaitMs
+  const rawCandidate = pickFirstWaitOption(
+    body?.maxQueueWaitMs,
+    body?.queueMaxWaitMs,
+    driverConfig?.queueMaxWaitMs
   );
+  const explicitQueueMaxWaitMs = hasExplicitWaitValue(rawCandidate)
+    ? Number(typeof rawCandidate === 'string' ? rawCandidate.trim() : rawCandidate)
+    : NaN;
   const queueMaxWaitMs =
     Number.isFinite(explicitQueueMaxWaitMs) && explicitQueueMaxWaitMs > 0
       ? explicitQueueMaxWaitMs
@@ -213,6 +243,8 @@ module.exports = {
   DEFAULT_QUEUE_PER_TASK_TIMEOUT_MS,
   TERMINAL_GATEWAY_TASK_STATUSES,
   isTerminalGatewayTaskStatus,
+  hasExplicitWaitValue,
+  pickFirstWaitOption,
   normalizeWaitDurationMs,
   resolveQueueWaitDeadlines,
   maybeExtendQueuedTaskDeadline,

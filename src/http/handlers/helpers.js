@@ -53,11 +53,25 @@ function requireDriverCapability(
 
 function withSettingsUiLock(ctx, restoreChat, action) {
   return ctx._withUiActionLock(async () => {
+    let result;
+    let primaryError = null;
+    let restoreError = null;
     try {
-      return await action();
+      result = await action();
+    } catch (err) {
+      primaryError = err;
     } finally {
-      if (restoreChat) await ctx.driver.settings.backToChat();
+      if (restoreChat) {
+        try {
+          await ctx.driver.settings.backToChat();
+        } catch (err) {
+          restoreError = err;
+        }
+      }
     }
+    if (primaryError) throw primaryError;
+    if (restoreError) throw restoreError;
+    return result;
   });
 }
 

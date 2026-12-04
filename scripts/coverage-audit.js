@@ -39,8 +39,6 @@ function gatewayLiteralRoutes() {
   for (const match of source.matchAll(/pathname === '([^']+)'/g)) {
     routes.add(match[1]);
   }
-  // Driver routes are dispatched via a `driverRoute = { name: '/api/<name>', ... }` table
-  // in gateway.js. Match `/api/<name>` literals inside that block so coverage tracks them.
   for (const match of source.matchAll(/'((?:\/api\/[a-z]+))'/g)) {
     routes.add(match[1]);
   }
@@ -206,20 +204,36 @@ assertArrayIncludesAll(files, [
   'src/skill/simple-api.d.ts',
   'src/client/command-set.js',
   'src/http/queue-wait-policy.js',
+  'src/http/gateway-http-guards.js',
+  'src/http/solo-ownership.js',
+  'src/http/task-finalizer.js',
+  'src/http/cdp-connection-manager.js',
+  'src/http/background-task-lifecycle.js',
+  'src/http/background-poller.js',
   'src/http/handlers/settings.js',
   'src/http/handlers/dialog.js',
   'src/http/handlers/preflight.js',
   'src/http/handlers/config.js',
+  'src/http/handlers/surface.js',
   'src/http/openapi/builders.js',
   'src/http/openapi/system-paths.js',
   'src/http/openapi/task-paths.js',
   'src/http/openapi/control-settings-paths.js',
   'src/http/openapi/driver-paths.js',
+  'src/http/web-console/transport.js',
+  'src/http/web-console/views.js',
+  'src/http/web-console/dialogs.js',
+  'src/http/web-console/app.js',
   'src/cdp/settings-handlers/common.js',
   'src/cdp/settings-handlers/agent-ui.js',
   'src/cdp/settings-handlers/navigation-content.js',
   'src/cdp/settings-handlers/controls.js'
 ], 'npm package');
+assert.strictEqual(
+  files.filter(file => file.endsWith('.test.js')).length,
+  0,
+  'npm package must not include unit test files'
+);
 
 console.log('[coverage-audit] PASS', JSON.stringify({
   routes: specPaths.length,
