@@ -204,7 +204,21 @@ assertArrayIncludesAll(files, [
   'src/shared/operation-confirmation.js',
   'src/skill/review.js',
   'src/skill/simple-api.d.ts',
-  'src/client/command-set.js'
+  'src/client/command-set.js',
+  'src/http/queue-wait-policy.js',
+  'src/http/handlers/settings.js',
+  'src/http/handlers/dialog.js',
+  'src/http/handlers/preflight.js',
+  'src/http/handlers/config.js',
+  'src/http/openapi/builders.js',
+  'src/http/openapi/system-paths.js',
+  'src/http/openapi/task-paths.js',
+  'src/http/openapi/control-settings-paths.js',
+  'src/http/openapi/driver-paths.js',
+  'src/cdp/settings-handlers/common.js',
+  'src/cdp/settings-handlers/agent-ui.js',
+  'src/cdp/settings-handlers/navigation-content.js',
+  'src/cdp/settings-handlers/controls.js'
 ], 'npm package');
 
 console.log('[coverage-audit] PASS', JSON.stringify({

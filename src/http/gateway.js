@@ -15,10 +15,10 @@ const { MockDriver } = require('../cdp/mock-driver');
 const { TraeCNAutomationError } = require('../cdp/errors');
 const { WEB_CONSOLE_CSP, getWebConsoleAsset, renderChatUI } = require('./chat-ui');
 const { generateOpenAPISpec } = require('./openapi');
-const { parsePositiveInt, sanitizeLog, isGenericQueueProbeTask, isLoopbackHost, withoutTaskTrace } = require('../shared/utils');
+const { sanitizeLog, isGenericQueueProbeTask, isLoopbackHost } = require('../shared/utils');
 const { errorToHttpStatus, errorToBody, safeErrorMessage } = require('./error-mapping');
-const { ConfigManager, DEFAULT_CONFIG } = require('../shared/config-manager');
-const { RUNTIME_ENV_SCHEMA, readRuntimeEnv } = require('../config/runtime-schema');
+const { ConfigManager } = require('../shared/config-manager');
+const { readRuntimeEnv } = require('../config/runtime-schema');
 const { CheckInDriver } = require('../cdp/check-in-driver');
 const { getGlobalStore } = require('../shared/task-history');
 const { TaskEventStore } = require('../shared/task-event-store');
@@ -61,16 +61,20 @@ const queueHandlers = require('./handlers/queue');
 const taskActionsHandlers = require('./handlers/task-actions');
 const batchHandlers = require('./handlers/batch');
 const projectHandlers = require('./handlers/project');
+const settingsHandlers = require('./handlers/settings');
+const dialogHandlers = require('./handlers/dialog');
+const preflightHandlers = require('./handlers/preflight');
+const configHandlers = require('./handlers/config');
 const driverDispatchHandlers = require('./handlers/driver-dispatch');
 const unifiedAgentHandlers = require('./handlers/unified-agent');
 const { CompletionSignal } = require('./completion-signal');
+const {
+  DEFAULT_QUEUE_FLICKER_GRACE_MS,
+  isTerminalGatewayTaskStatus
+} = require('./queue-wait-policy');
 
-// sanitizeLog is imported from ../shared/utils so audit-logger can share it.
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
-const DEFAULT_MODEL_PROBE_INTERVAL_MS = 60000;
 const HTTP_SHUTDOWN_GRACE_MS = 5000;
-
-const DEFAULT_QUEUE_FLICKER_GRACE_MS = 45000;
 
 class Gateway {
   constructor(options = {}) {
@@ -342,57 +346,8 @@ class Gateway {
   }
 
   _syncTaskHistoryMirror(task) {
-    if (!task || !task.taskId || !this.taskHistoryStore || typeof this.taskHistoryStore.ensureTask !== 'function') {
-      return;
-    }
-    const existingMetadata = typeof this.taskHistoryStore.getTask === 'function'
-      ? this.taskHistoryStore.getTask(task.taskId)?.metadata : null;
-    const historyStatusMap = {
-      queued: 'queued',
-      executing: 'executing',
-      awaiting_review: 'awaiting_review',
-      approval_required: 'approval_required',
-      done: 'completed',
-      error: 'failed',
-      queue_timeout: 'failed',
-      review_rejected: 'cancelled',
-      cancelled: 'cancelled'
-    };
-    const effectiveStatus = task.cancelPersistencePending?.previousStatus
-      || task.statePersistencePending?.previousStatus || task.status;
-    const status = historyStatusMap[effectiveStatus] || effectiveStatus || 'running';
-    const isTerminal = ['completed', 'failed', 'cancelled'].includes(status);
-    const completedAt = isTerminal ? (task.completedAt || new Date().toISOString()) : null;
-    const elapsedMs = task.createdAt ? Math.max(0, Date.now() - task.createdAt) : null;
-    this.taskHistoryStore.ensureTask(task.taskId, task.task, {
-      updateExisting: true,
-      status,
-      createdAtMs: task.createdAt,
-      createdAt: new Date(task.createdAt).toISOString(),
-      result: task.result || null,
-      completedAt,
-      elapsedMs,
-      metadata: {
-        ...(existingMetadata && typeof existingMetadata === 'object' && !Array.isArray(existingMetadata) ? existingMetadata : {}),
-        ...(task.metadata && typeof task.metadata === 'object' && !Array.isArray(task.metadata) ? task.metadata : {}),
-        source: 'delegate_async_restore',
-        reviewRequired: task.reviewRequired === true,
-        autoContinue: task.autoContinue === true,
-        followupCount: Array.isArray(task.followupTasks) ? task.followupTasks.length : 0,
-        notifyUrl: task.notifyUrl || null,
-        autoApproveDialog: task.autoApproveDialog || null,
-        queueState: task.queueState || null,
-        currentModel: task.currentModel || null,
-        fallbackModels: Array.isArray(task.fallbackModels) ? task.fallbackModels : [],
-        lastModelProbeAt: task.lastModelProbeAt || null,
-        submittedToTrae: task.submittedToTrae === true,
-        submittedAt: task.submittedAt || null,
-        soloChat: task.soloChat || null,
-        ...(typeof task.nextTaskId === 'string' && task.nextTaskId.trim() ? { nextTaskId: task.nextTaskId } : {}),
-        ...(typeof task.workflowParentTaskId === 'string' && task.workflowParentTaskId.trim()
-          ? { workflowParentTaskId: task.workflowParentTaskId } : {})
-      }
-    });
+    this.taskQueueService.recoveryHelper.taskHistoryStore = this.taskHistoryStore;
+    return this.taskQueueService.syncHistoryMirror(task);
   }
 
   _restoreActiveQueue() {
@@ -499,9 +454,7 @@ class Gateway {
   }
 
   _modelProbeIntervalMs(value) {
-    const parsed = Number(value);
-    if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_MODEL_PROBE_INTERVAL_MS;
-    return Math.max(15000, Math.min(parsed, 10 * 60 * 1000));
+    return this.taskQueueService.modelProbeIntervalMs(value);
   }
 
   _createQueuedTask(body, queueStatus = {}, options = {}) {
@@ -531,98 +484,44 @@ class Gateway {
   }
 
   _maybeExtendQueuedTaskDeadline(task, queueStatus = {}) {
-    if (!task || !task.deadline || !task.maxDeadline) return false;
-    const now = Date.now();
-    if (now <= task.deadline) return false;
-    const queueStillActive = queueStatus.queued === true || queueStatus.running === true;
-    if (!queueStillActive) return false;
-    if (now >= task.maxDeadline) return false;
-
-    const extensionMs = this.driver.config.queueTimeoutExtensionMs || this.driver.config.queuePerTaskTimeoutMs || 600000;
-    task.deadline = Math.min(task.maxDeadline, now + extensionMs);
-    task.timeoutExtensions = (task.timeoutExtensions || 0) + 1;
-    this.taskHistoryStore.recordStep(task.taskId, 'queue_extended', {
-      details: {
-        timeoutExtensions: task.timeoutExtensions,
-        deadline: task.deadline,
-        maxDeadline: task.maxDeadline,
-        queueMessage: queueStatus.queueMessage || queueStatus.message || null
-      }
+    return this.taskQueueService.stateMachine.maybeExtendDeadline(task, queueStatus, {
+      driverConfig: this.driver?.config,
+      taskHistoryStore: this.taskHistoryStore
     });
-    return true;
   }
 
   _updateQueuedTaskSnapshot(task, queueStatus = {}) {
-    const queueActive = queueStatus.running === true || queueStatus.queued === true;
-    if (queueActive) {
-      task.lastQueueSeenAt = Date.now();
-    }
-
-    const keepRecentQueue = !queueActive && this._hasRecentSubmittedQueueSnapshot(task);
-    task.queueState = queueStatus.running ? 'running' : (queueStatus.queued || keepRecentQueue ? 'queued' : 'ready');
-    task.queuePosition = (queueActive || keepRecentQueue) ? (queueStatus.queuePosition || queueStatus.position || task.queuePosition || null) : null;
-    task.currentModel = queueStatus.currentModel || task.currentModel || null;
-    task.queueEstimatedWait = (queueActive || keepRecentQueue) ? (queueStatus.queueEstimatedWait || task.queueEstimatedWait || null) : null;
-    task.queueMessage = (queueActive || keepRecentQueue) ? (queueStatus.queueMessage || queueStatus.message || task.queueMessage || null) : null;
-    task.queueCanSubmit = keepRecentQueue ? false : queueStatus.canSubmit === true;
+    return this.taskQueueService.stateMachine.updateSnapshot(task, queueStatus, {
+      graceMs: this._queueFlickerGraceMs()
+    });
   }
 
   _queueFlickerGraceMs() {
-    // Driver runtime config takes precedence, then ConfigManager, then default.
-    const configured = this.driver?.config?.queueFlickerGraceMs
-      ?? this.configManager?.getConfig()?.queue?.flickerGraceMs
-      ?? DEFAULT_QUEUE_FLICKER_GRACE_MS;
-    return parsePositiveInt(configured, DEFAULT_QUEUE_FLICKER_GRACE_MS);
+    return this.taskQueueService.stateMachine.getFlickerGraceMs({
+      driverConfig: this.driver?.config,
+      configManager: this.configManager,
+      fallback: DEFAULT_QUEUE_FLICKER_GRACE_MS
+    });
   }
 
   _hasRecentSubmittedQueueSnapshot(task, now = Date.now()) {
-    if (!task || task.status !== 'executing' || task.submittedToTrae !== true) return false;
-    if (task.queueState !== 'queued') return false;
-    if (!task.lastQueueSeenAt) return false;
-    return now - task.lastQueueSeenAt <= this._queueFlickerGraceMs();
+    return this.taskQueueService.stateMachine.hasRecentSubmittedSnapshot(task, now, {
+      graceMs: this._queueFlickerGraceMs()
+    });
   }
 
   _applyRecentQueueSnapshot(status = {}) {
-    if (status.queued === true || status.running === true) return status;
-    const task = Array.from(this.taskQueue.values())
-      .find(candidate => this._hasRecentSubmittedQueueSnapshot(candidate));
-    if (!task) return status;
-    const message = task.queueMessage || status.queueMessage || status.message || null;
-    return {
-      ...status,
-      queued: true,
-      running: false,
-      canSubmit: false,
-      currentModel: task.currentModel || status.currentModel || null,
-      queuePosition: task.queuePosition || null,
-      position: task.queuePosition || status.position || null,
-      queueEstimatedWait: task.queueEstimatedWait || status.queueEstimatedWait || null,
-      queueMessage: message,
-      message,
-      queueSnapshotSource: 'recent_submitted_task'
-    };
+    return this.taskQueueService.stateMachine.applyRecentSnapshot(status, this.taskQueue, {
+      graceMs: this._queueFlickerGraceMs()
+    });
   }
 
   _queueDetailsFromStatus(queueStatus = {}, fallbackModel = null) {
-    return {
-      state: queueStatus.running ? 'running' : (queueStatus.queued ? 'queued' : 'ready'),
-      currentModel: queueStatus.currentModel || fallbackModel || null,
-      queuePosition: queueStatus.queuePosition || queueStatus.position || null,
-      queueEstimatedWait: queueStatus.queueEstimatedWait || null,
-      queueMessage: queueStatus.queueMessage || queueStatus.message || null,
-      canSubmit: queueStatus.canSubmit === true
-    };
+    return this.taskQueueService.getDetailsFromStatus(queueStatus, fallbackModel);
   }
 
   _normalizeModelSwitchResult(switchResult) {
-    return typeof switchResult === 'object' && switchResult !== null
-      ? switchResult
-      : {
-          success: !String(switchResult || '').startsWith('model_switch_blocked') &&
-            !String(switchResult || '').startsWith('no model items') &&
-            !String(switchResult || '').startsWith('model not found'),
-          switchResult
-        };
+    return this.taskQueueService.normalizeModelSwitchResult(switchResult);
   }
 
   async _probeFallbackModels(task, options = {}) {
@@ -766,142 +665,51 @@ class Gateway {
   }
 
   _isReviewableResult(result) {
-    if (!result || result.needsApproval) return false;
-    if (result.timedOut || result.truncated || result.streaming || result.modelError || result.interrupted) return false;
-    const text = typeof result.text === 'string' ? result.text.trim() : '';
-    if (!text) return false;
-    if (text.length < 80) return false;
-    if (this._isWorkbenchChromeResultText(text)) return false;
-    if (this._isFailedResultText(text)) return false;
-    if (this._isIncompleteReviewText(text)) return false;
-    if (/^solo\s*agent\s*思考中/i.test(text)) return false;
-    if (/^调用技能[:：]/i.test(text)) return false;
-    if (/^(i'll|i will)\s+start\b/i.test(text)) return false;
-    if (/\blet me start\b/i.test(text)) return false;
-    if (/^(thought|思考过程)\b/i.test(text)) return false;
-    if (/^(好的|收到|明白|了解|我来|正在|开始|ok|okay|sure|got it|understood|alright)\b/i.test(text)) return false;
-    return result.stable === true;
+    return this.taskQueueService.isReviewableResult(result);
   }
 
   _isEchoedTaskResult(result, task = null) {
-    const text = typeof result?.text === 'string' ? result.text : '';
-    const taskText = typeof task?.task === 'string' ? task.task : '';
-    if (text.length < 40 || taskText.length < 40) return false;
-
-    const normalize = value => String(value || '')
-      .toLowerCase()
-      .replace(/\s+/g, ' ')
-      .replace(/[^\p{L}\p{N}\s/._:-]+/gu, '')
-      .trim();
-    const normalizedText = normalize(text);
-    const normalizedTask = normalize(taskText);
-    if (normalizedText.length < 40 || normalizedTask.length < 40) return false;
-
-    if (normalizedText.includes(normalizedTask) && normalizedText.length <= normalizedTask.length + 120) {
-      return true;
-    }
-
-    const taskPrefix = normalizedTask.slice(0, Math.min(normalizedTask.length, 160));
-    return normalizedText.includes(taskPrefix) && normalizedText.length <= normalizedTask.length * 1.25;
+    return this.taskQueueService.batchExecutor._isEchoedTaskResult(result, task);
   }
 
   _isReviewableTaskResult(result, task = null) {
-    if (!result || result.streaming || result.truncated || result.modelError || result.interrupted) return false;
-    if (result.reviewGatePending && result.stable !== true) return false;
-    if (result.stable !== true && result.timedOut !== true) return false;
-    return (this._isReviewableResult(result) || this._hasStrongCompletionEvidence(result?.text))
-      && !this._isFailedResultText(result?.text || '')
-      && !this._isEchoedTaskResult(result, task);
+    return this.taskQueueService.batchExecutor._isReviewableTaskResult(result, task);
   }
 
   _isSuccessfulTaskResult(result, task = null) {
-    if (!result || result.reviewGatePending || result.streaming || result.truncated || result.modelError || result.interrupted) return false;
-    if (result.stable !== true && result.timedOut !== true) return false;
-    return (this._isSuccessfulResult(result) || this._hasStrongCompletionEvidence(result?.text))
-      && !this._isFailedResultText(result?.text || '')
-      && !this._isEchoedTaskResult(result, task);
+    return this.taskQueueService.batchExecutor._isSuccessfulTaskResult(result, task);
   }
 
   _hasStrongCompletionEvidence(text) {
-    const value = String(text || '').replace(/\s+/g, ' ').trim();
-    if (value.length < 120) return false;
-    return [
-      /任务完成|完成总结|最终报告|final report|delivery summary|completed successfully/i,
-      /(?:all|全部)\s+\d+\s+tests?\s+pass(?:ed)?/i,
-      /all tests pass(?:ed)?|所有测试通过|测试已通过/i,
-      /\d+\s*\/\s*\d+\s*已完成.*(?:final report|summary|总结|报告)/i,
-      /(?:tests?|测试).{0,80}(?:pass(?:ed)?|通过|0\s+fail)/i
-    ].some(pattern => pattern.test(value));
+    return this.taskQueueService.batchExecutor._hasStrongCompletionEvidence(text);
   }
 
   _isSuccessfulResult(result) {
-    if (!result || result.needsApproval) return false;
-    if (result.timedOut || result.truncated || result.streaming || result.modelError || result.interrupted) return false;
-    const text = typeof result.text === 'string' ? result.text.trim() : '';
-    if (!this._hasMeaningfulResultText(text) || this._isWorkbenchChromeResultText(text) || this._isFailedResultText(text) || this._isIncompleteReviewText(text)) return false;
-    return result.stable === true;
+    return this.taskQueueService.isSuccessfulResult(result);
   }
 
   _hasMeaningfulResultText(text) {
-    const value = String(text || '').replace(/\s+/g, ' ').trim();
-    if (!value) return false;
-    if (/^(agent|assistant|thought|思考过程)$/i.test(value)) return false;
-    return value.length >= 12 || /任务完成|findings|finding|p[0-3]|问题|风险|建议|结论|完成|done/i.test(value);
+    return this.taskQueueService.stateMachine._hasMeaningfulResultText(text);
   }
 
   _isFailedResultText(text) {
-    const value = String(text || '').replace(/\s+/g, ' ').trim();
-    if (!value) return false;
-    return [
-      '手动终止输出',
-      '异常打断',
-      '模型请求失败',
-      '服务商错误',
-      'manual stop',
-      'manually stopped',
-      'cancelled output',
-      'generation stopped'
-    ].some(pattern => value.toLowerCase().includes(pattern.toLowerCase()));
+    return this.taskQueueService.stateMachine._isFailedResultText(text);
   }
 
   _isWorkbenchChromeResultText(text) {
-    const value = String(text || '').replace(/\s+/g, ' ').trim();
-    if (!value) return false;
-    const hasWorkbenchChrome = /^SOLO\s+IDE\s+搜索\b/i.test(value)
-      || (value.includes('资源管理器 文件') && value.includes('TRAE 与 Agent 协作'))
-      || (value.includes('Claude Code 与 AI 对话') && value.includes('Editor 内 AI 编码'))
-      || (value.includes('历史记录') && value.includes('速通') && value.includes('main*'));
-    if (!hasWorkbenchChrome) return false;
-    const hasAssistantResultSignal = /TRAECNclaw\s+Code\s+Review|(^|\s)Findings[:\s]|任务完成|最终报告|final report|\bP[0-3]\b|问题[:：]|建议[:：]|测试通过|completed successfully/i.test(value);
-    return !hasAssistantResultSignal;
+    return this.taskQueueService.stateMachine._isWorkbenchChromeResultText(text);
   }
 
   _parseQueuePositionFromText(text) {
-    const value = String(text || '').replace(/\s+/g, ' ').trim();
-    const match = value.match(/排在第\s*(\d+)\s*位|queue\s*(?:position|#)?\s*:?\s*(\d+)/i);
-    if (!match) return null;
-    const parsed = Number(match[1] || match[2]);
-    return Number.isFinite(parsed) ? parsed : null;
+    return this.taskQueueService.stateMachine.parseQueuePositionFromText(text);
   }
 
   _looksLikeQueueNotice(text) {
-    const value = String(text || '').replace(/\s+/g, ' ').trim();
-    if (!value) return false;
-    return [
-      /排队提醒/,
-      /当前模型请求量较高/,
-      /排在第\s*\d+\s*位/,
-      /升级权益.*速通/,
-      /\bqueue\s+position\b/i,
-      /\byou(?:'re| are)?\s+(?:still\s+)?in\s+(?:the\s+)?queue\b/i
-    ].some(pattern => pattern.test(value));
+    return this.taskQueueService.looksLikeQueueNotice(text);
   }
 
   _isQueuedTaskResult(result) {
-    if (!result || result.needsApproval || result.modelError) return false;
-    if (result.queued === true) return true;
-    const text = typeof result.text === 'string' ? result.text : '';
-    return result.timedOut === true && result.stable !== true && this._looksLikeQueueNotice(text);
+    return this.taskQueueService.isQueuedTaskResult(result);
   }
 
   _keepSubmittedTaskWaitingInQueue(taskId, task, result = {}) {
@@ -939,16 +747,7 @@ class Gateway {
   }
 
   _defaultQuestionDialogAnswer(result = {}, action = 'auto') {
-    if (action && !['auto', 'trust', 'allow', 'confirm', 'approve'].includes(String(action).toLowerCase())) {
-      return String(action).replace(/^answer:/i, '').trim();
-    }
-    const options = Array.isArray(result.options) ? result.options : [];
-    const labels = options
-      .map(option => typeof option === 'string' ? option : (option.label || option.description || ''))
-      .filter(Boolean);
-    return labels.find(label => /current|workspace|uncommitted|staged|工作区|未提交/i.test(label))
-      || labels[0]
-      || 'Current workspace changes';
+    return this.taskQueueService.defaultQuestionDialogAnswer(result, action);
   }
 
   async _tryAutoApproveTaskDialog(taskId, task, result = {}) {
@@ -1038,20 +837,7 @@ class Gateway {
   }
 
   _isIncompleteReviewText(text) {
-    const value = String(text || '').replace(/\s+/g, ' ').trim();
-    if (!value) return true;
-    const hasStructuredReportMarker = /^(?:TRAECNclaw\s+)?Code\s+Review\s*[—-]\s*Findings\s+First\b/i.test(value)
-      || (/\b1\.\s*Findings\s*\(ordered by severity\)/i.test(value) && /\b(?:final verdict|review complete)\b/i.test(value));
-    if (hasStructuredReportMarker && value.length >= 120) return false;
-    const hasCompletionMarker = /任务完成|所有测试通过|测试已通过|已完成。以下是|已完成，以下是|completed successfully|all tests pass(?:ed)?|delivery summary|final report/i.test(value);
-    if (hasCompletionMarker && value.length >= 120) return false;
-    return [
-      /(?:^|\s)\d+\s*\/\s*\d+\s*已完成/i,
-      /思考中[.。…]*/i,
-      /\bthought\b/i,
-      /\blet me (now )?(look|check|read|inspect|explore|review)\b/i,
-      /调用技能[:：]/i
-    ].some(pattern => pattern.test(value));
+    return this.taskQueueService.isIncompleteReviewText(text);
   }
 
   async _finalizeBackgroundTask(taskId, task, status, payload = {}) {
@@ -1970,11 +1756,7 @@ class Gateway {
   }
 
   async _handleConfirmPlan(req, res) {
-    const body = await parseBody(req);
-    if (!body.command || typeof body.command !== 'string') {
-      return this._json(req, res, { error: 'command is required' }, 400);
-    }
-    this._json(req, res, buildConfirmationPlan(body));
+    return preflightHandlers.handleConfirmPlan(req, res, this);
   }
 
   async _statusSnapshot() {
@@ -2044,181 +1826,35 @@ class Gateway {
   }
 
   async _probe(name, fn) {
-    try {
-      return { name, ok: true, value: await fn() };
-    } catch (error) {
-      return { name, ok: false, error: error.message, code: error.code || 'PROBE_FAILED' };
-    }
+    return preflightHandlers.runProbe(name, fn);
   }
 
   _compactReadiness(readiness = {}) {
-    return {
-      ready: readiness.ready === true,
-      mode: readiness.mode || null,
-      blocker: readiness.blocker || null,
-      currentModel: readiness.currentModel || null,
-      composer: readiness.composer ? {
-        selector: readiness.composer.matchedSelector || null,
-        visible: readiness.composer.visible !== false
-      } : null,
-      sendButton: readiness.sendButton ? {
-        selector: readiness.sendButton.matchedSelector || null,
-        visible: readiness.sendButton.visible !== false,
-        disabled: readiness.sendButton.disabled === true
-      } : null,
-      responseRegion: readiness.responseRegion ? {
-        selector: readiness.responseRegion.matchedSelector || null,
-        visible: readiness.responseRegion.visible !== false
-      } : null,
-      workspaceGuide: readiness.workspaceGuide ? {
-        dismissed: readiness.workspaceGuide.dismissed || 0,
-        guideVisible: readiness.workspaceGuide.guideVisible === true,
-        reason: readiness.workspaceGuide.reason || null
-      } : null,
-      blockers: readiness.blockers ? {
-        guideVisible: readiness.blockers.guideVisible === true,
-        guideButtons: Array.isArray(readiness.blockers.guideButtons) ? readiness.blockers.guideButtons.slice(0, 6) : [],
-        loginVisible: readiness.blockers.loginVisible === true,
-        newTaskVisible: readiness.blockers.newTaskVisible === true
-      } : null
-    };
+    return preflightHandlers.compactReadiness(readiness);
   }
 
   _compactQueue(queue = {}) {
-    return {
-      queued: queue.queued === true,
-      running: queue.running === true,
-      canSubmit: queue.canSubmit === true,
-      currentModel: queue.currentModel || null,
-      queuePosition: queue.queuePosition || queue.position || null,
-      queueEstimatedWait: queue.queueEstimatedWait || null,
-      message: queue.queueMessage || queue.message || null
-    };
+    return preflightHandlers.compactQueue(queue);
   }
 
   _compactDialog(dialog = {}) {
-    return {
-      hasDialog: dialog.hasDialog === true,
-      dialogType: dialog.dialogType || null,
-      question: dialog.question || null,
-      buttonCount: Array.isArray(dialog.buttons) ? dialog.buttons.length : 0,
-      buttons: Array.isArray(dialog.buttons) ? dialog.buttons.slice(0, 6) : [],
-      canAutoApprove: dialog.canAutoApprove === true,
-      approvalDecision: dialog.approvalDecision || null,
-      commandRisk: dialog.commandRisk || null,
-      riskReasons: Array.isArray(dialog.riskReasons) ? dialog.riskReasons.slice(0, 4) : []
-    };
+    return preflightHandlers.compactDialog(dialog);
   }
 
   _isTerminalTaskStatus(status) {
-    return ['done', 'error', 'cancelled', 'queue_timeout', 'review_rejected'].includes(status);
+    return isTerminalGatewayTaskStatus(status);
   }
 
   _queueRuntimeSummary() {
-    const tasks = Array.from(this.taskQueue.values()).filter(task => !this._isTerminalTaskStatus(task.status));
-    const batches = Array.from(this.batchTasks.values());
-    const countByStatus = (items, getStatus) => items.reduce((acc, item) => {
-      const status = getStatus(item) || 'unknown';
-      acc[status] = (acc[status] || 0) + 1;
-      return acc;
-    }, {});
-    return {
-      tasks: {
-        total: tasks.length,
-        byStatus: countByStatus(tasks, task => task.status)
-      },
-      batches: {
-        total: batches.length,
-        byStatus: countByStatus(batches, batch => batch.status)
-      }
-    };
+    return preflightHandlers.buildQueueRuntimeSummary(this);
   }
 
-  _preflightNextAction({ connected, surface, readiness, queue, dialog, status }) {
-    if (!connected) return status?.traeRunning ? 'restart_traecn_with_debug_existing_profile' : 'connect_traecn';
-    if (surface?.kind === 'setup') return 'complete_setup_or_login';
-    if (dialog?.hasDialog) return dialog.canAutoApprove ? 'approve_dialog' : 'inspect_dialog';
-    if (readiness?.blocker === 'workspace_guide') return 'dismiss_workspace_guide';
-    if (readiness?.blocker === 'login_required') return 'login_traecn';
-    if (readiness?.blocker === 'trust_workspace') return 'approve_dialog';
-    if (readiness?.blocker === 'open_task_panel') return 'open_task_panel';
-    if (queue?.queued && queue?.canSubmit) return 'delegate_async';
-    if (queue?.queued) return 'wait_queue_or_switch_model';
-    if (queue?.running) return 'poll_or_wait';
-    if (!readiness?.ready) return 'focus_or_login_traecn';
-    return 'delegate_async';
+  _preflightNextAction(input) {
+    return preflightHandlers.computePreflightNextAction(input);
   }
 
   async _handlePreflight(req, res) {
-    const body = await parseBody(req);
-    if (body.command !== undefined && typeof body.command !== 'string') {
-      return this._json(req, res, { error: 'command must be a string' }, 400);
-    }
-
-    let status = await this._statusSnapshot();
-    const connectionProbe = await this._probe('connection', async () => {
-      await this._ensureConnection();
-      return true;
-    });
-
-    const connected = connectionProbe.ok;
-    if (connected) {
-      status = await this._statusSnapshot();
-    }
-    const readinessProbe = connected
-      ? await this._probe('readiness', () => this.driver.checkReadiness())
-      : { name: 'readiness', ok: false, error: connectionProbe.error, code: connectionProbe.code };
-    const queueProbe = connected
-      ? await this._probe('queue', () => this.driver.checkQueueStatus())
-      : { name: 'queue', ok: false, error: connectionProbe.error, code: connectionProbe.code };
-    const dialogProbe = connected
-      ? await this._probe('dialog', () => this.driver.checkForApprovalDialog())
-      : { name: 'dialog', ok: false, error: connectionProbe.error, code: connectionProbe.code };
-
-    const readiness = readinessProbe.ok ? this._compactReadiness(readinessProbe.value) : null;
-    const queue = queueProbe.ok ? this._compactQueue(this._applyRecentQueueSnapshot(queueProbe.value)) : null;
-    const dialog = dialogProbe.ok ? this._compactDialog({
-      hasDialog: dialogProbe.value.needsApproval,
-      dialogType: dialogProbe.value.dialogType,
-      question: dialogProbe.value.question,
-      buttons: dialogProbe.value.buttons,
-      canAutoApprove: dialogProbe.value.canAutoApprove
-    }) : null;
-    const commandPlan = body.command
-      ? buildConfirmationPlan({ command: body.command, params: body.params || {}, forceConfirm: body.forceConfirm === true })
-      : null;
-    const queueAllowsSubmit = !queue?.queued || queue?.canSubmit === true;
-    const canDelegate = connected && readiness?.ready === true && queueAllowsSubmit && !queue?.running && !dialog?.hasDialog;
-    const nextAction = this._preflightNextAction({ connected, surface: status.surface, readiness, queue, dialog, status });
-    const commands = listCommands();
-
-    this._json(req, res, {
-      ok: connected,
-      service: status.service,
-      version: status.version,
-      mockBridge: status.mockBridge,
-      connected,
-      cdpReachable: status.cdpReachable,
-      surface: status.surface,
-      ready: readiness?.ready === true,
-      canDelegate,
-      nextAction,
-      tokenHint: commandPlan
-        ? 'Use this single preflight result before executing the command; pass confirmationId only when commandPlan.requiresConfirmation is true.'
-        : 'Use preflight before delegation to avoid separate status/readiness/queue/dialog calls.',
-      status,
-      readiness: readiness || { ok: false, error: readinessProbe.error, code: readinessProbe.code },
-      queue: queue || { ok: false, error: queueProbe.error, code: queueProbe.code },
-      dialog: dialog || { ok: false, error: dialogProbe.error, code: dialogProbe.code },
-      localQueue: this._queueRuntimeSummary(),
-      commandPlan,
-      capabilities: {
-        commandCount: commands.length,
-        preferredFlow: ['preflight', 'delegate_async', 'task_status'],
-        fullCatalog: '/api/capabilities',
-        fullSchema: '/openapi.json'
-      }
-    });
+    return preflightHandlers.handlePreflight(req, res, this);
   }
 
   _confirmationIdFrom(req, body = {}) {
@@ -2282,81 +1918,23 @@ class Gateway {
   }
 
   _handleGetConfig(req, res) {
-    const config = this.configManager.getConfig();
-    const auditLog = this.configManager.getAuditLog();
-    this._json(req, res, {
-      config: sanitizeLog(config),
-      auditLog: sanitizeLog(auditLog.slice(-10))
-    });
+    return configHandlers.handleGetConfig(req, res, this);
   }
 
   _handleGetConfigSchema(req, res) {
-    const schema = this.configManager.getSchema();
-    this._json(req, res, {
-      schema,
-      defaults: DEFAULT_CONFIG,
-      environment: RUNTIME_ENV_SCHEMA
-    });
+    return configHandlers.handleGetConfigSchema(req, res, this);
   }
 
   async _handleUpdateConfig(req, res) {
-    const body = await parseBody(req);
-    try {
-      const result = this.configManager.update(body);
-      this._json(req, res, sanitizeLog(result));
-    } catch (err) {
-      if (err.name === 'ConfigValidationError') {
-        this._json(req, res, {
-          success: false,
-          error: err.message,
-          validationErrors: err.errors
-        }, 400);
-      } else {
-        throw err;
-      }
-    }
+    return configHandlers.handleUpdateConfig(req, res, this);
   }
 
   async _handleResetConfig(req, res) {
-    const result = this.configManager.reset();
-    this._json(req, res, sanitizeLog(result));
+    return configHandlers.handleResetConfig(req, res, this);
   }
 
   _handleConfigDiff(req, res) {
-    const parsedUrl = new URL(req._normalizedUrl || req.url, `http://${req.headers.host}`);
-    const previousTimestamp = parsedUrl.searchParams.get('previous');
-
-    let previousConfig;
-    if (previousTimestamp) {
-      const history = this.configManager.getHistory();
-      const record = history.find(h => h.timestamp === previousTimestamp);
-      previousConfig = record ? record.newConfig : null;
-    } else {
-      previousConfig = this.configManager.getSchema();
-      previousConfig = {
-        logLevel: previousConfig.logLevel.default,
-        rateLimit: {
-          windowMs: previousConfig.rateLimit.windowMs.default,
-          maxRequests: previousConfig.rateLimit.maxRequests.default
-        },
-        timeout: {
-          request: previousConfig.timeout.request.default,
-          response: previousConfig.timeout.response.default
-        },
-        cors: {
-          allowedOrigins: previousConfig.cors.allowedOrigins.default,
-          enabled: previousConfig.cors.enabled.default
-        },
-        plugins: previousConfig.plugins.default
-      };
-    }
-
-    const diff = this.configManager.getDiff(previousConfig);
-    const history = this.configManager.getHistory();
-    this._json(req, res, {
-      diff: sanitizeLog(diff),
-      history: sanitizeLog(history.slice(-20))
-    });
+    return configHandlers.handleConfigDiff(req, res, this);
   }
 
   async _handleCreateSession(req, res) {
@@ -2725,355 +2303,47 @@ class Gateway {
   }
 
   async _handleSettingsReadAll(req, res) {
-    await this._ensureConnection();
-    const hardLimitMs = 35000;
-    let timeoutId;
-    const timeoutPromise = new Promise((_, reject) => {
-      timeoutId = this._setTimeout(
-        () => reject(new Error('settings/read-all hard limit (' + hardLimitMs + 'ms)')),
-        hardLimitMs
-      );
-    });
-    try {
-      const data = await Promise.race([
-        this._withUiActionLock(() => this.driver.settings.readAll()),
-        timeoutPromise
-      ]);
-      this._json(req, res, { sections: Object.keys(data || {}), data });
-    } catch (e) {
-      this._json(req, res, { error: safeErrorMessage(e), sections: [], data: {} }, 504);
-    } finally {
-      if (timeoutId) this._clearTimeout(timeoutId);
-    }
+    return settingsHandlers.handleSettingsReadAll(req, res, this);
   }
 
   async _handleSettingsListSections(req, res) {
-    const parsedUrl = new URL(req._normalizedUrl || req.url, `http://${req.headers.host}`);
-    const restoreChat = parsedUrl.searchParams.get('restoreChat') === 'true';
-    await this._ensureConnection();
-    return this._withUiActionLock(async () => {
-      try {
-        const sections = await this.driver.settings.listSections();
-        return this._json(req, res, { sections });
-      } finally {
-        if (restoreChat) await this.driver.settings.backToChat();
-      }
-    });
+    return settingsHandlers.handleSettingsListSections(req, res, this);
   }
 
   async _handleSettingsListOptions(req, res) {
-    const parsedUrl = new URL(req._normalizedUrl || req.url, `http://${req.headers.host}`);
-    const section = parsedUrl.searchParams.get('section');
-    const label = parsedUrl.searchParams.get('label');
-    const restoreChat = parsedUrl.searchParams.get('restoreChat') === 'true';
-    if (!section || !label) return this._json(req, res, { error: 'section and label are required' }, 400);
-    await this._ensureConnection();
-    return this._withUiActionLock(async () => {
-      try {
-        await this.driver.settings.switchTab(section);
-        const options = await this.driver.settings.listOptions(label);
-        return this._json(req, res, { section, label, options });
-      } finally {
-        if (restoreChat) await this.driver.settings.backToChat();
-      }
-    });
+    return settingsHandlers.handleSettingsListOptions(req, res, this);
   }
 
   async _handleSettingsRead(req, res) {
-    const parsedUrl = new URL(req._normalizedUrl || req.url, `http://${req.headers.host}`);
-    const raw = parsedUrl.searchParams.get('section') || null;
-    const SECTION_ALIASES = {
-      general: '通用', account: '账号', accounts: '账号',
-      agents: '智能体', mcp: 'MCP', flow: '对话流', dialog: '对话流',
-      cue: 'CUE', model: '模型', models: '模型',
-      context: '上下文', rules: '规则和技能', skills: '规则和技能',
-      beta: 'Beta', about: '关于 TRAE'
-    };
-    const section = raw ? (SECTION_ALIASES[raw] || (() => {
-      try { return decodeURIComponent(raw); } catch { return raw; }
-    })()) : null;
-    const restoreChat = parsedUrl.searchParams.get('restoreChat') === 'true';
-
-    await this._ensureConnection();
-    return this._withUiActionLock(async () => {
-      try {
-        await this.driver.settings.switchTab(section);
-        let data = await this.driver.settings.getContent();
-        if (section && (!Array.isArray(data?.items) || data.items.length === 0)) {
-          await this.driver.settings.switchTab(section);
-          data = await this.driver.settings.getContent();
-        }
-        if (section && (!Array.isArray(data?.items) || data.items.length === 0)) {
-          throw TraeCNAutomationError.settingsContentUnavailable(section);
-        }
-        return this._json(req, res, { section: section || 'current', ...data });
-      } catch(e) {
-        return this._json(req, res, { error: safeErrorMessage(e) }, 500);
-      } finally {
-        if (restoreChat) await this.driver.settings.backToChat();
-      }
-    });
+    return settingsHandlers.handleSettingsRead(req, res, this);
   }
 
   async _handleSettingsSet(req, res) {
-    const body = await parseBody(req);
-    if (!body.label) {
-      return this._json(req, res, { error: 'label is required' }, 400);
-    }
-    if (body.value === undefined || body.value === null) {
-      return this._json(req, res, { error: 'value is required' }, 400);
-    }
-    const kind = body.kind || 'auto';
-    if (!['auto', 'toggle', 'option', 'text'].includes(kind)) {
-      return this._json(req, res, { error: 'kind must be auto, toggle, option, or text' }, 400);
-    }
-    if (kind === 'toggle' && typeof body.value !== 'boolean') {
-      return this._json(req, res, { error: 'toggle value must be boolean' }, 400);
-    }
-    if (['option', 'text'].includes(kind) && typeof body.value !== 'string') {
-      return this._json(req, res, { error: `${kind} value must be a string` }, 400);
-    }
-    const confirmationFailure = this._confirmationFailure(req, body, 'settings_set', {
-      label: body.label,
-      value: body.value,
-      ...(body.section ? { section: body.section } : {})
-    });
-    if (confirmationFailure) return this._json(req, res, confirmationFailure, 409);
-
-    await this._ensureConnection();
-
-    return this._withUiActionLock(async () => {
-      try {
-        if (body.section) await this.driver.settings.switchTab(body.section);
-        const before = await this.driver.settings.getContent();
-        const setting = before.items?.find(item => item.label === body.label);
-        if (!setting) {
-          return this._json(req, res, { error: 'setting_not_found', label: body.label }, 404);
-        }
-        const controlKind = kind === 'auto' ? setting.controlType : kind;
-        if (!['toggle', 'option', 'text'].includes(controlKind) || controlKind !== setting.controlType) {
-          return this._json(req, res, {
-            error: 'setting_control_type_mismatch', label: body.label,
-            kind, controlType: setting.controlType
-          }, 400);
-        }
-        if (typeof body.value !== (controlKind === 'toggle' ? 'boolean' : 'string')) {
-          return this._json(req, res, { error: 'setting_value_type_mismatch', label: body.label, controlType: controlKind }, 400);
-        }
-        let result;
-        if (controlKind === 'toggle') result = await this.driver.settings.setToggle(body.label, body.value);
-        else if (controlKind === 'option') result = await this.driver.settings.setDropdown(body.label, body.value);
-        else result = await this.driver.settings.typeText(body.label, body.value);
-        const after = await this.driver.settings.getContent();
-        const applied = after.items?.find(item => item.label === body.label && item.controlType === controlKind);
-        const value = applied ? (controlKind === 'toggle' ? applied.toggleChecked : applied.currentValue) : null;
-        const verified = value === body.value;
-        return this._json(req, res, {
-          label: body.label, value, requestedValue: body.value, kind, controlType: controlKind, result, verified,
-          ...(!verified ? { error: 'setting_value_not_applied', code: 'SETTINGS_VALUE_NOT_APPLIED' } : {})
-        }, verified ? 200 : 409);
-      } finally {
-        if (body.restoreChat === true) await this.driver.settings.backToChat();
-      }
-    });
+    return settingsHandlers.handleSettingsSet(req, res, this);
   }
 
   async _handleSettingsSwitchTab(req, res) {
-    const body = await parseBody(req);
-    if (!body.section) {
-      return this._json(req, res, { error: 'section is required' }, 400);
-    }
-
-    await this._ensureConnection();
-    const result = await this.driver.settings.switchTab(body.section);
-    this._json(req, res, result);
+    return settingsHandlers.handleSettingsSwitchTab(req, res, this);
   }
 
   async _handleSettingsBackToChat(req, res) {
-    await this._ensureConnection();
-    const result = await this.driver.settings.backToChat();
-    this._json(req, res, { result });
+    return settingsHandlers.handleSettingsBackToChat(req, res, this);
   }
 
-
-  // ── Dialog / Approval handlers ──────────────────────────────────────────
-
   async _handleDialogApprove(req, res) {
-    const body = await parseBody(req);
-    const action = (body.action || 'auto').toLowerCase();
-
-    const confirmationFailure = this._confirmationFailure(req, body, 'approve_dialog', { action });
-    if (confirmationFailure) return this._json(req, res, confirmationFailure, 409);
-
-    await this._ensureConnection();
-    const currentDialog = await this.driver.checkForApprovalDialog();
-    const currentRestricted = currentDialog.needsApproval ? null : await this.driver.checkRestrictedMode();
-
-    if (action === 'trust' && currentRestricted?.restricted) {
-      const restrictedResult = await this.driver.clickRestrictedModeTrust();
-      return this._json(req, res, {
-        success: restrictedResult.success,
-        action,
-        dialogType: 'restricted_mode_banner',
-        buttonClicked: restrictedResult.buttonText || restrictedResult.manageButtonText,
-        error: restrictedResult.error || restrictedResult.reason
-      });
-    }
-
-    if (action === 'auto') {
-      // Auto-detect the best action based on dialog type
-      const dialog = currentDialog;
-      if (!dialog.needsApproval) {
-        if (currentRestricted?.restricted) {
-          const restrictedResult = await this.driver.clickRestrictedModeTrust();
-          return this._json(req, res, {
-            success: restrictedResult.success,
-            action: 'trust',
-            dialogType: 'restricted_mode_banner',
-            buttonClicked: restrictedResult.buttonText || restrictedResult.manageButtonText,
-            error: restrictedResult.error || restrictedResult.reason
-          });
-        }
-        return this._json(req, res, { success: false, error: 'No dialog found to approve' });
-      }
-      if (dialog.isCommandExec) {
-        return this._json(req, res, {
-          success: false,
-          action: 'agent_review',
-          dialogType: dialog.dialogType,
-          requiresAgentReview: true,
-          command: dialog.command || null,
-          risk: dialog.commandRisk || 'unknown',
-          reasonCodes: dialog.riskReasons || []
-        });
-      }
-      const autoAction = dialog.canAutoApprove ? 'trust' : 'allow';
-      const result = await this.driver.approveDialog(autoAction);
-      return this._json(req, res, {
-        success: result.success,
-        action: autoAction,
-        dialogType: dialog.dialogType,
-        buttonClicked: result.buttonClicked,
-        error: result.error
-      });
-    }
-
-    if (action === 'answer') {
-      const answer = body.answer || body.option || body.value;
-      if (!answer) {
-        return this._json(req, res, { error: 'answer is required for dialog answer action' }, 400);
-      }
-      if (typeof this.driver.answerQuestionDialog !== 'function') {
-        return this._json(req, res, { error: 'Driver does not support question dialog answers' }, 501);
-      }
-      const result = await this.driver.answerQuestionDialog(answer);
-      const resumedTaskIds = result.success
-        ? this._resumeApprovalRequiredTasksAfterDialogAnswer(answer, result)
-        : [];
-      return this._json(req, res, {
-        success: result.success,
-        action,
-        answer,
-        resumedTaskIds,
-        selectedOption: result.selectedOption,
-        buttonClicked: result.buttonClicked,
-        error: result.error
-      });
-    }
-
-    if (!['trust', 'allow', 'confirm', 'approve', 'deny', 'cancel', 'dismiss'].includes(action)) {
-      return this._json(req, res, { error: 'Invalid action: ' + action }, 400);
-    }
-
-    let result = await this.driver.approveDialog(action);
-    if (!result.success && action === 'trust') {
-      const restrictedResult = await this.driver.clickRestrictedModeTrust();
-      if (restrictedResult.success) {
-        result = {
-          success: true,
-          action,
-          buttonClicked: restrictedResult.buttonText || 'Manage -> Trust'
-        };
-      }
-    }
-    this._json(req, res, {
-      success: result.success,
-      action,
-      buttonClicked: result.buttonClicked,
-      error: result.error
-    });
+    return dialogHandlers.handleDialogApprove(req, res, this);
   }
 
   async _handleDialogDismiss(req, res) {
-    const body = await parseBody(req);
-    const confirmationFailure = this._confirmationFailure(req, body, 'dismiss_dialog', {});
-    if (confirmationFailure) return this._json(req, res, confirmationFailure, 409);
-
-    await this._ensureConnection();
-    const result = await this.driver.approveDialog('dismiss');
-    this._json(req, res, {
-      success: result.success,
-      action: 'dismiss',
-      buttonClicked: result.buttonClicked,
-      error: result.error
-    });
+    return dialogHandlers.handleDialogDismiss(req, res, this);
   }
 
   async _handleDialogStatus(req, res) {
-    await this._ensureConnection();
-    let dialog = await this.driver.checkForApprovalDialog();
-    if (!dialog.needsApproval) {
-      const restricted = await this.driver.checkRestrictedMode();
-      if (restricted?.restricted) {
-        dialog = {
-          needsApproval: true,
-          dialogType: 'restricted_mode_banner',
-          question: restricted.title || '受限模式已启用',
-          buttons: restricted.manageButtonFound ? ['管理'] : [],
-          canAutoApprove: restricted.trustButtonFound === true || restricted.manageButtonFound === true
-        };
-      }
-    }
-    this._json(req, res, {
-      hasDialog: dialog.needsApproval,
-      dialogType: dialog.dialogType || null,
-      question: dialog.question || null,
-      buttons: dialog.buttons || [],
-      options: dialog.options || [],
-      answerAction: dialog.dialogType === 'review_scope_question'
-        ? { endpoint: '/api/dialog/approve', method: 'POST', body: { action: 'answer', answer: '<option label>' } }
-        : null,
-      canAutoApprove: dialog.canAutoApprove || false,
-      approvalDecision: dialog.approvalDecision || null,
-      commandRisk: dialog.commandRisk || null,
-      riskReasons: dialog.riskReasons || [],
-      command: dialog.command || null
-    });
+    return dialogHandlers.handleDialogStatus(req, res, this);
   }
 
   async _handleDebugAutomation(req, res) {
-    const config = getConfig();
-    await this._ensureConnection();
-    const readiness = await this.driver.checkReadiness();
-
-    this._json(req, res, {
-      config: {
-        composerSelectors: config.composerSelectors,
-        sendButtonSelectors: config.sendButtonSelectors,
-        responseSelectors: config.responseSelectors,
-        activitySelectors: config.activitySelectors,
-        newChatSelectors: config.newChatSelectors,
-        modeTabSelectors: config.modeTabSelectors,
-        ideTaskPanelSelectors: config.ideTaskPanelSelectors,
-        ideResponseSelectors: config.ideResponseSelectors,
-        ideNewChatSelectors: config.ideNewChatSelectors,
-        sendTrigger: config.sendTrigger,
-        defaultMode: config.defaultMode,
-        modeSwitchWaitMs: config.modeSwitchWaitMs
-      },
-      readiness,
-      mode: readiness.mode || null
-    });
+    return preflightHandlers.handleDebugAutomation(req, res, this);
   }
 
   // ── Async delegate (Step 7 & 8) ─────────────────────────────────────────────
@@ -3167,179 +2437,39 @@ class Gateway {
   }
 
   _startBatchExecution(batchId) {
-    const batch = this.batchTasks.get(batchId);
-    if (!batch || batch._cancelled || batch._cancelling || this._shutdownInProgress) return;
-
-    if (batch.strategy === 'parallel') {
-      this._executeBatchParallel(batchId);
-    } else if (batch.strategy === 'sequential') {
-      this._executeBatchSequential(batchId);
-    } else {
-      this._executeBatchPriority(batchId);
-    }
+    return this.taskQueueService.batchExecutor.startBatchExecution(this, batchId);
   }
 
   async _executeBatchParallel(batchId) {
-    const batch = this.batchTasks.get(batchId);
-    if (!batch || batch._cancelled || batch._cancelling || this._shutdownInProgress) return;
-
-    const pendingTasks = batch.tasks.filter(t => t.status === 'pending');
-    const runningTasks = batch.tasks.filter(t => t.status !== 'pending' && !this._isTerminalTaskStatus(t.status));
-    const availableSlots = batch.maxConcurrency - runningTasks.length;
-
-    if (availableSlots > 0 && pendingTasks.length > 0) {
-      const tasksToStart = pendingTasks.slice(0, availableSlots);
-      for (const task of tasksToStart) task.status = 'executing';
-      for (const task of tasksToStart) {
-        this._executeSingleBatchTask(batchId, task.taskId).catch(() => {});
-      }
-    }
+    return this.taskQueueService.batchExecutor.executeBatchParallel(this, batchId);
   }
 
   async _executeBatchSequential(batchId) {
-    const batch = this.batchTasks.get(batchId);
-    if (!batch || batch._cancelled || batch._cancelling || this._shutdownInProgress) return;
-    if (batch.tasks.some(t => t.status !== 'pending' && !this._isTerminalTaskStatus(t.status))) return;
-
-    const nextTask = batch.tasks.find(t => t.status === 'pending');
-    if (nextTask) {
-      nextTask.status = 'executing';
-      await this._executeSingleBatchTask(batchId, nextTask.taskId);
-    }
+    return this.taskQueueService.batchExecutor.executeBatchSequential(this, batchId);
   }
 
   async _executeBatchPriority(batchId) {
-    const batch = this.batchTasks.get(batchId);
-    if (!batch || batch._cancelled || batch._cancelling || this._shutdownInProgress) return;
-
-    const runningCount = batch.tasks.filter(t => t.status !== 'pending' && !this._isTerminalTaskStatus(t.status)).length;
-    if (runningCount >= batch.maxConcurrency) return;
-
-    const pendingTasks = batch.tasks
-      .filter(t => t.status === 'pending')
-      .sort((a, b) => b.priority - a.priority);
-
-    const slotsAvailable = batch.maxConcurrency - runningCount;
-    const tasksToStart = pendingTasks.slice(0, slotsAvailable);
-
-    for (const task of tasksToStart) task.status = 'executing';
-    for (const task of tasksToStart) {
-      this._executeSingleBatchTask(batchId, task.taskId).catch(() => {});
-    }
+    return this.taskQueueService.batchExecutor.executeBatchPriority(this, batchId);
   }
 
   async _executeSingleBatchTask(batchId, taskId) {
-    const batch = this.batchTasks.get(batchId);
-    if (!batch || batch._cancelled || batch._cancelling || this._shutdownInProgress) return;
-
-    const task = batch.tasks.find(t => t.taskId === taskId);
-    if (!task || task.status !== 'executing' || task.gatewayTaskId) return;
-
-    let owned;
-    try {
-      // The batch identity is a compatibility view. The existing durable
-      // task owns submission, UI serialization, results and interactions.
-      // Retain the identity before committing, including an uncertain rename.
-      owned = this._createQueuedTask({ task: task.task, projectPath: task.projectPath,
-        newConversation: true }, { queued: true, running: false, queueMessage: 'accepted from batch' }, { deferPersistence: true });
-      task.gatewayTaskId = owned.taskId;
-      this._ensureBackgroundPolling();
-      await this._finalizeBackgroundTask(owned.taskId, owned, 'queued');
-    } catch (e) {
-      if (owned?.statePersistencePending) {
-        // Polling confirms the original queued candidate before any driver
-        // action; a failed commit must not become an orphan or a new task.
-        this._refreshBatchState(batch);
-        return;
-      }
-      task.status = 'error';
-      task.error = safeErrorMessage(e);
-      this._refreshBatchState(batch);
-      this._checkBatchCompletion(batchId);
-    }
+    return this.taskQueueService.batchExecutor.executeSingleBatchTask(this, batchId, taskId);
   }
 
   _refreshBatchState(batch) {
-    for (const item of batch.tasks) {
-      if (!item.gatewayTaskId) continue;
-      const owned = this.taskQueue.get(item.gatewayTaskId);
-      const snapshot = owned || this._historyTaskStatusResponse(this.taskHistoryStore.getTask(item.gatewayTaskId));
-      if (!snapshot) continue;
-      const persistencePending = Boolean(snapshot.statePersistencePending || snapshot.cancelPersistencePending);
-      item.gatewayStatus = snapshot.cancelPersistencePending?.previousStatus
-        || snapshot.statePersistencePending?.previousStatus || snapshot.status;
-      item.status = persistencePending || snapshot.status === 'queued' ? 'executing' : snapshot.status;
-      item.result = snapshot.result || null;
-      item.error = snapshot.error || null;
-      if (snapshot.statePersistencePending) item.statePersistencePending = true;
-      else delete item.statePersistencePending;
-      if (snapshot.cancelPersistencePending) item.cancelPersistencePending = true;
-      else delete item.cancelPersistencePending;
-      if (!persistencePending && snapshot.interactionRequestId) item.interactionRequestId = snapshot.interactionRequestId;
-      else delete item.interactionRequestId;
-    }
-    batch.completedCount = batch.tasks.filter(t => t.status === 'done').length;
-    batch.failedCount = batch.tasks.filter(t => ['error', 'queue_timeout', 'review_rejected'].includes(t.status)).length;
-    batch.cancelledCount = batch.tasks.filter(t => t.status === 'cancelled').length;
-    batch.results = batch.tasks.filter(t => this._isTerminalTaskStatus(t.status)).map(t => ({
-      taskId: t.taskId,
-      ...(t.gatewayTaskId ? { gatewayTaskId: t.gatewayTaskId } : {}),
-      status: t.status,
-      ...(t.result ? { result: withoutTaskTrace(t.result) } : {}),
-      ...(t.error ? { error: t.error } : {})
-    }));
+    return this.taskQueueService.batchExecutor.refreshBatchState(this, batch);
   }
 
   _syncBatchTasksForGatewayTask(taskId) {
-    if (!this.batchTasks?.size) return;
-    for (const batch of this.batchTasks.values()) {
-      if (!batch.tasks.some(t => t.gatewayTaskId === taskId)) continue;
-      this._refreshBatchState(batch);
-      this._checkBatchCompletion(batch.batchId);
-    }
+    return this.taskQueueService.batchExecutor.syncBatchTasksForGatewayTask(this, taskId);
   }
 
   _checkBatchCompletion(batchId) {
-    const batch = this.batchTasks.get(batchId);
-    if (!batch || batch._cancelled || batch._cancelling || this._shutdownInProgress) return;
-
-    const allDone = batch.tasks.every(t => this._isTerminalTaskStatus(t.status)
-      && !t.statePersistencePending && !t.cancelPersistencePending);
-
-    if (allDone) {
-      if (batch.status === 'completed') return;
-      batch.status = 'completed';
-      this._notifyBatchComplete(batch);
-    } else {
-      this._startBatchExecution(batchId);
-    }
+    return this.taskQueueService.batchExecutor.checkBatchCompletion(this, batchId);
   }
 
   async _notifyBatchComplete(batch) {
-    if (!batch.onComplete || batch._notificationSent) return;
-    batch._notificationSent = true;
-
-    try {
-      const payload = {
-        batchId: batch.batchId,
-        status: batch.status,
-        totalCount: batch.totalCount,
-        completedCount: batch.completedCount,
-        failedCount: batch.failedCount,
-        cancelledCount: batch.cancelledCount,
-        completedAt: new Date().toISOString(),
-        results: batch.results
-      };
-
-      await fetch(batch.onComplete, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(10000)
-      });
-    } catch (e) {
-      console.error('[Batch] Notification failed:', e.message);
-    }
+    return this.taskQueueService.batchExecutor.notifyBatchComplete(batch);
   }
 
   _handleBatchStatus(req, res, batchId) {
@@ -3508,17 +2638,7 @@ class Gateway {
   }
 
   _backgroundResultRetryMode(result, task = null) {
-    if (!result || result.needsApproval || result.interrupted) return null;
-    const text = typeof result.text === 'string' ? result.text.trim() : '';
-    if (result.modelError || this._isFailedResultText(text)) return 'resubmit';
-    if (this._isEchoedTaskResult(result, task)) return 'collect';
-    const needsWorkflowCheckpoint = task?.reviewRequired === true
-      || task?.autoContinue === true
-      || (Array.isArray(task?.followupTasks) && task.followupTasks.length > 0);
-    if (needsWorkflowCheckpoint && !this._isReviewableTaskResult(result, task)) return 'collect';
-    if (this._isSuccessfulTaskResult(result, task)) return null;
-    if (result.timedOut || result.truncated || result.streaming || result.stable !== true || !this._hasMeaningfulResultText(text)) return 'collect';
-    return null;
+    return this.taskQueueService.backgroundResultRetryMode(result, task);
   }
 
   async _retryBackgroundTaskAfterResult(taskId, task, result, options = {}) {
@@ -3672,116 +2792,15 @@ class Gateway {
   }
 
   _approvalTaskMatchesActiveSession(task, expectedTaskId, context = {}) {
-    const boundSessionId = typeof task.soloChat?.sessionId === 'string' ? task.soloChat.sessionId.trim() : '';
-    const activeSessionId = typeof context.activeSessionId === 'string' ? context.activeSessionId.trim() : '';
-    if (boundSessionId) return Boolean(activeSessionId && boundSessionId === activeSessionId);
-    // Global decisions apply to the fresh native card. Unbound legacy tasks
-    // remain compatible only without a native identity, or by explicit task ID.
-    return !activeSessionId || Boolean(expectedTaskId);
+    return dialogHandlers.approvalTaskMatchesActiveSession(task, expectedTaskId, context);
   }
 
   _resumeApprovalRequiredTasksAfterDialogAnswer(answer, result = {}, expectedTaskId = null, context = {}) {
-    if (result.success === false) return [];
-    const candidates = Array.from(this.taskQueue.entries())
-      .filter(([taskId, task]) => task.status === 'approval_required'
-        && !task.statePersistencePending && !task.cancelPersistencePending
-        && (!expectedTaskId || taskId === expectedTaskId)
-        && this._approvalTaskMatchesActiveSession(task, expectedTaskId, context))
-      .filter(([, task]) => {
-        const dialogType = String(task.result?.dialogType || '');
-        const question = String(task.result?.question || '');
-        return dialogType === 'review_scope_question'
-          || /review scope|what would you like me to review/i.test(question);
-      });
-    if (candidates.length !== 1) return [];
-    const resumedTaskIds = [];
-    const answeredAt = Date.now();
-
-    for (const [taskId, task] of candidates) {
-      task.status = 'executing';
-      delete task.interactionRequestId;
-      task.submittedToTrae = true;
-      task.submittedAt = task.submittedAt || answeredAt;
-      task.queueState = 'running';
-      task.queueMessage = 'question answered; waiting for Trae result';
-      task.error = null;
-      task.answeredDialog = {
-        answer,
-        selectedOption: result.selectedOption || null,
-        buttonClicked: result.buttonClicked || null,
-        answeredAt
-      };
-
-      this.taskHistoryStore.recordStep(taskId, 'dialog_answered', {
-        success: true,
-        details: task.answeredDialog
-      });
-      this._syncTaskHistoryMirror(task);
-      resumedTaskIds.push(taskId);
-    }
-
-    if (resumedTaskIds.length > 0) {
-      this._persistActiveQueue();
-      this._ensureBackgroundPolling();
-    }
-
-    return resumedTaskIds;
+    return dialogHandlers.resumeApprovalRequiredTasksAfterDialogAnswer(this, answer, result, expectedTaskId, context);
   }
 
   _resumeApprovalRequiredTasksAfterInteraction(action, dialog = {}, result = {}, expectedTaskId = null, context = {}) {
-    const normalizedCommand = String(dialog.command || '').trim();
-    const commandTypes = ['command', 'command_execution', 'command_approval'];
-    const dialogType = String(dialog.dialogType || dialog.type || '');
-    if (result.success === false || !normalizedCommand || dialog.isCommandExec === false
-      || (dialogType && !commandTypes.includes(dialogType))) return [];
-    const candidates = Array.from(this.taskQueue.entries())
-      .filter(([, task]) => task.status === 'approval_required' && !task.statePersistencePending && !task.cancelPersistencePending)
-      .filter(([taskId]) => !expectedTaskId || taskId === expectedTaskId)
-      .filter(([, task]) => this._approvalTaskMatchesActiveSession(task, expectedTaskId, context))
-      .filter(([, task]) => {
-        const taskDialogType = String(task.result?.dialogType || '');
-        if (taskDialogType && !commandTypes.includes(taskDialogType)) return false;
-        const storedCommand = String(task.result?.command || '').trim();
-        if (storedCommand) return storedCommand === normalizedCommand;
-        // Older snapshots stored an explicit run question instead of command.
-        // Preserve that form without accepting arbitrary quoted/logged text.
-        const taskInteractionText = String(task.result?.question || task.result?.text || '').trim();
-        if (taskInteractionText === normalizedCommand) return true;
-        const legacyRunQuestion = /^(?:运行|执行|run|execute)\s+([\s\S]+)$/i.exec(taskInteractionText);
-        return Boolean(legacyRunQuestion && [normalizedCommand, `${normalizedCommand}?`, `${normalizedCommand}？`]
-          .includes(legacyRunQuestion[1].trim()));
-      });
-
-    if (candidates.length !== 1) return [];
-    const selected = candidates[0];
-
-    const [taskId, task] = selected;
-    const resumedAt = Date.now();
-    task.status = 'executing';
-    delete task.interactionRequestId;
-    task.submittedToTrae = true;
-    task.submittedAt = task.submittedAt || resumedAt;
-    task.queueState = 'running';
-    task.queueMessage = `interaction ${action} resolved; waiting for Trae result`;
-    task.error = null;
-    task.answeredDialog = {
-      action,
-      command: normalizedCommand || null,
-      buttonClicked: result.buttonClicked || null,
-      answeredAt: resumedAt
-    };
-
-    this.taskHistoryStore.recordStep(taskId, 'dialog_resolved', {
-      success: true,
-      details: task.answeredDialog
-    });
-    this._syncTaskHistoryMirror(task);
-    this._persistActiveQueue();
-    if (this.wsHandler) {
-      this.wsHandler.notifyTaskStatusChange(taskId, task);
-    }
-    this._ensureBackgroundPolling();
-    return [taskId];
+    return dialogHandlers.resumeApprovalRequiredTasksAfterInteraction(this, action, dialog, result, expectedTaskId, context);
   }
 
   async _handleAdoptCurrentTask(req, res) {
