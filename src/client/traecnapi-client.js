@@ -2,7 +2,10 @@
 
 const http = require('http');
 const { StringDecoder } = require('string_decoder');
-const { normalizeWaitDurationMs: normalizeWaitMs } = require('../http/queue-wait-policy');
+const {
+  normalizeWaitDurationMs: normalizeWaitMs,
+  pickFirstWaitOption,
+} = require('../http/queue-wait-policy');
 
 const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_PORT = 8788;
@@ -238,8 +241,6 @@ class TraeCNApiClient {
   async delegate(task, options = {}) {
     const body = delegationBody(task, options);
     if (options.allowAutoStart) body.allowAutoStart = true;
-    // gateway wraps result in { status: 'done', text, ... };
-    // unwrap the HTTP envelope for clean access by the caller
     const response = await this._request('POST', '/api/delegate', body);
     return response.data || response;
   }
@@ -269,9 +270,12 @@ class TraeCNApiClient {
       throw new Error('taskId is required');
     }
 
-    const pollMs = normalizeWaitMs(options.pollMs || options.pollIntervalMs, DEFAULT_TASK_POLL_MS);
+    const pollMs = normalizeWaitMs(
+      pickFirstWaitOption(options.pollMs, options.pollIntervalMs),
+      DEFAULT_TASK_POLL_MS
+    );
     const timeoutMs = normalizeWaitMs(
-      options.timeoutMs ?? options.waitTimeoutMs,
+      pickFirstWaitOption(options.timeoutMs, options.waitTimeoutMs),
       DEFAULT_TASK_WAIT_TIMEOUT_MS,
       { allowZero: true }
     );

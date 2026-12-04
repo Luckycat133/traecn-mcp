@@ -1,61 +1,54 @@
 'use strict';
 
-const fs = require('fs');
+/**
+ * HTTP Gateway server assembly and runtime lifecycle skeleton.
+ *
+ * Domain responsibilities live in focused collaborators under `src/http/`:
+ *   - `route-table.js` + `handlers/*`: HTTP route matching and endpoint handlers
+ *   - `gateway-http-guards.js`: CORS, auth, rate-limit, idempotency, confirmation, and metrics hooks
+ *   - `cdp-connection-manager.js`: CDP target attachment, mode/workspace management, status & check-in
+ *   - `solo-ownership.js`: Solo conversation target matching, ownership guards, and capture/switching
+ *   - `background-task-lifecycle.js` + `task-finalizer.js`: task transitions, retries, and atomic commits
+ *   - `background-poller.js`: queue-aware background polling and response collection
+ *   - `task-orchestrator.js` + `task-queue-service.js`: durable acceptance, locks, and batch scheduling
+ */
+
 const http = require('http');
-const os = require('os');
-const path = require('path');
-const crypto = require('crypto');
 const { URL } = require('url');
-const packageInfo = require('../../package.json');
-const { normalizeCompletionChecks, hasCompletionChecks, validateCompletionChecks } = require('./completion-checks');
-const { discoverTarget, connectToTarget, resolveCDPEndpoint, fetchCDPTargets, describeCDPSurface } = require('../cdp/discovery');
-const { DomDriver, getConfig } = require('../cdp/dom-driver');
-const { NATIVE_TURN_OWNERSHIP } = require('../cdp/dom-handlers/response-collection');
-const { MockDriver } = require('../cdp/mock-driver');
-const { TraeCNAutomationError } = require('../cdp/errors');
-const { WEB_CONSOLE_CSP, getWebConsoleAsset, renderChatUI } = require('./chat-ui');
-const { generateOpenAPISpec } = require('./openapi');
-const { sanitizeLog, isGenericQueueProbeTask, isLoopbackHost } = require('../shared/utils');
-const { errorToHttpStatus, errorToBody, safeErrorMessage } = require('./error-mapping');
+const { sanitizeLog, isLoopbackHost } = require('../shared/utils');
+const { errorToHttpStatus, errorToBody } = require('./error-mapping');
 const { ConfigManager } = require('../shared/config-manager');
-const { readRuntimeEnv } = require('../config/runtime-schema');
-const { CheckInDriver } = require('../cdp/check-in-driver');
 const { getGlobalStore } = require('../shared/task-history');
 const { TaskEventStore } = require('../shared/task-event-store');
-const { buildCapabilities } = require('../capabilities');
-const { buildConfirmationPlan } = require('../shared/operation-confirmation');
 const requestContext = require('../shared/request-context');
-const { globalMetrics } = require('../shared/metrics');
-const { listCommands } = require('../client/command-set');
 const { WebSocketHandler } = require('./websocket-handler');
-const { isTraeCNRunning } = require('../config/quickstart');
 const { CDPHealthWatcher } = require('../cdp/health-watcher');
-const { DEFAULT_FALLBACK_MODELS } = require('../shared/models');
 const { AuditLogger } = require('../shared/audit-logger');
-const {
-  adapterHandshake,
-  detectTraeEnvironment,
-  isKnownStandaloneAgentVersion,
-  mergeAdapterConfig,
-  selectTraeAdapter
-} = require('../trae-adapters');
-
-// Local alias so the existing call site (`_redactUrl(req.url)`) keeps working
-// after the helpers moved to ./request-gate. The real implementation lives
-// in request-gate.js; this is a one-line shim kept for readability.
-const { redactUrl: _redactUrl } = require('./request-gate');
-const { normalizeUrl, jsonResponse, htmlResponse, staticResponse, parseBody, secureCompare, RateLimiter } = require('./request-gate');
+const { detectTraeEnvironment, selectTraeAdapter } = require('../trae-adapters');
+const { normalizeUrl, jsonResponse, htmlResponse, RateLimiter } = require('./request-gate');
 const { TaskQueueService } = require('./task-queue-service');
 const { TaskOrchestrator } = require('./task-orchestrator');
 const { resolveTaskStorePath } = require('./task-store');
 const { TraeControl } = require('../cdp/trae-control');
 const { matchRoute, resolveHandler } = require('./route-table');
+const { CompletionSignal } = require('./completion-signal');
+const {
+  DEFAULT_QUEUE_FLICKER_GRACE_MS,
+  isTerminalGatewayTaskStatus,
+} = require('./queue-wait-policy');
+const httpGuards = require('./gateway-http-guards');
+const soloOwnership = require('./solo-ownership');
+const cdpConnectionManager = require('./cdp-connection-manager');
+const backgroundTaskLifecycle = require('./background-task-lifecycle');
+const taskFinalizer = require('./task-finalizer');
+const backgroundPoller = require('./background-poller');
+const { DriverRouter: _DriverRouter } = require('./driver-router');
+
 const statusHandlers = require('./handlers/status');
 const tasksHandlers = require('./handlers/tasks');
 const taskEventHandlers = require('./handlers/task-events');
 const delegateHandlers = require('./handlers/delegate');
 const sessionsHandlers = require('./handlers/sessions');
-const soloChatHandlers = require('./handlers/solo-chat');
 const traeControlHandlers = require('./handlers/trae-control');
 const queueHandlers = require('./handlers/queue');
 const taskActionsHandlers = require('./handlers/task-actions');
@@ -66,26 +59,18 @@ const dialogHandlers = require('./handlers/dialog');
 const preflightHandlers = require('./handlers/preflight');
 const configHandlers = require('./handlers/config');
 const driverDispatchHandlers = require('./handlers/driver-dispatch');
-const unifiedAgentHandlers = require('./handlers/unified-agent');
-const { CompletionSignal } = require('./completion-signal');
-const {
-  DEFAULT_QUEUE_FLICKER_GRACE_MS,
-  isTerminalGatewayTaskStatus
-} = require('./queue-wait-policy');
 
-const REQUEST_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const HTTP_SHUTDOWN_GRACE_MS = 5000;
 
 class Gateway {
   constructor(options = {}) {
-    // Initialize ConfigManager first — it owns all config sources
-    // (file + env-var overrides) and exposes a unified getConfig().
-    this.configManager = options.configManager || new ConfigManager({
-      configFile: process.env.TRAECN_CONFIG_FILE,
-      watchEnabled: process.env.TRAECN_CONFIG_WATCH === '1'
-    });
+    this.configManager =
+      options.configManager ||
+      new ConfigManager({
+        configFile: process.env.TRAECN_CONFIG_FILE,
+        watchEnabled: process.env.TRAECN_CONFIG_WATCH === '1',
+      });
 
-    // Read all config from the manager; options override still wins for host/port.
     const config = this.configManager.getConfig();
     this.host = options.host || config.server.host;
     this.port = options.port !== undefined ? options.port : config.server.port;
@@ -94,7 +79,7 @@ class Gateway {
     if (!this.token && !isLoopbackHost(this.host)) {
       throw new Error(
         `Refusing non-loopback gateway bind '${this.host}' without authentication. ` +
-        'Set TRAECN_GATEWAY_TOKEN or bind to a loopback address.'
+          'Set TRAECN_GATEWAY_TOKEN or bind to a loopback address.'
       );
     }
     this.allowedOrigins = config.cors.allowedOrigins;
@@ -107,11 +92,13 @@ class Gateway {
     this.taskHistoryStore = getGlobalStore();
     this.taskEventStore = options.taskEventStore || new TaskEventStore();
     this.auditLogger = options.auditLogger || new AuditLogger();
-    this.completionSignal = options.completionSignal || new CompletionSignal({
-      getTaskEventStore: () => this.taskEventStore,
-      getWebSocketHandler: () => this.wsHandler,
-      logger: console
-    });
+    this.completionSignal =
+      options.completionSignal ||
+      new CompletionSignal({
+        getTaskEventStore: () => this.taskEventStore,
+        getWebSocketHandler: () => this.wsHandler,
+        logger: console,
+      });
 
     this.client = null;
     this.driver = null;
@@ -129,10 +116,6 @@ class Gateway {
     this.isPolling = false;
     this.uiActionChain = Promise.resolve();
     this.lastCheckInDay = null;
-    // taskLocks is owned by taskQueueService.stateMachine (a Map<taskId, boolean>).
-    // Exposed on `this` as a read-only alias for the polling loop's .has()
-    // checks; mutations go through taskQueueService.tryAcquire/release so
-    // the lock contract is explicit and the abstraction is not dead.
     this.taskLocks = null;
     this.activeTimers = new Set();
     this.autoStartTrae = config.traeControl.autoStart;
@@ -150,7 +133,7 @@ class Gateway {
       maxRecoveries: this.autoRecoverMax,
       probeTimeoutMs: this.autoRecoverProbeTimeoutMs,
       logger: console,
-      label: 'Gateway'
+      label: 'Gateway',
     });
     this.traeControl = new TraeControl({
       configManager: this.configManager,
@@ -161,40 +144,44 @@ class Gateway {
       logger: console,
       setTimeoutImpl: (cb, delay) => this._setTimeout(cb, delay),
     });
-    this.activeQueuePersistencePath = this._resolveActiveQueuePersistencePath(config.queue.persistencePath);
+    this.activeQueuePersistencePath = this._resolveActiveQueuePersistencePath(
+      config.queue.persistencePath
+    );
     this.taskQueueService = new TaskQueueService({
       logger: console,
       persistencePath: this.activeQueuePersistencePath,
       taskHistoryStore: this.taskHistoryStore,
       isMockBridge: () => this.mockBridge,
       isTerminalStatus: (status) => this._isTerminalTaskStatus(status),
-      isCancellationConfirmed: taskId => this.taskEventStore.events.some(event => (
-        event.taskId === taskId && event.type === 'task.cancelled' && event.terminal === true
-      )),
-      isTaskFinalizationConfirmed: (taskId, status, interactionRequestId) => this._hasConfirmedTaskStateEvent(taskId, status, interactionRequestId),
+      isCancellationConfirmed: (taskId) =>
+        this.taskEventStore.events.some(
+          (event) =>
+            event.taskId === taskId && event.type === 'task.cancelled' && event.terminal === true
+        ),
+      isTaskFinalizationConfirmed: (taskId, status, interactionRequestId) =>
+        this._hasConfirmedTaskStateEvent(taskId, status, interactionRequestId),
     });
     this.taskQueueService.restore(this.taskQueue);
-    // Point the read-only alias at the state machine's lock map. All
-    // mutations go through taskQueueService.tryAcquire/release.
     this.taskLocks = this.taskQueueService.taskLocks;
 
-    this.taskOrchestrator = options.taskOrchestrator || new TaskOrchestrator({
-      taskHistoryStore: this.taskHistoryStore,
-      taskQueue: this.taskQueue,
-      taskQueueService: this.taskQueueService,
-      getDriverConfig: () => this.driver?.config || {},
-      normalizeFollowupTasks: items => this._normalizeFollowupTasks(items),
-      normalizeFallbackModels: (items, autoModelFallback) => this._normalizeFallbackModels(items, autoModelFallback),
-      modelProbeIntervalMs: value => this._modelProbeIntervalMs(value),
-      normalizeAutoApproveDialog: value => this._normalizeAutoApproveDialog(value),
-      normalizeSoloChatTarget: value => this._normalizeSoloChatTarget(value),
-      syncTaskHistoryMirror: task => this._syncTaskHistoryMirror(task),
-      isTerminalStatus: (status) => this._isTerminalTaskStatus(status)
-    });
+    this.taskOrchestrator =
+      options.taskOrchestrator ||
+      new TaskOrchestrator({
+        taskHistoryStore: this.taskHistoryStore,
+        taskQueue: this.taskQueue,
+        taskQueueService: this.taskQueueService,
+        getDriverConfig: () => this.driver?.config || {},
+        normalizeFollowupTasks: (items) => this._normalizeFollowupTasks(items),
+        normalizeFallbackModels: (items, autoModelFallback) =>
+          this._normalizeFallbackModels(items, autoModelFallback),
+        modelProbeIntervalMs: (value) => this._modelProbeIntervalMs(value),
+        normalizeAutoApproveDialog: (value) => this._normalizeAutoApproveDialog(value),
+        normalizeSoloChatTarget: (value) => this._normalizeSoloChatTarget(value),
+        syncTaskHistoryMirror: (task) => this._syncTaskHistoryMirror(task),
+        isTerminalStatus: (status) => this._isTerminalTaskStatus(status),
+      });
 
-    this.configManager.on('configChanged', (data) => {
-      this._applyConfigChanges(data.changes);
-    });
+    this.configManager.on('configChanged', (data) => this._applyConfigChanges(data.changes));
   }
 
   _applyConfigChanges(changes) {
@@ -202,23 +189,16 @@ class Gateway {
     const fullRefresh = Boolean(changes && (changes['*'] || (changes.previous && changes.next)));
     const changed = (section) => fullRefresh || Boolean(changes && changes[section]);
 
-    // Rate limit — rebuild the limiter with new values.
     if (changed('rateLimit')) {
       this.rateLimiter = new RateLimiter(config.rateLimit.windowMs, config.rateLimit.maxRequests);
     }
-
-    // CORS
     if (changed('cors')) {
       this.allowedOrigins = config.cors.allowedOrigins;
     }
-
-    // Server auth
     if (changed('server')) {
       this.token = config.server.token;
       this.authHeader = config.server.authHeader;
     }
-
-    // Trae control
     if (changed('traeControl')) {
       this.autoStartTrae = config.traeControl.autoStart;
       this.traeControl.autoStartTrae = config.traeControl.autoStart;
@@ -227,8 +207,6 @@ class Gateway {
       this.traeRecoveryWaitMs = config.traeControl.recoveryWaitMs;
       this.traeControl.recoveryWaitMs = config.traeControl.recoveryWaitMs;
     }
-
-    // Auto recover
     if (changed('autoRecover')) {
       this.autoRecover = config.autoRecover.enabled;
       this.healthWatcher.enabled = config.autoRecover.enabled;
@@ -239,14 +217,11 @@ class Gateway {
       this.autoRecoverProbeTimeoutMs = config.autoRecover.probeTimeoutMs;
       this.healthWatcher.probeTimeoutMs = config.autoRecover.probeTimeoutMs;
     }
-
-    // Feature flags
     if (changed('features')) {
       this.debugEndpoints = config.features.debugEndpoints;
       this.mockBridge = config.features.mockBridge;
       this.enforceOperationConfirmation = config.features.enforceOperationConfirmation;
     }
-
     if (changed('queue')) {
       const nextPath = this._resolveActiveQueuePersistencePath(config.queue.persistencePath);
       if (nextPath !== this.activeQueuePersistencePath) {
@@ -258,8 +233,9 @@ class Gateway {
   }
 
   _setTimeout(callback, delay) {
+    if (!this.activeTimers) this.activeTimers = new Set();
     const timer = setTimeout(() => {
-      this.activeTimers.delete(timer);
+      this.activeTimers?.delete(timer);
       callback();
     }, delay);
     this.activeTimers.add(timer);
@@ -268,13 +244,33 @@ class Gateway {
 
   _clearTimeout(timer) {
     clearTimeout(timer);
-    this.activeTimers.delete(timer);
+    this.activeTimers?.delete(timer);
+  }
+
+  _setInterval(callback, interval) {
+    if (!this.activeTimers) this.activeTimers = new Set();
+    const timer = setInterval(callback, interval);
+    this.activeTimers.add(timer);
+    return timer;
+  }
+
+  _clearInterval(timer) {
+    clearInterval(timer);
+    this.activeTimers?.delete(timer);
+  }
+
+  _clearAllTimers() {
+    if (!this.activeTimers) return;
+    for (const timer of this.activeTimers) clearTimeout(timer);
+    this.activeTimers.clear();
   }
 
   async _withUiActionLock(action) {
     const previous = this.uiActionChain || Promise.resolve();
     let release;
-    this.uiActionChain = new Promise(resolve => { release = resolve; });
+    this.uiActionChain = new Promise((resolve) => {
+      release = resolve;
+    });
     await previous.catch(() => {});
     try {
       this.uiActionInFlight = (this.uiActionInFlight || 0) + 1;
@@ -283,58 +279,6 @@ class Gateway {
       this.uiActionInFlight = Math.max(0, (this.uiActionInFlight || 1) - 1);
       release();
     }
-  }
-
-  async _runCheckIn({ claim = false, scheduled = false } = {}) {
-    if (this.mockBridge || this._shutdownInProgress) return { state: 'unavailable' };
-
-    return this._withUiActionLock(async () => {
-      if (this._shutdownInProgress) return { state: 'unavailable' };
-      if (scheduled && !this.client?.isConnected) {
-        try {
-          const target = await discoverTarget();
-          if (target.surface !== 'workspace') return { state: 'unavailable' };
-          await this._connectTraeTarget(target);
-        } catch {
-          return { state: 'unavailable' };
-        }
-      } else {
-        await this._ensureConnection();
-      }
-      if (this._shutdownInProgress || !isKnownStandaloneAgentVersion(this.traeEnvironment?.appVersion) || !this.client?.isConnected) {
-        return { state: 'unavailable' };
-      }
-      const driver = new CheckInDriver(this.client);
-      if (!claim) return driver.status();
-
-      const day = new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
-      if (this.lastCheckInDay === day) {
-        if (scheduled) return { state: 'already_attempted', day };
-        const status = await driver.status();
-        return status.checkedIn ? { ...status, state: 'already_claimed' } : { ...status, state: 'already_attempted' };
-      }
-      const result = await driver.claim();
-      if (result.attempted || result.checkedIn) this.lastCheckInDay = result.day || day;
-      return result;
-    });
-  }
-
-  _startAutoCheckIn() {
-    if (readRuntimeEnv('TRAECN_AUTO_CHECK_IN') !== '1' || this.mockBridge) return;
-    const tick = () => {
-      if (this.uiActionInFlight || this._shutdownInProgress) return;
-      this._runCheckIn({ claim: true, scheduled: true }).then(result => {
-        if (result.attempted) console.log('[Gateway] Daily check-in:', result.state, result.day);
-      }).catch(() => console.warn('[Gateway] Daily check-in status unavailable'));
-    };
-    this._setTimeout(tick, 1000);
-    this._setInterval(tick, 60 * 60 * 1000);
-  }
-
-  _setInterval(callback, interval) {
-    const timer = setInterval(callback, interval);
-    this.activeTimers.add(timer);
-    return timer;
   }
 
   _resolveActiveQueuePersistencePath(configuredPath) {
@@ -355,9 +299,6 @@ class Gateway {
   }
 
   async _attemptTraeRecovery(reason) {
-    // Delegate to TraeControl but mirror `lastTraeRecoveryAt` on Gateway so
-    // existing tests + observability that read this.lastTraeRecoveryAt keep
-    // working unchanged.
     const result = await this.traeControl.attemptRecovery(reason);
     if (result || this.traeControl.lastRecoveryAt) {
       this.lastTraeRecoveryAt = this.traeControl.lastRecoveryAt;
@@ -365,101 +306,7 @@ class Gateway {
     return result;
   }
 
-  _normalizeFollowupTasks(items) {
-    if (!Array.isArray(items)) return [];
-    return items
-      .map(item => {
-        if (typeof item === 'string') {
-          return { task: item, reviewRequired: true };
-        }
-        if (!item || typeof item !== 'object' || typeof item.task !== 'string') return null;
-        const completionChecks = normalizeCompletionChecks(item.completionChecks || item);
-        const normalized = {
-          task: item.task,
-          reviewRequired: item.reviewRequired !== false,
-          autoContinue: item.autoContinue === true,
-          includeProcessText: item.includeProcessText === true
-        };
-        const autoApproveDialog = this._normalizeAutoApproveDialog(item.autoApproveDialog);
-        if (autoApproveDialog !== null) normalized.autoApproveDialog = autoApproveDialog;
-        if (hasCompletionChecks(completionChecks)) normalized.completionChecks = completionChecks;
-        return normalized;
-      })
-      .filter(item => item && item.task && item.task.length <= 100000)
-      .filter(item => !isGenericQueueProbeTask(item.task));
-  }
-
-  _normalizeAutoApproveDialog(value) {
-    if (value === true) return 'auto';
-    if (value === false || value === null || value === undefined || value === '') return null;
-    if (typeof value === 'string') return value.trim() || null;
-    return null;
-  }
-
-  async _assertProjectWorkspace(projectPath) {
-    const requestedPath = typeof projectPath === 'string' ? projectPath.trim() : '';
-    if (!requestedPath || this.mockBridge) return null;
-    if (!this.driver || typeof this.driver.getWorkspaceContext !== 'function') return null;
-
-    const workspace = await this.driver.getWorkspaceContext();
-    const canonicalPath = value => {
-      const resolved = path.resolve(value);
-      try { return fs.realpathSync(resolved); } catch { return resolved; }
-    };
-    const normalizedRequestedPath = canonicalPath(requestedPath);
-    const requestedFolder = path.basename(normalizedRequestedPath);
-    const observedFolder = String(workspace?.folderName || '').trim();
-    const observedTitle = String(workspace?.title || '').trim();
-    // A legacy title-only folder can itself contain the editor separator.
-    // Preserve that exact identity without inferring a path from the title.
-    const currentFolder = observedFolder && observedTitle === requestedFolder ? observedTitle : observedFolder;
-    if (!currentFolder) {
-      throw TraeCNAutomationError.workspaceContextUnavailable(requestedPath);
-    }
-    const rawCurrentPath = String(workspace?.rootPath || '').trim();
-    const expandedCurrentPath = rawCurrentPath.startsWith('~/')
-      ? path.join(os.homedir(), rawCurrentPath.slice(2))
-      : rawCurrentPath;
-    const currentPath = expandedCurrentPath ? canonicalPath(expandedCurrentPath) : null;
-    if ((currentPath && currentPath !== normalizedRequestedPath) ||
-        (!currentPath && currentFolder !== requestedFolder)) {
-      throw TraeCNAutomationError.projectNotOpen(
-        normalizedRequestedPath,
-        requestedFolder,
-        currentFolder,
-        currentPath
-      );
-    }
-    return { requestedPath: normalizedRequestedPath, requestedFolder, currentFolder, currentPath };
-  }
-
-  _normalizeFallbackModels(items, autoModelFallback = false) {
-    const rawItems = Array.isArray(items)
-      ? items
-      : (typeof items === 'string' ? items.split(',') : []);
-    const candidateItems = rawItems.length > 0
-      ? rawItems
-      : (autoModelFallback ? DEFAULT_FALLBACK_MODELS : []);
-    const seen = new Set();
-    return candidateItems
-      .map(item => String(item || '').trim())
-      .filter(item => item && item.length <= 120)
-      .filter(item => {
-        const key = item.toLowerCase();
-        if (seen.has(key)) return false;
-        seen.add(key);
-        return true;
-      })
-      .slice(0, 12);
-  }
-
-  _modelProbeIntervalMs(value) {
-    return this.taskQueueService.modelProbeIntervalMs(value);
-  }
-
   _createQueuedTask(body, queueStatus = {}, options = {}) {
-    // Keep the extracted boundary aligned with Gateway-owned stores. Tests,
-    // recovery, and embedders may replace these dependencies after startup.
     this.taskOrchestrator.taskHistoryStore = this.taskHistoryStore;
     this.taskOrchestrator.taskQueue = this.taskQueue;
     this.taskOrchestrator.taskQueueService = this.taskQueueService;
@@ -478,660 +325,32 @@ class Gateway {
       content,
       timestamp: new Date().toISOString(),
       ...(message.taskId ? { taskId: message.taskId } : {}),
-      ...(message.status ? { status: message.status } : {})
+      ...(message.status ? { status: message.status } : {}),
     });
     return true;
   }
 
-  _maybeExtendQueuedTaskDeadline(task, queueStatus = {}) {
-    return this.taskQueueService.stateMachine.maybeExtendDeadline(task, queueStatus, {
-      driverConfig: this.driver?.config,
-      taskHistoryStore: this.taskHistoryStore
-    });
-  }
-
-  _updateQueuedTaskSnapshot(task, queueStatus = {}) {
-    return this.taskQueueService.stateMachine.updateSnapshot(task, queueStatus, {
-      graceMs: this._queueFlickerGraceMs()
-    });
-  }
-
-  _queueFlickerGraceMs() {
-    return this.taskQueueService.stateMachine.getFlickerGraceMs({
-      driverConfig: this.driver?.config,
-      configManager: this.configManager,
-      fallback: DEFAULT_QUEUE_FLICKER_GRACE_MS
-    });
-  }
-
-  _hasRecentSubmittedQueueSnapshot(task, now = Date.now()) {
-    return this.taskQueueService.stateMachine.hasRecentSubmittedSnapshot(task, now, {
-      graceMs: this._queueFlickerGraceMs()
-    });
-  }
-
-  _applyRecentQueueSnapshot(status = {}) {
-    return this.taskQueueService.stateMachine.applyRecentSnapshot(status, this.taskQueue, {
-      graceMs: this._queueFlickerGraceMs()
-    });
-  }
-
-  _queueDetailsFromStatus(queueStatus = {}, fallbackModel = null) {
-    return this.taskQueueService.getDetailsFromStatus(queueStatus, fallbackModel);
-  }
-
-  _normalizeModelSwitchResult(switchResult) {
-    return this.taskQueueService.normalizeModelSwitchResult(switchResult);
-  }
-
-  async _probeFallbackModels(task, options = {}) {
-    const models = this._normalizeFallbackModels(task?.fallbackModels, false);
-    const now = Date.now();
-    if (!task || models.length === 0) {
-      return { attempted: false, ready: false, results: [], queueStatus: null };
-    }
-    if (task.nextModelProbeAt && now < task.nextModelProbeAt) {
-      return { attempted: false, ready: false, results: task.modelProbeResults || [], queueStatus: null };
-    }
-
-    const results = [];
-    let selectedQueueStatus = null;
-    let selectedModel = null;
-    for (const model of models) {
-      const startedAt = Date.now();
-      try {
-        const switchResult = await this.driver.switchModel(model);
-        const normalizedSwitch = this._normalizeModelSwitchResult(switchResult);
-        if (!normalizedSwitch.success) {
-          results.push({
-            model,
-            ok: false,
-            error: normalizedSwitch.error || 'Model switch failed',
-            switchResult: normalizedSwitch.switchResult || switchResult,
-            elapsedMs: Date.now() - startedAt
-          });
-          continue;
-        }
-        const status = await this.driver.checkQueueStatus();
-        const ready = status.running !== true && status.queued !== true;
-        const probeResult = {
-          model: normalizedSwitch.model || model,
-          requestedModel: model,
-          ok: true,
-          ready,
-          queued: status.queued === true,
-          running: status.running === true,
-          canSubmit: status.canSubmit === true,
-          switchResult: normalizedSwitch.switchResult || switchResult,
-          queueDetails: this._queueDetailsFromStatus(status, normalizedSwitch.model || model),
-          elapsedMs: Date.now() - startedAt
-        };
-        results.push(probeResult);
-        selectedQueueStatus = status;
-        selectedModel = probeResult.model;
-        if (ready) break;
-      } catch (err) {
-        results.push({
-          model,
-          ok: false,
-          error: safeErrorMessage(err),
-          elapsedMs: Date.now() - startedAt
-        });
-      }
-    }
-
-    task.lastModelProbeAt = now;
-    task.nextModelProbeAt = now + this._modelProbeIntervalMs(task.modelProbeIntervalMs);
-    task.modelProbeResults = results;
-    if (selectedModel) task.currentModel = selectedModel;
-    if (selectedQueueStatus) this._updateQueuedTaskSnapshot(task, selectedQueueStatus);
-    if (options.recordHistory !== false && this.taskHistoryStore && typeof this.taskHistoryStore.recordStep === 'function') {
-      this.taskHistoryStore.recordStep(task.taskId, 'model_probe', {
-        details: {
-          attemptedModels: models,
-          selectedModel,
-          ready: selectedQueueStatus ? (selectedQueueStatus.running !== true && (selectedQueueStatus.queued !== true || selectedQueueStatus.canSubmit === true)) : false,
-          results: results.map(result => ({
-            model: result.model,
-            ok: result.ok,
-            ready: result.ready === true,
-            queued: result.queued === true,
-            running: result.running === true,
-            canSubmit: result.canSubmit === true,
-            error: result.error || null
-          }))
-        }
-      });
-    }
-    return {
-      attempted: true,
-      ready: selectedQueueStatus ? (selectedQueueStatus.running !== true && selectedQueueStatus.queued !== true) : false,
-      selectedModel,
-      queueStatus: selectedQueueStatus,
-      results
-    };
-  }
-
-  async _refreshQueuedTaskSnapshot(task) {
-    if (!task || task.status !== 'queued' || this.mockBridge) return;
-    try {
-      await this._ensureConnection();
-      const queueStatus = await this.driver.checkQueueStatus();
-      this._updateQueuedTaskSnapshot(task, queueStatus);
-    } catch (err) {
-      console.error('[TaskStatus] queue snapshot refresh failed:', err.message);
-    }
-  }
-
-  async _refreshExecutingTaskSnapshot(task) {
-    if (!task || task.status !== 'executing' || this.mockBridge) return;
-    try {
-      await this._ensureConnection();
-      const queueStatus = await this.driver.checkQueueStatus();
-      this._updateQueuedTaskSnapshot(task, queueStatus);
-    } catch (err) {
-      console.error('[TaskStatus] executing snapshot refresh failed:', err.message);
-    }
-  }
-
-  async _emitTaskNotification(taskId, task, eventType, extra = {}) {
-    return this.completionSignal.emit(taskId, task, eventType, extra);
-  }
-
-  async _recoverAwaitingReviewFromGate(task) {
-    if (!this.driver || typeof this.driver.checkTaskReviewGate !== 'function') return null;
-    try {
-      const gate = await this.driver.checkTaskReviewGate();
-      if (!gate.awaitingReview || !gate.taskCompleted) return null;
-
-      let panelText = '';
-      if (typeof this.driver._captureIdePanelText === 'function') {
-        panelText = await this.driver._captureIdePanelText();
-      }
-
-      const text = panelText || 'Trae 已生成结果，但当前停在内部审查闸口，等待审查决定。';
-      return {
-        text,
-        stable: true,
-        elapsedMs: Date.now() - task.createdAt,
-        timedOut: false,
-        needsApproval: false,
-        reviewGatePending: true
-      };
-    } catch (err) {
-      console.error('[Queue] review gate recovery failed:', err.message);
-      return null;
-    }
-  }
-
-  _isReviewableResult(result) {
-    return this.taskQueueService.isReviewableResult(result);
-  }
-
-  _isEchoedTaskResult(result, task = null) {
-    return this.taskQueueService.batchExecutor._isEchoedTaskResult(result, task);
-  }
-
-  _isReviewableTaskResult(result, task = null) {
-    return this.taskQueueService.batchExecutor._isReviewableTaskResult(result, task);
-  }
-
-  _isSuccessfulTaskResult(result, task = null) {
-    return this.taskQueueService.batchExecutor._isSuccessfulTaskResult(result, task);
-  }
-
-  _hasStrongCompletionEvidence(text) {
-    return this.taskQueueService.batchExecutor._hasStrongCompletionEvidence(text);
-  }
-
-  _isSuccessfulResult(result) {
-    return this.taskQueueService.isSuccessfulResult(result);
-  }
-
-  _hasMeaningfulResultText(text) {
-    return this.taskQueueService.stateMachine._hasMeaningfulResultText(text);
-  }
-
-  _isFailedResultText(text) {
-    return this.taskQueueService.stateMachine._isFailedResultText(text);
-  }
-
-  _isWorkbenchChromeResultText(text) {
-    return this.taskQueueService.stateMachine._isWorkbenchChromeResultText(text);
-  }
-
-  _parseQueuePositionFromText(text) {
-    return this.taskQueueService.stateMachine.parseQueuePositionFromText(text);
-  }
-
-  _looksLikeQueueNotice(text) {
-    return this.taskQueueService.looksLikeQueueNotice(text);
-  }
-
-  _isQueuedTaskResult(result) {
-    return this.taskQueueService.isQueuedTaskResult(result);
-  }
-
-  _keepSubmittedTaskWaitingInQueue(taskId, task, result = {}) {
-    const text = typeof result.text === 'string' ? result.text : '';
-    const queuePosition = result.queuePosition || this._parseQueuePositionFromText(text);
-    task.status = 'executing';
-    delete task.interactionRequestId;
-    task.submittedToTrae = true;
-    task.queueState = 'queued';
-    task.queuePosition = queuePosition || task.queuePosition || null;
-    task.queueEstimatedWait = result.queueEstimatedWait || task.queueEstimatedWait || null;
-    task.queueMessage = result.queueMessage
-      || (queuePosition ? `排在第 ${queuePosition} 位` : task.queueMessage)
-      || 'Trae request is still queued';
-    task.currentModel = result.currentModel || task.currentModel || null;
-    task.queueCanSubmit = false;
-    task.lastQueueSeenAt = Date.now();
-    task.error = null;
-
-    this.taskHistoryStore.recordStep(taskId, 'queue_wait_continues', {
-      success: true,
-      details: {
-        queuePosition: task.queuePosition,
-        queueMessage: task.queueMessage,
-        currentModel: task.currentModel,
-        elapsedMs: result.elapsedMs || null,
-        timedOut: result.timedOut === true
-      }
-    });
-    if (this.wsHandler) {
-      this.wsHandler.notifyTaskStatusChange(taskId, task);
-    }
-    this._syncTaskHistoryMirror(task);
-    this._persistActiveQueue();
-  }
-
-  _defaultQuestionDialogAnswer(result = {}, action = 'auto') {
-    return this.taskQueueService.defaultQuestionDialogAnswer(result, action);
-  }
-
-  async _tryAutoApproveTaskDialog(taskId, task, result = {}) {
-    if (task.cancelRequested || task.statePersistencePending || this._isTerminalTaskStatus(task.status)) return true;
-    const action = this._normalizeAutoApproveDialog(task.autoApproveDialog);
-    if (!action || !this.driver) return false;
-
-    let approvalResult;
-    let selectedAction;
-    try {
-      const isQuestion = result.dialogType === 'review_scope_question'
-        || /review scope|what would you like me to review/i.test(result.question || '');
-      if (isQuestion && typeof this.driver.answerQuestionDialog === 'function') {
-        selectedAction = 'answer';
-        const answer = this._defaultQuestionDialogAnswer(result, action);
-        approvalResult = await this.driver.answerQuestionDialog(answer);
-      } else {
-        const dialog = await this.driver.checkForApprovalDialog();
-        if (task.cancelRequested || task.statePersistencePending || this._isTerminalTaskStatus(task.status)) return true;
-        if (!dialog.needsApproval) return false;
-        if (dialog.isCommandExec) {
-          return false;
-        }
-        selectedAction = action === 'auto'
-          ? (dialog.canAutoApprove ? 'trust' : 'allow')
-          : action;
-        approvalResult = await this.driver.approveDialog(selectedAction);
-      }
-    } catch (err) {
-      this.taskHistoryStore.recordStep(taskId, 'dialog_auto_approval_failed', {
-        success: false,
-        error: safeErrorMessage(err),
-        details: {
-          action,
-          dialogType: result.dialogType || null
-        }
-      });
-      this._syncTaskHistoryMirror(task);
-      this._persistActiveQueue();
-      return false;
-    }
-
-    if (task.cancelRequested || task.statePersistencePending || this._isTerminalTaskStatus(task.status)) return true;
-    if (!approvalResult || approvalResult.success !== true) {
-      this.taskHistoryStore.recordStep(taskId, 'dialog_auto_approval_failed', {
-        success: false,
-        error: approvalResult?.error || 'Dialog auto approval failed',
-        details: {
-          action: selectedAction,
-          dialogType: result.dialogType || null,
-          selectedOption: approvalResult?.selectedOption || null,
-          buttonClicked: approvalResult?.buttonClicked || null
-        }
-      });
-      this._syncTaskHistoryMirror(task);
-      this._persistActiveQueue();
-      return false;
-    }
-
-    task.status = 'executing';
-    delete task.interactionRequestId;
-    task.submittedToTrae = true;
-    task.submittedAt = task.submittedAt || Date.now();
-    task.queueState = 'running';
-    task.queueMessage = 'dialog auto-approved; waiting for Trae result';
-    task.error = null;
-    task.result = null;
-    task.answeredDialog = {
-      action: selectedAction,
-      autoApproveDialog: action,
-      dialogType: result.dialogType || null,
-      question: result.question || null,
-      selectedOption: approvalResult.selectedOption || null,
-      buttonClicked: approvalResult.buttonClicked || null,
-      answeredAt: Date.now()
-    };
-    this.taskHistoryStore.recordStep(taskId, 'dialog_auto_approved', {
-      success: true,
-      details: task.answeredDialog
-    });
-    if (this.wsHandler) {
-      this.wsHandler.notifyTaskStatusChange(taskId, task);
-    }
-    this._syncTaskHistoryMirror(task);
-    this._persistActiveQueue();
-    return true;
-  }
-
-  _isIncompleteReviewText(text) {
-    return this.taskQueueService.isIncompleteReviewText(text);
-  }
-
-  async _finalizeBackgroundTask(taskId, task, status, payload = {}) {
-    if (task.cancelRequested && status !== 'cancelled') return false;
-    if (task.statePersistencePending && task.statePersistencePending.status !== status
-      && !(status === 'cancelled' && payload.cancelRequested === true && !this._isTerminalTaskStatus(task.status))) return false;
-    if (!this._taskFinalizations) this._taskFinalizations = new Map();
-    const inFlight = this._taskFinalizations.get(taskId);
-    if (inFlight) {
-      await inFlight;
-      return this._finalizeBackgroundTask(taskId, task, status, payload);
-    }
-    const finalization = this._commitBackgroundTaskState(taskId, task, status, payload);
-    this._taskFinalizations.set(taskId, finalization);
-    try {
-      return await finalization;
-    } finally {
-      if (this._taskFinalizations.get(taskId) === finalization) this._taskFinalizations.delete(taskId);
-    }
-  }
-
-  async _commitBackgroundTaskState(taskId, task, status, payload = {}) {
-    const pendingCancellation = status === 'cancelled' ? task.cancelPersistencePending : null;
-    const pendingState = task.statePersistencePending;
-    const supersedingCheckpoint = status === 'cancelled' && payload.cancelRequested === true
-      && pendingState && !this._isTerminalTaskStatus(task.status);
-    if (pendingState && pendingState.status !== status && !supersedingCheckpoint) return false;
-    if (this._isTerminalTaskStatus(task.status) && !pendingCancellation && !pendingState) return false;
-    if (task.cancelRequested && status !== 'cancelled') return false;
-    if (pendingState && !supersedingCheckpoint) payload = {};
-    const previousTask = status === 'cancelled' ? { ...task } : null;
-    if (supersedingCheckpoint) delete task.statePersistencePending;
-    const previousStatus = pendingCancellation?.previousStatus || pendingState?.previousStatus || task.status;
-    task.status = status;
-    if (status === 'cancelled' && payload.cancelRequested === true) {
-      task.cancelRequested = true;
-      task.cancelledAt = payload.cancelledAt || Date.now();
-    }
-    if (this._isTerminalTaskStatus(status)) {
-      task.completedAt = task.completedAt || new Date().toISOString();
-    }
-    if (['approval_required', 'awaiting_review'].includes(status)) {
-      if ((!pendingState && previousStatus !== status) || !task.interactionRequestId) {
-        task.interactionRequestId = `interaction-${crypto.randomUUID()}`;
-      }
-    } else {
-      delete task.interactionRequestId;
-    }
-    if (payload.result !== undefined) task.result = payload.result;
-    if (payload.error !== undefined) task.error = payload.error;
-    if (payload.reviewDecision !== undefined) task.reviewDecision = payload.reviewDecision;
-    if (payload.reviewNotes !== undefined) task.reviewNotes = payload.reviewNotes;
-    if (payload.nextTaskId !== undefined) task.nextTaskId = payload.nextTaskId;
-    if (status === 'cancelled') task.cancelPersistencePending = { ...pendingCancellation, previousStatus };
-    else task.statePersistencePending = { previousStatus, status };
-
-    try {
-      const terminalStatePersisted = this.taskOrchestrator.recordTerminalTask(task);
-      if (!terminalStatePersisted) {
-        throw TraeCNAutomationError.taskStoreUnavailable(this.taskQueueService.getPersistenceHealth?.() || {});
-      }
-    } catch (error) {
-      const health = this.taskQueueService.getPersistenceHealth?.() || {};
-      if (previousTask && health.lastPersistError?.snapshotCommitted) {
-        // The primary already contains cancellation, but its directory fsync
-        // failed or was interrupted. Retain that state to block late work;
-        // retry the same cancellation before stopping or announcing it.
-        task.cancelPersistencePending = { ...pendingCancellation, previousStatus };
-      } else if (previousTask) {
-        for (const key of Object.keys(task)) delete task[key];
-        Object.assign(task, previousTask);
-      }
-      const persistenceError = error.code === 'TASK_STORE_UNAVAILABLE'
-        ? error
-        : TraeCNAutomationError.taskStoreUnavailable(health);
-      persistenceError.message = status !== 'cancelled'
-        ? 'Task state persistence could not be confirmed. The result is retained for storage retry.'
-        : (task.cancelPersistencePending
-          ? 'Task cancellation persistence could not be confirmed. Retry after restoring task storage.'
-          : 'Task cancellation could not be persisted; no cancellation was applied. Retry after restoring task storage.');
-      throw persistenceError;
-    }
-    // Stop only after cancellation commits. A recovered request must prove
-    // its original native identity under the UI lock before clicking stop.
-    const needsNativeStop = status === 'cancelled' && task.cancelRequested === true
-      && previousStatus === 'executing' && task.submittedToTrae === true
-      && !Object.prototype.hasOwnProperty.call(task, 'stopResult');
-    if (needsNativeStop && !this.driver) await this._ensureConnection();
-    if (needsNativeStop && typeof this.driver?.stopGeneration !== 'function') {
-      throw new Error('The connected driver cannot stop submitted work');
-    }
-    const stopNative = async () => {
-      try {
-        task.stopResult = await this.driver.stopGeneration(task.soloChat?.sessionId);
-      } catch (error) {
-        task.stopResult = { success: false, error: error.message };
-      }
-      return task.stopResult;
-    };
-    const recoveredStop = needsNativeStop && pendingCancellation?.verifyNativeIdentity === true;
-    if (recoveredStop) {
-      await this._withUiActionLock(async () => {
-        const expected = typeof task.soloChat?.sessionId === 'string' ? task.soloChat.sessionId.trim() : '';
-        const active = expected && typeof this.driver.getActiveSoloChat === 'function'
-          ? await this.driver.getActiveSoloChat() : null;
-        if (!expected || active?.active?.sessionId !== expected) {
-          throw Object.assign(new Error('Cancellation recovery requires the original native conversation to be active.'), {
-            statusCode: 409, code: 'task_cancellation_conflict'
-          });
-        }
-        await stopNative();
-      });
-    }
-    // Normal cancellation still stops concurrently with notification delivery.
-    const stopping = needsNativeStop && !recoveredStop ? stopNative() : null;
-
-    const eventType = {
-      done: 'task.completed', awaiting_review: 'task.review_required',
-      approval_required: 'task.approval_required', review_rejected: 'task.review_rejected',
-      queue_timeout: 'task.queue_timeout', error: 'task.error', cancelled: 'task.cancelled'
-    }[status];
-    try {
-      if (eventType && !this._hasConfirmedTaskStateEvent(taskId, status, task.interactionRequestId)) {
-        const notification = await this._emitTaskNotification(taskId, task, eventType,
-          status === 'awaiting_review' ? { remainingFollowups: task.followupTasks?.length || 0 } : {});
-        if (notification?.recorded === false) {
-          throw TraeCNAutomationError.taskStoreUnavailable(this.taskEventStore?.getHealth?.() || {});
-        }
-      }
-    } catch (error) {
-      if (stopping) await stopping;
-      if (status === 'cancelled') task.statePersistencePending = { previousStatus, status };
-      // Keep the already committed candidate (and any completed stop result)
-      // in tasks[] until its completion event can be durably recorded.
-      this._persistActiveQueue();
-      const persistenceError = error.code === 'TASK_STORE_UNAVAILABLE'
-        ? error : TraeCNAutomationError.taskStoreUnavailable(this.taskEventStore?.getHealth?.() || {});
-      persistenceError.message = 'Task state is retained, but its completion event could not be confirmed. Retry after restoring event storage.';
-      throw persistenceError;
-    }
-    if (stopping) await stopping;
-    delete task.cancelPersistencePending;
-    delete task.statePersistencePending;
-
-    if (task.sessionId && !task.sessionResultRecorded && ['done', 'awaiting_review', 'approval_required', 'review_rejected', 'queue_timeout', 'error', 'cancelled'].includes(status)) {
+  _recordTaskSessionResult(taskId, task, status) {
+    if (
+      task.sessionId &&
+      !task.sessionResultRecorded &&
+      [
+        'done',
+        'awaiting_review',
+        'approval_required',
+        'review_rejected',
+        'queue_timeout',
+        'error',
+        'cancelled',
+      ].includes(status)
+    ) {
       const resultText = typeof task.result?.text === 'string' ? task.result.text.trim() : '';
       const errorText = task.error ? `Error: ${task.error}` : '';
       const content = resultText || errorText || `Task ${status}`;
-      if (this._appendSessionMessage(task.sessionId, {
-        role: 'assistant',
-        content,
-        taskId,
-        status
-      })) {
+      if (this._appendSessionMessage(task.sessionId, { role: 'assistant', content, taskId, status })) {
         task.sessionResultRecorded = true;
       }
     }
-
-    this.taskHistoryStore.recordStep(taskId, status, {
-      success: status !== 'error' && status !== 'queue_timeout',
-      error: task.error || null,
-      details: {
-        reviewDecision: task.reviewDecision || null,
-        nextTaskId: task.nextTaskId || null
-      }
-    });
-
-    if (status === 'done') {
-      this.taskHistoryStore.completeTask(taskId, task.result, {
-        elapsedMs: task.result?.elapsedMs || Date.now() - task.createdAt
-      });
-    } else if (status === 'review_rejected') {
-      this.taskHistoryStore.cancelTask(taskId);
-    } else if (status === 'queue_timeout') {
-      this.taskHistoryStore.failTask(taskId, task.error || 'Task exceeded queue wait timeout');
-    } else if (status === 'error') {
-      this.taskHistoryStore.failTask(taskId, task.error || payload.error || 'Unknown error');
-    } else if (status === 'cancelled') {
-      this.taskHistoryStore.cancelTask(taskId);
-    }
-
-    if (this.wsHandler) {
-      this.wsHandler.notifyTaskStatusChange(taskId, task);
-    }
-    this._syncTaskHistoryMirror(task);
-    this._persistActiveQueue();
-    this._syncBatchTasksForGatewayTask(taskId);
-    return true;
-  }
-
-  async _continueReviewedTask(taskId, task, decision, notes = '') {
-    if (task.statePersistencePending) {
-      if (task.reviewDecision !== decision || task.reviewNotes !== notes) {
-        throw TraeCNAutomationError.reviewGateBlocked('The review decision is already pending persistence; retry the original decision.');
-      }
-      await this._finalizeBackgroundTask(taskId, task, task.statePersistencePending.status);
-      if (task.nextTaskId) {
-        this._ensureBackgroundPolling();
-        return {
-          taskId, status: 'continued', reviewDecision: decision, nextTaskId: task.nextTaskId,
-          remainingFollowups: this.taskQueue.get(task.nextTaskId)?.followupTasks?.length || 0
-        };
-      }
-      return { taskId, status: task.status, reviewDecision: decision };
-    }
-    if (task.cancelRequested || task.statePersistencePending || this._isTerminalTaskStatus(task.status)) {
-      return { taskId, status: task.status };
-    }
-    task.reviewDecision = decision;
-    task.reviewNotes = notes;
-
-    if (decision === 'reject') {
-      await this._finalizeBackgroundTask(taskId, task, 'review_rejected', {
-        reviewDecision: decision,
-        reviewNotes: notes
-      });
-      return { taskId, status: task.status, reviewDecision: decision };
-    }
-
-    if (!task.followupTasks || task.followupTasks.length === 0) {
-      await this._finalizeBackgroundTask(taskId, task, 'done', {
-        result: task.result,
-        reviewDecision: decision,
-        reviewNotes: notes
-      });
-      return { taskId, status: task.status, reviewDecision: decision };
-    }
-
-    const [nextSpec, ...remainingFollowups] = task.followupTasks;
-    const nextTask = task.nextTaskId ? this.taskQueue.get(task.nextTaskId) : this._createQueuedTask({
-      task: nextSpec.task,
-      projectPath: task.projectPath || null,
-      includeProcessText: nextSpec.includeProcessText === true,
-      reviewRequired: nextSpec.reviewRequired !== false,
-      autoContinue: task.autoContinue === true || nextSpec.autoContinue === true,
-      followupTasks: remainingFollowups,
-      completionChecks: nextSpec.completionChecks,
-      autoApproveDialog: nextSpec.autoApproveDialog || task.autoApproveDialog || null,
-      notifyUrl: task.notifyUrl,
-      chatId: task.chatId,
-      soloChat: task.soloChat,
-      fallbackModels: task.fallbackModels || [],
-      modelProbeIntervalMs: task.modelProbeIntervalMs
-    }, { queued: true, queueMessage: '等待上一审查通过后继续执行' }, { deferPersistence: true });
-    if (nextTask) {
-      nextTask.queueState = 'workflow';
-      nextTask.workflowParentTaskId = taskId;
-      task.nextTaskId = nextTask.taskId;
-    }
-
-    await this._finalizeBackgroundTask(taskId, task, 'done', {
-      result: task.result,
-      reviewDecision: decision,
-      reviewNotes: notes,
-      nextTaskId: task.nextTaskId
-    });
-    this._ensureBackgroundPolling();
-    return {
-      taskId,
-      status: 'continued',
-      reviewDecision: decision,
-      nextTaskId: task.nextTaskId,
-      remainingFollowups: nextTask?.followupTasks?.length || 0
-    };
-  }
-
-  _clearInterval(timer) {
-    clearInterval(timer);
-    this.activeTimers.delete(timer);
-  }
-
-  _clearAllTimers() {
-    for (const timer of this.activeTimers) {
-      clearTimeout(timer);
-    }
-    this.activeTimers.clear();
-  }
-
-  _corsHeaders(req) {
-    const origin = req.headers.origin;
-    const allowed = this.allowedOrigins.split(',').map(o => o.trim()).filter(Boolean);
-    if (!allowed.length) {
-      if (origin && this._isSameGatewayOrigin(req, origin)) {
-        return { 'Access-Control-Allow-Origin': origin, 'Vary': 'Origin' };
-      }
-      return {};
-    }
-    if (allowed.includes('*')) {
-      return { 'Access-Control-Allow-Origin': '*' };
-    }
-    if (origin && allowed.includes(origin)) {
-      return { 'Access-Control-Allow-Origin': origin, 'Vary': 'Origin' };
-    }
-    return {};
   }
 
   _json(req, res, data, statusCode = 200, headers = {}) {
@@ -1142,460 +361,17 @@ class Gateway {
     return htmlResponse(res, html, statusCode, { ...this._corsHeaders(req), ...headers });
   }
 
-  _authenticate(req) {
-    if (!this.token) return true;
-
-    const authHeader = req.headers[this.authHeader.toLowerCase()] || '';
-    if (authHeader.startsWith('Bearer ')) {
-      return secureCompare(authHeader.slice(7), this.token);
-    }
-
-    const customToken = req.headers['x-traecn-token'];
-    if (customToken) {
-      return secureCompare(customToken, this.token);
-    }
-
-    return false;
-  }
-
-  _checkOrigin(req) {
-    const origin = req.headers.origin;
-    if (!origin) return true;
-
-    const allowed = this.allowedOrigins.split(',').map(o => o.trim()).filter(Boolean);
-    if (!allowed.length) return this._isSameGatewayOrigin(req, origin);
-    return allowed.includes(origin) || allowed.includes('*');
-  }
-
-  _isSameGatewayOrigin(req, origin) {
-    try {
-      const parsed = new URL(origin);
-      const host = String(req.headers.host || '').toLowerCase();
-      if (!host) return false;
-      return parsed.host.toLowerCase() === host;
-    } catch {
-      return false;
-    }
-  }
-
-  /**
-   * Resolve the rate-limit identity for a request.
-   *
-   * Preference order:
-   *   1. authKeyId populated on the request context (e.g. an authenticated
-   *      API-key call) — this is the only stable identifier when a single
-   *      client funnels traffic through a shared egress.
-   *   2. IP address — works for unauthenticated traffic, but NAT / proxies
-   *      collapse many real callers into one bucket.
-   *   3. 'anonymous' as a final fallback (e.g. unix socket or missing peer).
-   */
-  _resolveRateLimitKey(req) {
-    try {
-      const authKeyId = requestContext.get('authKeyId');
-      if (authKeyId && typeof authKeyId === 'string') {
-        return `key:${authKeyId}`;
-      }
-    } catch { /* no active context — fall through */ }
-    const ip = req?.socket?.remoteAddress;
-    return ip ? `ip:${ip}` : 'anonymous';
-  }
-
-  _checkRateLimit(req) {
-    const key = this._resolveRateLimitKey(req);
-    return this.rateLimiter.check(key);
-  }
-
-  _checkIdempotency(req) {
-    const key = req.headers['idempotency-key'];
-    if (!key) return null;
-
-    if (this.idempotencyKeys.has(key)) {
-      return this.idempotencyKeys.get(key);
-    }
-    return this._resolveTaskIdempotency(key);
-  }
-
-  _fingerprintTaskRequest(request) {
-    return this.taskOrchestrator.fingerprintTaskRequest(request);
-  }
-
-  _resolveTaskIdempotency(key, request = null) {
-    // Delegate task-identity resolution to the orchestrator so the queue is
-    // not reached into from the HTTP layer. Keep the orchestrator's queue
-    // reference aligned the same way `_createQueuedTask` does, since tests
-    // and embedders may replace these dependencies after startup.
-    this.taskOrchestrator.taskQueue = this.taskQueue;
-    this.taskOrchestrator.isTerminalStatus = (status) => this._isTerminalTaskStatus(status);
-    const owned = this.taskOrchestrator.resolveIdempotentTask(key, request);
-    if (owned) {
-      if (owned.conflict) {
-        return {
-          data: {
-            error: owned.error,
-            code: 'IDEMPOTENCY_KEY_CONFLICT',
-            taskId: owned.taskId
-          },
-          statusCode: owned.statusCode
-        };
-      }
-      const data = { taskId: owned.taskId, status: owned.status };
-      if (owned.terminal) {
-        data.result = owned.result;
-        data.error = owned.error;
-      }
-      return {
-        data,
-        statusCode: owned.statusCode
-      };
-    }
-    return null;
-  }
-
-  _storeIdempotency(key, response) {
-    if (key) {
-      this.idempotencyKeys.set(key, response);
-      this._setTimeout(() => this.idempotencyKeys.delete(key), 300000);
-    }
-  }
-
-  async _connectTraeTarget(target, prepare) {
-    const assertActive = () => {
-      if (this._shutdownInProgress) throw TraeCNAutomationError.cdpDisconnected('Gateway is shutting down');
-    };
-    assertActive();
-    const client = await connectToTarget(target, target.client);
-    try {
-      assertActive();
-      const environment = await this.detectTraeEnvironment({
-        client,
-        cdpVersion: target.cdpVersion || {},
-        target,
-        platform: process.platform
-      });
-      assertActive();
-      const adapter = this.selectTraeAdapter(environment);
-      const driver = new DomDriver(client, mergeAdapterConfig(getConfig(), adapter), {
-        traeAdapter: adapter,
-        activateWindow: () => this.traeControl.activateWindow()
-      });
-      const result = await (prepare ? prepare(driver) : undefined);
-      assertActive();
-      if (result?.success === false) {
-        await client.close();
-        return result;
-      }
-      const previous = this.client;
-      if (previous && previous !== client) this.healthWatcher?.stop();
-      this.client = client;
-      this.traeEnvironment = environment;
-      this.traeAdapter = adapter;
-      this.traeTarget = target;
-      this.driver = driver;
-      this.healthWatcher?.start(client);
-      if (previous && previous !== client) {
-        try { await previous.close(); } catch { /* The verified replacement is already connected. */ }
-      }
-      return result;
-    } catch (error) {
-      try { await client.close(); } catch { /* Preserve the connection error. */ }
-      throw error;
-    }
-  }
-
-  async _selectTraeMode(mode) {
-    return this._withUiActionLock(async () => {
-      await this._ensureConnection();
-      return this._switchTraeMode(mode);
-    });
-  }
-
-  async _switchTraeMode(mode, taskId) {
-    if (!isKnownStandaloneAgentVersion(this.traeEnvironment?.appVersion)) return this.driver.switchMode(mode);
-
-    const current = (await this.driver.detectMode()).mode;
-    const surface = mode === 'solo' ? 'agent' : 'workbench';
-    if (this.traeTarget?.workspaceKind === surface) return this.driver.switchMode(mode);
-    if ([...this.taskQueue.values()].some(task => task.taskId !== taskId && !this._isTerminalTaskStatus(task.status))) {
-      return { success: false, previousMode: current, error: 'Wait for active gateway tasks before changing TraeCN windows' };
-    }
-
-    let target;
-    try {
-      target = await discoverTarget({ surface });
-    } catch {
-      if (surface === 'agent' && current !== 'solo') {
-        const switched = await this.driver.switchMode('solo');
-        if (!switched.success) return switched;
-      }
-      if (!(await this.driver.openModeWindow(surface))) {
-        return { success: false, previousMode: current, error: 'TraeCN window switch control is unavailable' };
-      }
-      for (let attempt = 0; attempt < 12 && !target; attempt++) {
-        if (this._shutdownInProgress) throw TraeCNAutomationError.cdpDisconnected('Gateway is shutting down');
-        try { target = await discoverTarget({ surface }); } catch {
-          await new Promise(resolve => setTimeout(resolve, 250));
-        }
-      }
-    }
-    if (!target) return { success: false, previousMode: current, error: 'Requested TraeCN window did not appear' };
-
-    const result = await this._connectTraeTarget(target, driver => driver.switchMode(mode));
-    if (result.success) {
-      this.preferredTraeWorkspaceKind = surface;
-      await this.client.send('Page.bringToFront').catch(() => {});
-    }
-    return { ...result, previousMode: current, alreadyInMode: false };
-  }
-
-  async _ensureConnection() {
-    const ensureActive = () => {
-      if (this._shutdownInProgress) {
-        throw TraeCNAutomationError.cdpDisconnected('Gateway is shutting down');
-      }
-    };
-    const hasConnection = () => Boolean(this.client?.isConnected && this.driver);
-    ensureActive();
-
-    const closeCurrentConnection = async (client = this.client) => {
-      if (!client) return;
-      try {
-        await client.close();
-      } catch (e) {
-        console.error('[Gateway] Error closing stale CDP client:', e.message);
-      }
-      if (this.client !== client) return;
-      this.client = null;
-      this.driver = null;
-      this.traeEnvironment = null;
-      this.traeAdapter = null;
-      this.traeTarget = null;
-      if (this.healthWatcher) this.healthWatcher.stop();
-    };
-
-    const connectFresh = async () => {
-      for (let attempt = 0; attempt < 2; attempt++) {
-        try {
-          ensureActive();
-          let discovered;
-          try {
-            discovered = await discoverTarget(this.preferredTraeWorkspaceKind
-              ? { surface: this.preferredTraeWorkspaceKind } : {});
-          } catch (error) {
-            ensureActive();
-            if (!this.preferredTraeWorkspaceKind ||
-                [...this.taskQueue.values()].some(task => !this._isTerminalTaskStatus(task.status))) throw error;
-            discovered = await discoverTarget();
-          }
-          ensureActive();
-          await this._connectTraeTarget(discovered);
-          if (discovered.workspaceKind !== this.preferredTraeWorkspaceKind) this.preferredTraeWorkspaceKind = null;
-          return discovered;
-        } catch (err) {
-          ensureActive();
-          if (attempt > 0) throw err;
-          const recovered = await this._attemptTraeRecovery(err);
-          ensureActive();
-          if (!recovered) throw err;
-        }
-      }
-    };
-
-    if (this.mockBridge) {
-      if (!this.driver) {
-        this.driver = new MockDriver();
-      }
-      return;
-    }
-
-    if (!hasConnection()) {
-      await closeCurrentConnection();
-      ensureActive();
-      if (!hasConnection()) await connectFresh();
-      ensureActive();
-    }
-
-    for (let attempt = 0; attempt < 4; attempt++) {
-      ensureActive();
-      if (!hasConnection()) {
-        await closeCurrentConnection();
-        ensureActive();
-        if (!hasConnection()) await connectFresh();
-        ensureActive();
-      }
-
-      let snapshot = null;
-      try {
-        snapshot = typeof this.driver.inspectSetupWizard === 'function'
-          ? await this.driver.inspectSetupWizard()
-          : null;
-      } catch (e) {
-        console.warn('[Gateway] Setup state probe failed:', e.message);
-      }
-      ensureActive();
-
-      if (!snapshot?.isSetup) {
-        return;
-      }
-
-      if (typeof this.driver.completeSetupIfPresent !== 'function') {
-        return;
-      }
-
-      let setupResult;
-      try {
-        setupResult = await this.driver.completeSetupIfPresent();
-      } catch (e) {
-        ensureActive();
-        console.warn('[Gateway] Setup auto-advance failed:', e.message);
-        return;
-      }
-      ensureActive();
-
-      if (!this.client || !this.client.isConnected) {
-        await closeCurrentConnection();
-        ensureActive();
-        continue;
-      }
-
-      if (!setupResult || (setupResult.completed !== true && (setupResult.steps || 0) === 0)) {
-        return;
-      }
-    }
-  }
-
-  async _ensureRequestedWorkspace(projectPath) {
-    if (!projectPath) return null;
-    try {
-      return await this._assertProjectWorkspace(projectPath);
-    } catch {
-      const { findTraeCNBinary, openProjectInExistingWindow } = require('../config/quickstart');
-      const binPath = findTraeCNBinary();
-      if (!binPath) {
-        const error = new Error('TraeCN binary not found. Set TRAECN_BIN environment variable.');
-        error.code = 'TRAE_BINARY_NOT_FOUND';
-        throw error;
-      }
-      await openProjectInExistingWindow({ binPath, projectPath });
-      const deadline = Date.now() + 15000;
-      let lastError = null;
-      while (Date.now() < deadline) {
-        try {
-          await this._ensureConnection();
-          return await this._assertProjectWorkspace(projectPath);
-        } catch (error) {
-          lastError = error;
-          await new Promise(resolve => this._setTimeout(resolve, 250));
-        }
-      }
-      const error = new Error(`Timed out verifying TraeCN workspace switch to ${projectPath}`);
-      error.code = 'WORKSPACE_SWITCH_TIMEOUT';
-      error.cause = lastError;
-      throw error;
-    }
-  }
-
-  async _prepareQueuedTask(task) {
-    if (!task) return false;
-    if (task.cancelRequested || task.statePersistencePending || this._isTerminalTaskStatus(task.status)) return false;
-    if (task.gatewayPrepared === true) return true;
-    if (task.projectPath) await this._ensureRequestedWorkspace(task.projectPath);
-    if (task.cancelRequested || task.statePersistencePending || this._isTerminalTaskStatus(task.status)) return false;
-    if (task.desiredMode && typeof this.driver.switchMode === 'function') {
-      const result = await this._switchTraeMode(task.desiredMode, task.taskId);
-      if (result && result.success === false) {
-        throw new Error(`Failed to switch TraeCN mode to ${task.desiredMode}`);
-      }
-    }
-    if (task.cancelRequested || task.statePersistencePending || this._isTerminalTaskStatus(task.status)) return false;
-    const queueStatus = typeof this.driver.checkQueueStatus === 'function'
-      ? await this.driver.checkQueueStatus()
-      : { running: false, queued: false };
-    if (queueStatus.running === true || (queueStatus.queued === true && queueStatus.canSubmit !== true)) {
-      return false;
-    }
-    if (task.cancelRequested || task.statePersistencePending || this._isTerminalTaskStatus(task.status)) return false;
-    if (task.desiredModel && typeof this.driver.switchModel === 'function') {
-      const result = this._normalizeModelSwitchResult(await this.driver.switchModel(task.desiredModel));
-      if (!result.success) {
-        throw new Error(result.error || `Failed to switch TraeCN model to ${task.desiredModel}`);
-      }
-      task.currentModel = result.model || task.desiredModel;
-    }
-    if (task.cancelRequested || task.statePersistencePending || this._isTerminalTaskStatus(task.status)) return false;
-    task.gatewayPrepared = true;
-    task.preparedAt = Date.now();
-    this._syncTaskHistoryMirror(task);
-    this._persistActiveQueue();
-    return true;
-  }
-
   async handleRequest(req, res) {
-    // Resolve and pin a request id for this HTTP transaction. The header is
-    // validated so attackers cannot inject log-poisoning characters; if the
-    // header is missing/invalid we generate a fresh id.
-    const requestId = this._resolveRequestId(req);
+    const requestId = httpGuards.resolveRequestId(req);
     req._requestId = requestId;
     req._requestStart = Date.now();
     try {
       res.setHeader('X-Request-ID', requestId);
     } catch {
-      // res may already be destroyed; ignore.
+      /* res may already be destroyed; ignore */
     }
-
-    // Wrap res.end so we record the final status code, duration, and payload
-    // size once the response is fully written. This keeps the metrics
-    // pipeline honest (it observes what actually went out the wire) and
-    // survives early returns from handler code.
-    this._instrumentResponseForMetrics(req, res);
-
+    httpGuards.instrumentResponseForMetrics(req, res);
     return requestContext.run({ requestId }, () => this._handleRequestImpl(req, res));
-  }
-
-  _instrumentResponseForMetrics(req, res) {
-    if (res.__metricsInstrumented) return;
-    res.__metricsInstrumented = true;
-    const originalEnd = res.end.bind(res);
-    res.end = (chunk, encoding, callback) => {
-      try {
-        const duration = Date.now() - (req._requestStart || Date.now());
-        const statusCode = res.statusCode || 200;
-        const responseSize = chunk ? Buffer.byteLength(chunk) : 0;
-        globalMetrics.recordHttpRequest(
-          req.method,
-          req.url,
-          statusCode,
-          duration,
-          parseInt(req.headers['content-length'] || '0', 10) || 0,
-          responseSize
-        );
-      } catch (err) {
-        // Never let metrics collection break the actual response.
-        console.error('[Metrics] recordHttpRequest failed:', err.message);
-      }
-      return originalEnd(chunk, encoding, callback);
-    };
-  }
-
-  _resolveRequestId(req) {
-    const headerId = req.headers && req.headers['x-request-id'];
-    if (typeof headerId === 'string' && REQUEST_ID_PATTERN.test(headerId)) {
-      return headerId;
-    }
-    return requestContext.generateRequestId();
-  }
-
-  _finishRequestLog(req, res, statusCode) {
-    const requestId = req._requestId || requestContext.getRequestId() || '-';
-    const duration = Date.now() - (req._requestStart || Date.now());
-    // Lightweight stdout-friendly breadcrumb. Full structured logs use logger.js.
-    if (process.env.TRAECN_QUIET_LOG !== '1') {
-      const stream = (statusCode >= 500) ? process.stderr : process.stdout;
-      try {
-        stream.write(
-          `[Gateway] ${req.method} ${_redactUrl(req.url)} -> ${statusCode} [requestId=${requestId}] [duration=${duration}ms]\n`
-        );
-      } catch { /* ignore */ }
-    }
   }
 
   async _handleRequestImpl(req, res) {
@@ -1603,8 +379,8 @@ class Gateway {
     const normalizedUrl = normalizeUrl(req.url);
     try {
       parsedUrl = new URL(normalizedUrl, `http://${req.headers.host}`);
-    } catch(e) {
-      this._finishRequestLog(req, res, 400);
+    } catch (e) {
+      httpGuards.finishRequestLog(req, 400);
       return this._json(req, res, { error: 'Invalid URL: ' + e.message }, 400);
     }
     req._normalizedUrl = normalizedUrl;
@@ -1615,1504 +391,79 @@ class Gateway {
       res.writeHead(204, {
         ...this._corsHeaders(req),
         'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-TraeCN-Token, Idempotency-Key, X-Request-ID',
-        'Access-Control-Max-Age': '86400'
+        'Access-Control-Allow-Headers':
+          'Content-Type, Authorization, X-TraeCN-Token, Idempotency-Key, X-Request-ID',
+        'Access-Control-Max-Age': '86400',
       });
       res.end();
-      this._finishRequestLog(req, res, 204);
+      httpGuards.finishRequestLog(req, 204);
       return;
     }
 
     if (!this._checkOrigin(req)) {
-      this._finishRequestLog(req, res, 403);
+      httpGuards.finishRequestLog(req, 403);
       return this._json(req, res, { error: 'Origin not allowed' }, 403);
     }
 
-    // Single-source-of-truth route lookup. Public endpoints (requiresAuth: false)
-    // are dispatched before the auth check to preserve the pre-refactor behavior
-    // where public endpoints such as /api/status, /api/capabilities, /,
-    // /metrics, and /metrics.json bypassed authentication. (Note: /openapi.json
-    // is now requiresAuth: true to prevent unauthenticated API-surface
-    // reconnaissance — the chat UI's diagnostics panel still works because
-    // it already includes the saved token on every request.)
     const match = matchRoute(method, pathname);
     if (!match) {
-      this._finishRequestLog(req, res, 404);
+      httpGuards.finishRequestLog(req, 404);
       return this._json(req, res, { error: 'Not found' }, 404);
     }
 
     const { route, params } = match;
 
     if (route.requiresAuth && !this._authenticate(req)) {
-      this._finishRequestLog(req, res, 401);
+      httpGuards.finishRequestLog(req, 401);
       return this._json(req, res, { error: 'Unauthorized' }, 401);
     }
 
     if (route.requiresRateLimit && !this._checkRateLimit(req)) {
-      this._finishRequestLog(req, res, 429);
+      httpGuards.finishRequestLog(req, 429);
       return this._json(req, res, { error: 'Rate limit exceeded' }, 429);
     }
 
-    // Idempotency replay only applies to authenticated mutations; public
-    // endpoints skip the idempotency cache so /metrics scrapes are cheap.
     if (route.requiresAuth && route.handler !== '_handleUnifiedSubmit') {
       const idempotencyResponse = this._checkIdempotency(req);
       if (idempotencyResponse) {
-        this._finishRequestLog(req, res, idempotencyResponse.statusCode);
+        httpGuards.finishRequestLog(req, idempotencyResponse.statusCode);
         return this._json(req, res, idempotencyResponse.data, idempotencyResponse.statusCode);
       }
     }
 
     if (route.debugOnly && !this.debugEndpoints) {
-      this._finishRequestLog(req, res, 404);
+      httpGuards.finishRequestLog(req, 404);
       return this._json(req, res, { error: 'Not found' }, 404);
     }
 
     try {
       const handler = resolveHandler(this, route.handler);
       if (!handler) {
-        this._finishRequestLog(req, res, 501);
+        httpGuards.finishRequestLog(req, 501);
         return this._json(req, res, { error: 'Handler not implemented' }, 501);
       }
-      const positionalParams = (route.pathParams || []).map(name => params[name]);
+      const positionalParams = (route.pathParams || []).map((name) => params[name]);
       return await handler(req, res, ...positionalParams);
     } catch (err) {
-      console.error('[Gateway] Error:', sanitizeLog({ message: err.message, code: err.code, name: err.name }));
+      console.error(
+        '[Gateway] Error:',
+        sanitizeLog({ message: err.message, code: err.code, name: err.name })
+      );
       const statusCode = errorToHttpStatus(err);
-      this._finishRequestLog(req, res, statusCode);
+      httpGuards.finishRequestLog(req, statusCode);
       return this._json(req, res, errorToBody(err), statusCode);
     }
   }
 
-  // Thin wrappers for endpoints that the route table dispatches to but which
-  // previously lived inline. Keeping them as named handlers lets the route
-  // table refer to them by string and keeps handler signatures consistent.
-  _handleCapabilities(req, res) {
-    return this._json(req, res, buildCapabilities({ commands: listCommands() }));
-  }
-
-  _handleRoot(req, res) {
-    return this._html(req, res, renderChatUI(), 200, {
-      'Content-Security-Policy': WEB_CONSOLE_CSP
-    });
-  }
-
-  _handleWebConsoleAsset(req, res) {
-    const pathname = new URL(req._normalizedUrl || req.url, `http://${req.headers.host}`).pathname;
-    const asset = getWebConsoleAsset(pathname);
-    if (!asset) return this._json(req, res, { error: 'Not found' }, 404);
-    return staticResponse(res, asset.body, asset.contentType, 200, {
-      ...this._corsHeaders(req),
-      'Content-Security-Policy': WEB_CONSOLE_CSP
-    });
-  }
-
-  _handleOpenApiSpec(req, res) {
-    return this._json(req, res, generateOpenAPISpec());
-  }
-
-  _handleTasksHistory(req, res) {
-    return tasksHandlers.handleTasksHistory(req, res, this);
-  }
-
-  _handleTasksHistoryClear(req, res) {
-    return tasksHandlers.handleTasksHistoryClear(req, res, this);
-  }
-
-  _handleGetTask(req, res, taskId) {
-    return tasksHandlers.handleGetTask(req, res, this, taskId);
-  }
-
-  _handleTaskReplay(req, res, taskId) {
-    return tasksHandlers.handleTaskReplay(req, res, this, taskId);
-  }
-
-  _handleUnifiedSubmit(req, res) {
-    return unifiedAgentHandlers.handleSubmit(req, res, this);
-  }
-
-  _handleListModels(req, res) {
-    return unifiedAgentHandlers.handleListModels(req, res, this);
-  }
-
-  _handleListConversations(req, res) {
-    return unifiedAgentHandlers.handleListConversations(req, res, this);
-  }
-
-  _handleManageConversation(req, res) {
-    return unifiedAgentHandlers.handleManageConversation(req, res, this);
-  }
-
-  _handleResolveInteraction(req, res) {
-    return unifiedAgentHandlers.handleResolveInteraction(req, res, this);
-  }
-
-  _handleListTaskEvents(req, res) {
-    return taskEventHandlers.handleListTaskEvents(req, res, this);
-  }
-
-  _handleAckTaskEvent(req, res) {
-    return taskEventHandlers.handleAckTaskEvent(req, res, this);
-  }
-
-  async _handleConfirmPlan(req, res) {
-    return preflightHandlers.handleConfirmPlan(req, res, this);
-  }
-
-  async _statusSnapshot() {
-    let cdpVersion = null;
-    let cdpReachable = false;
-    let surface = null;
-    let target = null;
-
-    try {
-      const endpoint = await resolveCDPEndpoint();
-      cdpVersion = endpoint.version;
-      cdpReachable = true;
-      try {
-        const targets = await fetchCDPTargets(endpoint.host, endpoint.port);
-        surface = describeCDPSurface(targets);
-        target = targets.find(item => item.id === surface.targetId) || null;
-      } catch (e) {
-        // The targets endpoint is optional metadata; we still report
-        // cdpReachable=true based on /json/version succeeding. Log so an
-        // operator can spot broken WS URLs without losing the snapshot.
-        console.warn('[Gateway] CDP target discovery failed:', e.message);
-      }
-    } catch (e) {
-      // No CDP at all — this is the normal "TraeCN not running" state for a
-      // fresh launch. Don't spam the log; use debug.
-      if (process.env.DEBUG || process.env.TRAECN_DEBUG) {
-        console.warn('[Gateway] CDP endpoint not reachable:', e.message);
-      }
+  _getDriverRouter() {
+    if (!this._driverRouter) {
+      this._driverRouter = new _DriverRouter(this.driver);
     }
-
-    let activeAdapter = this.traeAdapter;
-    if (!activeAdapter && cdpVersion) {
-      // CDP reports the engine version, not the standalone Agent app version.
-      // Preserve target identity even before a product probe is available.
-      const environment = await this.detectTraeEnvironment({ cdpVersion, target });
-      activeAdapter = this.selectTraeAdapter(environment);
-    }
-
-    const taskStoreDurability = this.taskQueueService.getPersistenceHealth();
-    const taskEventDurability = this.taskEventStore && typeof this.taskEventStore.getHealth === 'function'
-      ? this.taskEventStore.getHealth()
-      : null;
-    const taskHistoryDurability = this.taskHistoryStore && typeof this.taskHistoryStore.getHealth === 'function'
-      ? this.taskHistoryStore.getHealth()
-      : null;
-
-    return {
-      status: (this.mockBridge || (this.client && this.client.isConnected)) ? 'connected' : 'disconnected',
-      service: 'traecn-cdp-http-bridge',
-      version: packageInfo.version,
-      mockBridge: this.mockBridge,
-      cdpReachable,
-      cdp: cdpVersion ? { browser: cdpVersion.Browser, protocolVersion: cdpVersion['Protocol-Version'] } : null,
-      traeAdapter: activeAdapter ? adapterHandshake(activeAdapter) : null,
-      traeRunning: this.mockBridge ? null : isTraeCNRunning(),
-      surface,
-      durability: {
-        ...taskStoreDurability,
-        durabilityDegraded: taskStoreDurability.durabilityDegraded === true
-          || taskEventDurability?.durabilityDegraded === true
-          || taskHistoryDurability?.durabilityDegraded === true,
-        taskEvents: taskEventDurability,
-        taskHistory: taskHistoryDurability
-      },
-      uptime: process.uptime()
-    };
-  }
-
-  async _probe(name, fn) {
-    return preflightHandlers.runProbe(name, fn);
-  }
-
-  _compactReadiness(readiness = {}) {
-    return preflightHandlers.compactReadiness(readiness);
-  }
-
-  _compactQueue(queue = {}) {
-    return preflightHandlers.compactQueue(queue);
-  }
-
-  _compactDialog(dialog = {}) {
-    return preflightHandlers.compactDialog(dialog);
-  }
-
-  _isTerminalTaskStatus(status) {
-    return isTerminalGatewayTaskStatus(status);
-  }
-
-  _queueRuntimeSummary() {
-    return preflightHandlers.buildQueueRuntimeSummary(this);
-  }
-
-  _preflightNextAction(input) {
-    return preflightHandlers.computePreflightNextAction(input);
-  }
-
-  async _handlePreflight(req, res) {
-    return preflightHandlers.handlePreflight(req, res, this);
-  }
-
-  _confirmationIdFrom(req, body = {}) {
-    return body.confirmationId || req.headers['x-traecn-confirmation-id'] || '';
-  }
-
-  _confirmationFailure(req, body, command, params) {
-    if (!this.enforceOperationConfirmation && body.requireConfirmation !== true) return null;
-    const plan = buildConfirmationPlan({ command, params, forceConfirm: body.forceConfirm === true });
-    if (!plan.requiresConfirmation) return null;
-    if (this._confirmationIdFrom(req, body) === plan.confirmationId) return null;
-    return {
-      error: 'Operation confirmation required',
-      code: 'OPERATION_CONFIRMATION_REQUIRED',
-      plan
-    };
-  }
-
-  async _handleStatus(req, res) {
-    return statusHandlers.handleStatus(req, res, this);
-  }
-
-  _handleMetrics(req, res) {
-    return statusHandlers.handleMetrics(req, res, this);
-  }
-
-  _handleMetricsJson(req, res) {
-    return statusHandlers.handleMetricsJson(req, res, this);
-  }
-
-  async _handleReadiness(req, res) {
-    return statusHandlers.handleReadiness(req, res, this);
-  }
-
-  /**
-   * Push the latest live state from the gateway into the metrics gauges.
-   * Scrapes should always see the current queue depth, CDP connection
-   * status, and active session count — not whatever was true at startup.
-   */
-  _refreshMetricsGauges() {
-    globalMetrics.setActiveSessions(this.sessions?.size || 0);
-    globalMetrics.setActiveTasks(this._activeTaskCount());
-    if (this.client && this.client.isConnected) {
-      globalMetrics.setCdpConnection('connected');
-    } else {
-      globalMetrics.setCdpConnection('disconnected');
-    }
-    const queueSize = Array.from(this.taskQueue.values())
-      .filter(task => !this._isTerminalTaskStatus(task.status)).length;
-    globalMetrics.setQueueSize('tasks', queueSize);
-    globalMetrics.setQueueSize('batches', this.batchTasks?.size || 0);
-  }
-
-  _activeTaskCount() {
-    if (!this.taskQueue) return 0;
-    let count = 0;
-    for (const task of this.taskQueue.values()) {
-      if (!this._isTerminalTaskStatus(task.status)) count++;
-    }
-    return count;
-  }
-
-  _handleGetConfig(req, res) {
-    return configHandlers.handleGetConfig(req, res, this);
-  }
-
-  _handleGetConfigSchema(req, res) {
-    return configHandlers.handleGetConfigSchema(req, res, this);
-  }
-
-  async _handleUpdateConfig(req, res) {
-    return configHandlers.handleUpdateConfig(req, res, this);
-  }
-
-  async _handleResetConfig(req, res) {
-    return configHandlers.handleResetConfig(req, res, this);
-  }
-
-  _handleConfigDiff(req, res) {
-    return configHandlers.handleConfigDiff(req, res, this);
-  }
-
-  async _handleCreateSession(req, res) {
-    return sessionsHandlers.handleCreateSession(req, res, this);
-  }
-
-  _handleListSessions(req, res) {
-    return sessionsHandlers.handleListSessions(req, res, this);
-  }
-
-  _handleGetSession(req, res, sessionId) {
-    return sessionsHandlers.handleGetSession(req, res, this, sessionId);
-  }
-
-  async _handleDelegate(req, res, sessionId) {
-    return sessionsHandlers.handleDelegate(req, res, this, sessionId);
-  }
-
-  async _handleNewChat(req, res) {
-    return soloChatHandlers.handleNewChat(req, res, this);
-  }
-
-  async _handleListSoloChats(req, res) {
-    return soloChatHandlers.handleListSoloChats(req, res, this);
-  }
-
-  async _handleSwitchSoloChat(req, res) {
-    return soloChatHandlers.handleSwitchSoloChat(req, res, this);
-  }
-
-  async _handleDeleteSoloChats(req, res) {
-    return soloChatHandlers.handleDeleteSoloChats(req, res, this);
-  }
-
-  async _handleCleanupForeignQueue(req, res) {
-    return soloChatHandlers.handleCleanupForeignQueue(req, res, this);
-  }
-
-  _normalizeSoloChatTarget(value = {}) {
-    if (!value || typeof value !== 'object') return null;
-    const target = {};
-    if (typeof value.sessionId === 'string' && value.sessionId.trim()) {
-      target.sessionId = value.sessionId.trim();
-    }
-    if (Number.isInteger(value.index)) target.index = value.index;
-    if (typeof value.titleIncludes === 'string' && value.titleIncludes.trim()) {
-      target.titleIncludes = value.titleIncludes.trim();
-    }
-    if (typeof value.textIncludes === 'string' && value.textIncludes.trim()) {
-      target.textIncludes = value.textIncludes.trim();
-    }
-    if (typeof value.title === 'string' && value.title.trim() && !target.titleIncludes) {
-      target.titleIncludes = value.title.trim();
-    }
-    if (typeof value.text === 'string' && value.text.trim() && !target.textIncludes) {
-      target.textIncludes = value.text.trim();
-    }
-    if (Array.isArray(value.candidates)) {
-      target.candidates = Array.from(new Set(value.candidates
-        .filter(item => typeof item === 'string')
-        .map(item => item.replace(/\s+/g, ' ').trim())
-        .filter(item => item.length >= 3)))
-        .slice(0, 8);
-    }
-    return Object.keys(target).length > 0 ? target : null;
-  }
-
-  _soloChatSwitchCriteria(soloChat) {
-    const target = this._normalizeSoloChatTarget(soloChat);
-    if (!target) return null;
-    if (target.sessionId) return { sessionId: target.sessionId };
-    if (target.titleIncludes || target.textIncludes) {
-      return {
-        titleIncludes: target.titleIncludes,
-        textIncludes: target.textIncludes
-      };
-    }
-    return { index: target.index };
-  }
-
-  _soloChatCandidateTexts(...values) {
-    const candidates = [];
-    const genericTokens = new Set([
-      'project', 'Project', 'path', 'Users', 'Shared', 'projects', 'Work',
-      'only', 'unless', 'explicitly', 'otherwise', 'current', 'workspace',
-      'TRAECNclaw'
-    ]);
-    const addCandidate = (value) => {
-      const candidate = String(value || '').replace(/\s+/g, ' ').trim();
-      if (candidate.length < 3 || candidate.length > 180) return;
-      if (genericTokens.has(candidate)) return;
-      candidates.push(candidate);
-    };
-    const add = (value) => {
-      const text = String(value || '').replace(/\s+/g, ' ').trim();
-      addCandidate(text);
-      const withoutState = text
-        .replace(/\b\d{1,2}:\d{2}\b/g, ' ')
-        .replace(/\d{1,2}月\d{1,2}日/g, ' ')
-        .replace(/任务完成|进行中|思考中|生成中|排队中|已完成/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
-      addCandidate(withoutState);
-      const leadPhrase = withoutState.split(/[。！？!?;；\n]/)[0].trim();
-      if (leadPhrase.length >= 3 && leadPhrase.length <= 80) {
-        addCandidate(leadPhrase);
-      }
-      for (const signal of text.match(/(?:src\/[A-Za-z0-9_./-]+|[A-Za-z0-9_.-]+\.js|settings\/read-all|readAll|read-all|TRAECN[A-Za-z0-9_:-]{6,})/g) || []) {
-        addCandidate(signal);
-      }
-      for (const token of text.match(/[A-Za-z0-9_:-]{6,}/g) || []) {
-        if (token.length >= 10 || /[_:-]/.test(token)) addCandidate(token);
-      }
-      const colonParts = text.split(/[：:]/).map(part => part.trim()).filter(part => part.length >= 3);
-      colonParts.forEach(addCandidate);
-    };
-    values.forEach(add);
-    return Array.from(new Set(candidates)).slice(0, 12);
-  }
-
-  _taskOwnershipSignals(task) {
-    const values = [
-      task?.task,
-      task?.soloChat?.titleIncludes,
-      task?.soloChat?.textIncludes,
-      ...(Array.isArray(task?.soloChat?.candidates) ? task.soloChat.candidates : [])
-    ];
-    const signals = [];
-    const add = (value, strong = false) => {
-      const text = String(value || '').replace(/\s+/g, ' ').trim();
-      if (text.length < 6 || text.length > 180) return;
-      signals.push({ text, strong });
-    };
-    for (const value of values) {
-      const text = String(value || '');
-      for (const token of text.match(/TRAECN[A-Za-z0-9_:-]{6,}/g) || []) {
-        add(token, true);
-      }
-      for (const pathLike of text.match(/(?:src\/[A-Za-z0-9_./-]+|[A-Za-z0-9_.-]+\.js|settings\/read-all|readAll|read-all)/g) || []) {
-        add(pathLike, false);
-      }
-    }
-    return Array.from(new Map(signals.map(signal => [signal.text, signal])).values());
-  }
-
-  _resultBelongsToSubmittedTask(result, task) {
-    if (!task || task.submittedToTrae !== true) return true;
-    const text = String(result?.text || '');
-    if (!text.trim()) return true;
-    const native = result?.[NATIVE_TURN_OWNERSHIP];
-    const normalize = value => String(value || '').replace(/\s+/g, ' ').trim();
-    if (native?.sessionId && native.sessionId === task.soloChat?.sessionId
-      && native.taskText && normalize(native.taskText) === normalize(task.task)) return true;
-    const signals = this._taskOwnershipSignals(task);
-    const strongSignals = signals.filter(signal => signal.strong);
-    const requiredSignals = strongSignals.length > 0 ? strongSignals : [];
-    if (requiredSignals.length === 0) return true;
-    return requiredSignals.some(signal => text.includes(signal.text));
-  }
-
-  _soloChatMatchesActive(soloChat, active) {
-    if (!soloChat || !active) return false;
-    if (soloChat.sessionId) return soloChat.sessionId === active.sessionId;
-    const normalize = value => String(value || '').replace(/\s+/g, ' ').trim();
-    const activeText = normalize([active.title, active.text].filter(Boolean).join(' '));
-    const candidates = [
-      soloChat.titleIncludes,
-      soloChat.textIncludes,
-      ...(Array.isArray(soloChat.candidates) ? soloChat.candidates : [])
-    ]
-      .map(normalize)
-      .filter(value => value.length >= 3);
-
-    if (activeText && candidates.some(candidate => activeText.includes(candidate))) {
-      return true;
-    }
-    return candidates.length === 0 && Number.isInteger(soloChat.index) && soloChat.index === active.index;
-  }
-
-  _findSubmittedTaskForActiveSoloChat(active) {
-    if (!active) return null;
-    for (const [taskId, task] of this.taskQueue.entries()) {
-      if (!task || this._isTerminalTaskStatus(task.status)) continue;
-      if (task.submittedToTrae !== true) continue;
-      if (this._soloChatMatchesActive(task.soloChat, active)) {
-        return { taskId, task };
-      }
-    }
-    return null;
-  }
-
-  _keepSubmittedTaskWaitingForOwnedResult(taskId, task, result, reason) {
-    task.result = result;
-    task.status = 'executing';
-    task.submittedToTrae = true;
-    task.queueState = task.queueState || 'running';
-    task.queueMessage = reason || 'waiting for result from the submitted Solo chat';
-    task.error = null;
-    this.taskHistoryStore.recordStep(taskId, 'submitted_task_result_not_owned', {
-      success: true,
-      details: {
-        reason,
-        ownershipSignals: this._taskOwnershipSignals(task).map(signal => signal.text).slice(0, 8),
-        resultPreview: String(result?.text || '').slice(0, 240)
-      }
-    });
-    this._syncTaskHistoryMirror(task);
-    this._persistActiveQueue();
-    if (this.wsHandler) {
-      this.wsHandler.notifyTaskStatusChange(taskId, task);
-    }
-  }
-
-  async _switchToTaskSoloChat(task, action = 'operate') {
-    if (!task?.soloChat) return { skipped: true, reason: 'no_solo_chat_target' };
-    if (!this.driver || typeof this.driver.switchSoloChat !== 'function') {
-      return { success: false, reason: 'driver_does_not_support_solo_chats' };
-    }
-    const criteriaList = [];
-    const primary = this._soloChatSwitchCriteria(task.soloChat);
-    if (primary) criteriaList.push(primary);
-    for (const candidate of task.soloChat.sessionId ? [] : task.soloChat.candidates || []) {
-      criteriaList.push({ titleIncludes: candidate });
-      criteriaList.push({ textIncludes: candidate });
-    }
-    const hasTextualIdentity = criteriaList.some(item => item.titleIncludes || item.textIncludes);
-    if (!task.soloChat.sessionId && !hasTextualIdentity && Number.isInteger(task.soloChat.index)) {
-      criteriaList.push({ index: task.soloChat.index });
-    }
-    if (criteriaList.length === 0) return { skipped: true, reason: 'invalid_solo_chat_target' };
-    let result = null;
-    let criteria = null;
-    for (const item of criteriaList) {
-      criteria = item;
-      result = await this.driver.switchSoloChat(item);
-      if (result.success !== false) break;
-    }
-    if (result?.success === false
-      && !task.soloChat.sessionId
-      && Number.isInteger(task.soloChat.index)
-      && typeof this.driver.getActiveSoloChat === 'function') {
-      const submittedTasks = Array.from(this.taskQueue.entries()).filter(([, queuedTask]) => (
-        queuedTask?.submittedToTrae === true && queuedTask.status === 'executing'
-      ));
-      if (submittedTasks.length === 1 && submittedTasks[0][0] === task.taskId) {
-        const snapshot = await this.driver.getActiveSoloChat();
-        const active = snapshot?.active || null;
-        if (active?.active === true && active.index === task.soloChat.index) {
-          criteria = { activeIndex: task.soloChat.index };
-          result = {
-            success: true,
-            reason: 'sole_submitted_task_active_index',
-            index: active.index,
-            title: active.title || active.text || '',
-            text: active.text || active.title || ''
-          };
-        }
-      }
-    }
-    this.taskHistoryStore.recordStep(task.taskId, 'solo_chat_switch', {
-      success: result.success !== false,
-      details: {
-        action,
-        criteria,
-        result
-      }
-    });
-    if (result.success === false) {
-      throw TraeCNAutomationError.soloChatSwitchFailed(`action=${action}: ${result.reason || 'unknown'}`);
-    }
-    return result;
-  }
-
-  async _captureTaskSoloChat(task) {
-    if (!task || !this.driver || typeof this.driver.getActiveSoloChat !== 'function') return null;
-    const snapshot = await this.driver.getActiveSoloChat();
-    const active = snapshot?.active || null;
-    if (!active) return null;
-    const candidates = this._soloChatCandidateTexts(task.task, active.title, active.text);
-    const activeCandidates = this._soloChatCandidateTexts(active.title, active.text);
-    const stableTaskCandidate = candidates.find(candidate => (
-      /^TRAECN[A-Za-z0-9_:-]{6,}$/.test(candidate)
-      || /^(?:src\/[A-Za-z0-9_./-]+|[A-Za-z0-9_.-]+\.js|settings\/read-all|readAll|read-all)$/.test(candidate)
-    ));
-    const activePrimary = activeCandidates[0] || active.title || active.text;
-    const activeIsGenericProjectContext = /^Project path:\s/i.test(String(activePrimary || ''))
-      && /Work only in this project path/i.test(String(activePrimary || ''));
-    const primary = activeIsGenericProjectContext
-      ? (stableTaskCandidate || candidates[0] || activePrimary)
-      : (activePrimary || stableTaskCandidate || candidates[0]);
-    const soloChat = this._normalizeSoloChatTarget({
-      sessionId: active.sessionId,
-      titleIncludes: primary,
-      textIncludes: primary,
-      index: active.index,
-      candidates
-    });
-    if (!soloChat) return null;
-    task.soloChat = soloChat;
-    this.taskHistoryStore.recordStep(task.taskId, 'solo_chat_captured', {
-      success: true,
-      details: {
-        soloChat,
-        active
-      }
-    });
-    this._syncTaskHistoryMirror(task);
-    this._persistActiveQueue();
-    return soloChat;
-  }
-
-  async _handleSubmitSoloChatTask(req, res) {
-    return soloChatHandlers.handleSubmitSoloChatTask(req, res, this);
-  }
-
-  async _handleStopGeneration(req, res) {
-    return traeControlHandlers.handleStopGeneration(req, res, this);
-  }
-
-  async _handleRestartTraeDebug(req, res) {
-    return traeControlHandlers.handleRestartTraeDebug(req, res, this);
-  }
-
-  async _handleReviewGateStatus(req, res) {
-    return traeControlHandlers.handleReviewGateStatus(req, res, this);
-  }
-
-  async _handleReviewGateResolve(req, res) {
-    return traeControlHandlers.handleReviewGateResolve(req, res, this);
-  }
-
-  async _handleDetectMode(req, res) {
-    return traeControlHandlers.handleDetectMode(req, res, this);
-  }
-
-  async _handleCheckIn(req, res) {
-    const claim = req.method === 'POST';
-    if (claim && (await parseBody(req)).confirm !== true) {
-      return this._json(req, res, { error: 'confirm must be true to claim daily check-in' }, 400);
-    }
-    return this._json(req, res, await this._runCheckIn({ claim }));
-  }
-
-  async _handleSwitchMode(req, res) {
-    return traeControlHandlers.handleSwitchMode(req, res, this);
-  }
-
-  async _handleSwitchModel(req, res) {
-    return traeControlHandlers.handleSwitchModel(req, res, this);
-  }
-
-  async _handleQueueStatus(req, res) {
-    return queueHandlers.handleQueueStatus(req, res, this);
-  }
-
-  async _handleOpenProject(req, res) {
-    return projectHandlers.handleOpenProject(req, res, this);
-  }
-
-  async _handleWorkspaceContext(req, res) {
-    return projectHandlers.handleWorkspaceContext(req, res, this);
-  }
-
-  async _handleUpdateSelf(req, res) {
-    return projectHandlers.handleUpdateSelf(req, res, this);
-  }
-
-  async _handleSettingsReadAll(req, res) {
-    return settingsHandlers.handleSettingsReadAll(req, res, this);
-  }
-
-  async _handleSettingsListSections(req, res) {
-    return settingsHandlers.handleSettingsListSections(req, res, this);
-  }
-
-  async _handleSettingsListOptions(req, res) {
-    return settingsHandlers.handleSettingsListOptions(req, res, this);
-  }
-
-  async _handleSettingsRead(req, res) {
-    return settingsHandlers.handleSettingsRead(req, res, this);
-  }
-
-  async _handleSettingsSet(req, res) {
-    return settingsHandlers.handleSettingsSet(req, res, this);
-  }
-
-  async _handleSettingsSwitchTab(req, res) {
-    return settingsHandlers.handleSettingsSwitchTab(req, res, this);
-  }
-
-  async _handleSettingsBackToChat(req, res) {
-    return settingsHandlers.handleSettingsBackToChat(req, res, this);
-  }
-
-  async _handleDialogApprove(req, res) {
-    return dialogHandlers.handleDialogApprove(req, res, this);
-  }
-
-  async _handleDialogDismiss(req, res) {
-    return dialogHandlers.handleDialogDismiss(req, res, this);
-  }
-
-  async _handleDialogStatus(req, res) {
-    return dialogHandlers.handleDialogStatus(req, res, this);
-  }
-
-  async _handleDebugAutomation(req, res) {
-    return preflightHandlers.handleDebugAutomation(req, res, this);
-  }
-
-  // ── Async delegate (Step 7 & 8) ─────────────────────────────────────────────
-
-  // ── Async delegate (queue-aware v2) ──────────────────────────────────────
-  //
-  // Returns clear status signals to the caller:
-  //   queued  → { status: 'queued', taskId, queueDetails }
-  //   running → { status: 'running', message }
-  //   done    → { status: 'done', text, ...result }
-  //
-  // Supports waitForQueue (default: true): if model is queued, enqueue the task
-  // for background processing; if false, return immediately with queue info.
-
-  async _handleDelegateAsync(req, res) {
-    return delegateHandlers.handleDelegateAsync(req, res, this);
-  }
-
-
-  // ── Task status & cancel ──────────────────────────────────────────────────
-
-  _historyTaskStatusResponse(record) {
-    if (!record) return null;
-    const statusMap = {
-      completed: 'done',
-      failed: 'error',
-      cancelled: 'cancelled',
-      queued: 'queued',
-      executing: 'executing',
-      awaiting_review: 'awaiting_review',
-      approval_required: 'approval_required'
-    };
-    const status = statusMap[record.status] || record.status || 'unknown';
-    const response = {
-      taskId: record.taskId,
-      status,
-      historyStatus: record.status,
-      createdAt: record.createdAtMs || Date.parse(record.createdAt) || null,
-      elapsed: record.elapsedMs || (record.createdAtMs ? Math.max(0, Date.now() - record.createdAtMs) : null),
-      completedAt: record.completedAt || null,
-      message: status === 'error' ? '执行出错（来自历史记录）' : '任务已从活跃队列移至历史记录',
-      fromHistory: true,
-      metadata: record.metadata || {},
-      stepCount: Array.isArray(record.steps) ? record.steps.length : 0
-    };
-
-    if (record.result) {
-      if (record.result.error) {
-        response.error = record.result.error;
-        if (record.result.code) response.errorCode = record.result.code;
-        if (typeof record.result.text === 'string' && record.result.text.trim()) {
-          response.result = record.result;
-        }
-      } else {
-        response.result = record.result;
-      }
-    }
-    if (Array.isArray(record.steps) && record.steps.length > 0) {
-      const lastFailed = [...record.steps].reverse().find(step => step.success === false || step.error);
-      const lastStep = record.steps[record.steps.length - 1];
-      response.lastStep = {
-        action: lastStep.action,
-        timestamp: lastStep.timestamp,
-        success: lastStep.success,
-        error: lastStep.error || null,
-        details: lastStep.details || {}
-      };
-      if (lastFailed && !response.error) response.error = lastFailed.error || lastFailed.details?.error || null;
-    }
-    return response;
-  }
-
-  async _handleTaskStatus(req, res, taskId) {
-    return taskActionsHandlers.handleTaskStatus(req, res, this, taskId);
-  }
-
-  async _handleTaskReview(req, res, taskId) {
-    return taskActionsHandlers.handleTaskReview(req, res, this, taskId);
-  }
-
-  async _handleTaskCancel(req, res, taskId) {
-    return taskActionsHandlers.handleTaskCancel(req, res, this, taskId);
-  }
-
-  async _handleTaskInteraction(req, res, taskId) {
-    return taskActionsHandlers.handleTaskInteraction(req, res, this, taskId);
-  }
-
-  async _handleBatchSubmit(req, res) {
-    return batchHandlers.handleBatchSubmit(req, res, this);
-  }
-
-  _startBatchExecution(batchId) {
-    return this.taskQueueService.batchExecutor.startBatchExecution(this, batchId);
-  }
-
-  async _executeBatchParallel(batchId) {
-    return this.taskQueueService.batchExecutor.executeBatchParallel(this, batchId);
-  }
-
-  async _executeBatchSequential(batchId) {
-    return this.taskQueueService.batchExecutor.executeBatchSequential(this, batchId);
-  }
-
-  async _executeBatchPriority(batchId) {
-    return this.taskQueueService.batchExecutor.executeBatchPriority(this, batchId);
-  }
-
-  async _executeSingleBatchTask(batchId, taskId) {
-    return this.taskQueueService.batchExecutor.executeSingleBatchTask(this, batchId, taskId);
-  }
-
-  _refreshBatchState(batch) {
-    return this.taskQueueService.batchExecutor.refreshBatchState(this, batch);
-  }
-
-  _syncBatchTasksForGatewayTask(taskId) {
-    return this.taskQueueService.batchExecutor.syncBatchTasksForGatewayTask(this, taskId);
-  }
-
-  _checkBatchCompletion(batchId) {
-    return this.taskQueueService.batchExecutor.checkBatchCompletion(this, batchId);
-  }
-
-  async _notifyBatchComplete(batch) {
-    return this.taskQueueService.batchExecutor.notifyBatchComplete(batch);
-  }
-
-  _handleBatchStatus(req, res, batchId) {
-    return batchHandlers.handleBatchStatus(req, res, this, batchId);
-  }
-
-  _handleBatchCancel(req, res, batchId) {
-    return batchHandlers.handleBatchCancel(req, res, this, batchId);
-  }
-
-  _handleQueueStatusList(req, res) {
-    return queueHandlers.handleQueueStatusList(req, res, this);
-  }
-
-  _formatCompletionCheckFailure(validation = {}) {
-    const parts = [];
-    if (Array.isArray(validation.missingFiles) && validation.missingFiles.length > 0) {
-      parts.push('missing files: ' + validation.missingFiles.join(', '));
-    }
-    if (Array.isArray(validation.missingText) && validation.missingText.length > 0) {
-      const details = validation.missingText.map(item => `${item.filePath} missing ${item.includes.join(', ')}`);
-      parts.push('missing text: ' + details.join('; '));
-    }
-    return parts.length > 0 ? 'Completion checks failed: ' + parts.join('; ') : 'Completion checks failed';
-  }
-
-  _taskWithCompletionCheckFeedback(taskText, validation) {
-    const feedback = [
-      '',
-      '',
-      'Completion checks failed after the previous attempt.',
-      this._formatCompletionCheckFailure(validation),
-      'Fix these missing deliverables before reporting completion.'
-    ].join('\n');
-    const base = String(taskText || '').replace(/\n\nCompletion checks failed after the previous attempt\.[\s\S]*$/m, '');
-    return (base + feedback).slice(0, 100000);
-  }
-
-  async _retryBackgroundTaskAfterCompletionCheckFailure(taskId, task, result, validation, options = {}) {
-    if (task.cancelRequested || task.statePersistencePending || this._isTerminalTaskStatus(task.status)) return false;
-    const maxAttempts = Number.isFinite(Number(options.maxAttempts))
-      ? Number(options.maxAttempts)
-      : Number(process.env.TRAECN_BACKGROUND_MAX_RETRIES || 3);
-    const attempts = Number(task.attempts || 0);
-    if (attempts >= maxAttempts) return false;
-
-    task.attempts = attempts + 1;
-    task.error = this._formatCompletionCheckFailure(validation);
-    task.result = result;
-    task.task = this._taskWithCompletionCheckFeedback(task.task, validation);
-    task.status = 'queued';
-    task.submittedToTrae = false;
-    task.submittedAt = null;
-    task.queueState = 'queued';
-    task.queueMessage = 'retry scheduled after failed completion checks';
-
-    this.taskHistoryStore.recordStep(taskId, 'completion_check_failed', {
-      success: false,
-      details: {
-        attempts: task.attempts,
-        maxAttempts,
-        missingFiles: validation.missingFiles,
-        missingText: validation.missingText
-      }
-    });
-    this._syncTaskHistoryMirror(task);
-    this._persistActiveQueue();
-    return true;
-  }
-
-  async _finalizeCollectedBackgroundResult(taskId, task, result) {
-    if (task.cancelRequested || task.statePersistencePending || this._isTerminalTaskStatus(task.status)) return;
-    task.result = result;
-
-    if (this._isQueuedTaskResult(result)) {
-      this._keepSubmittedTaskWaitingInQueue(taskId, task, result);
-    } else if (!this._resultBelongsToSubmittedTask(result, task)) {
-      this._keepSubmittedTaskWaitingForOwnedResult(taskId, task, result, 'collected result did not include a task ownership token');
-    } else if (result.interrupted === true) {
-      await this._finalizeBackgroundTask(taskId, task, 'error', {
-        result,
-        error: result.error || 'Trae generation was interrupted'
-      });
-    } else if (result.needsApproval) {
-      const currentDialog = typeof this.driver?.checkForApprovalDialog === 'function'
-        ? await this.driver.checkForApprovalDialog()
-        : { needsApproval: true };
-      if (task.cancelRequested || task.statePersistencePending || this._isTerminalTaskStatus(task.status)) return;
-      if (!currentDialog.needsApproval) {
-        this._keepSubmittedTaskWaitingForOwnedResult(
-          taskId,
-          task,
-          result,
-          'ignored stale approval result because the visible interaction was already resolved'
-        );
-        return;
-      }
-      if (await this._tryAutoApproveTaskDialog(taskId, task, result)) return;
-      await this._finalizeBackgroundTask(taskId, task, 'approval_required', {
-        result
-      });
-    } else if (task.answeredDialog?.action === 'deny'
-      && result.stable === true
-      && /\u547d\u4ee4\u5df2(?:\u53d6\u6d88|\u8df3\u8fc7)(?:\u6267\u884c)?|command[^\n]{0,300}(?:skipped|cancelled)/i.test(String(result.text || ''))) {
-      await this._finalizeBackgroundTask(taskId, task, 'cancelled', {
-        result,
-        error: null
-      });
-    } else if (task.reviewRequired || (task.followupTasks && task.followupTasks.length > 0)) {
-      if (this._isReviewableTaskResult(result, task)) {
-        const validation = validateCompletionChecks(task);
-        if (!validation.ok) {
-          if (await this._retryBackgroundTaskAfterCompletionCheckFailure(taskId, task, result, validation)) return;
-          await this._finalizeBackgroundTask(taskId, task, 'error', {
-            result,
-            error: this._formatCompletionCheckFailure(validation)
-          });
-          return;
-        }
-        if (task.autoContinue === true) {
-          task.result = result;
-          await this._continueReviewedTask(taskId, task, 'approve', 'autoContinue');
-        } else {
-          await this._finalizeBackgroundTask(taskId, task, 'awaiting_review', {
-            result
-          });
-        }
-      } else {
-        if (await this._retryBackgroundTaskAfterResult(taskId, task, result)) {
-          return;
-        }
-        await this._finalizeBackgroundTask(taskId, task, 'error', {
-          result,
-          error: 'Trae returned an incomplete or timed-out result before review'
-        });
-      }
-    } else if (this._isSuccessfulTaskResult(result, task)) {
-      const validation = validateCompletionChecks(task);
-      if (!validation.ok) {
-        if (await this._retryBackgroundTaskAfterCompletionCheckFailure(taskId, task, result, validation)) return;
-        await this._finalizeBackgroundTask(taskId, task, 'error', {
-          result,
-          error: this._formatCompletionCheckFailure(validation)
-        });
-        return;
-      }
-      await this._finalizeBackgroundTask(taskId, task, 'done', {
-        result
-      });
-    } else {
-      if (await this._retryBackgroundTaskAfterResult(taskId, task, result)) {
-        return;
-      }
-      await this._finalizeBackgroundTask(taskId, task, 'error', {
-        result,
-        error: result.error || 'Trae returned an incomplete, timed-out, or failed result'
-      });
-    }
-  }
-
-  async _finalizePersistedResultIfComplete(taskId, task) {
-    if (!task || !task.result) return false;
-    if (this._backgroundResultRetryMode(task.result, task)) return false;
-    await this._finalizeCollectedBackgroundResult(taskId, task, task.result);
-    return this._isTerminalTaskStatus(task.status);
-  }
-
-  _backgroundResultRetryMode(result, task = null) {
-    return this.taskQueueService.backgroundResultRetryMode(result, task);
-  }
-
-  async _retryBackgroundTaskAfterResult(taskId, task, result, options = {}) {
-    if (task.cancelRequested || task.statePersistencePending || this._isTerminalTaskStatus(task.status)) return false;
-    const retryMode = this._backgroundResultRetryMode(result, task);
-    if (!retryMode) return false;
-
-    const maxAttempts = Number.isFinite(Number(options.maxAttempts))
-      ? Number(options.maxAttempts)
-      : Number(process.env.TRAECN_BACKGROUND_MAX_RETRIES || 3);
-    const attempts = Number(task.attempts || 0);
-    if (attempts >= maxAttempts) return false;
-
-    task.attempts = attempts + 1;
-    const retryMessage = retryMode === 'collect'
-      ? 'Trae result was incomplete; collecting again'
-      : 'Trae returned a failed result; resubmitting task';
-    task.error = result?.error ? `${retryMessage}: ${result.error}` : retryMessage;
-    task.result = result;
-    if (retryMode === 'collect' && task.submittedToTrae === true) {
-      task.status = 'executing';
-    } else {
-      task.status = 'queued';
-      task.submittedToTrae = false;
-      task.submittedAt = null;
-      task.queueState = 'queued';
-      task.queueMessage = task.queueMessage || 'retry scheduled after failed result';
-    }
-
-    this.taskHistoryStore.recordStep(taskId, 'retry_scheduled', {
-      success: true,
-      details: {
-        attempts: task.attempts,
-        maxAttempts,
-        retryMode,
-        submittedToTrae: task.submittedToTrae === true,
-        error: task.error,
-        timedOut: result?.timedOut === true,
-        truncated: result?.truncated === true,
-        streaming: result?.streaming === true,
-        modelError: result?.modelError === true
-      }
-    });
-    this._syncTaskHistoryMirror(task);
-    this._persistActiveQueue();
-    return true;
-  }
-
-  async _retryBackgroundTaskAfterError(taskId, task, err, options = {}) {
-    if (task.cancelRequested || task.statePersistencePending || this._isTerminalTaskStatus(task.status)) return false;
-    // A dispatched send may already be running even when the UI has not
-    // confirmed it. Preserve the uncertainty instead of submitting it twice.
-    if (err?.code === 'SEND_FAILED' && err?.details?.submissionDispatched === true) return false;
-    const maxAttempts = Number.isFinite(Number(options.maxAttempts))
-      ? Number(options.maxAttempts)
-      : Number(process.env.TRAECN_BACKGROUND_MAX_RETRIES || 3);
-    const attempts = Number(task.attempts || 0);
-    if (attempts >= maxAttempts) return false;
-
-    task.attempts = attempts + 1;
-    task.error = err?.message || String(err || 'unknown error');
-    task.status = task.submittedToTrae === true ? 'executing' : 'queued';
-    task.queueState = task.status;
-    this.taskHistoryStore.recordStep(taskId, 'retry_scheduled', {
-      success: true,
-      details: {
-        attempts: task.attempts,
-        maxAttempts,
-        submittedToTrae: task.submittedToTrae === true,
-        error: task.error
-      }
-    });
-    this._syncTaskHistoryMirror(task);
-    this._persistActiveQueue();
-    return true;
-  }
-
-  async _collectSubmittedBackgroundTask(taskId, task) {
-    return await this._withUiActionLock(async () => {
-      await this._ensureConnection();
-      if (task.cancelRequested || task.statePersistencePending || this._isTerminalTaskStatus(task.status)) return task.result;
-      const expectedSessionId = task.soloChat?.sessionId;
-      const mounted = this.traeTarget?.workspaceKind === 'agent' && expectedSessionId
-        && typeof this.driver?.getActiveSoloChat === 'function'
-        ? (await this.driver.getActiveSoloChat())?.active
-        : null;
-      if (mounted?.sessionId !== expectedSessionId || !expectedSessionId) {
-        await this._switchToTaskSoloChat(task, 'collect_result');
-      }
-      if (task.cancelRequested || task.statePersistencePending || this._isTerminalTaskStatus(task.status)) return task.result;
-      if (this.driver && typeof this.driver.getActiveSoloChat === 'function') {
-        const activeSnapshot = await this.driver.getActiveSoloChat();
-        if (task.cancelRequested || task.statePersistencePending || this._isTerminalTaskStatus(task.status)) return task.result;
-        const activeChat = activeSnapshot?.active || null;
-        if (activeChat?.status === 'running') {
-          task.queueState = 'running';
-          task.queueMessage = activeChat.title || activeChat.text || 'submitted Solo chat is still running';
-          this.taskHistoryStore.recordStep(taskId, 'submitted_solo_chat_still_running', {
-            success: true,
-            details: { active: activeChat }
-          });
-          this._syncTaskHistoryMirror(task);
-          this._persistActiveQueue();
-          if (this.wsHandler) {
-            this.wsHandler.notifyTaskStatusChange(taskId, task);
-          }
-          return { text: '', stable: false, elapsedMs: 0, running: true };
-        }
-      }
-      const queueStatus = await this.driver.checkQueueStatus();
-      if (task.cancelRequested || task.statePersistencePending || this._isTerminalTaskStatus(task.status)) return task.result;
-      this._updateQueuedTaskSnapshot(task, queueStatus);
-      this._syncTaskHistoryMirror(task);
-      this._persistActiveQueue();
-
-      if (queueStatus.running === true || queueStatus.queued === true) {
-        this.taskHistoryStore.recordStep(taskId, 'submitted_task_still_active', {
-          success: true,
-          details: this._queueDetailsFromStatus(queueStatus, task.currentModel)
-        });
-        if (this.wsHandler) {
-          this.wsHandler.notifyTaskStatusChange(taskId, task);
-        }
-        return { text: '', stable: false, elapsedMs: 0, queued: queueStatus.queued === true, running: queueStatus.running === true };
-      }
-
-      const result = await this.driver.collectResponse({
-        expectedTask: task.task,
-        expectedSessionId: task.soloChat?.sessionId,
-        shouldStop: () => Boolean(this._shutdownInProgress)
-          || (this._isTerminalTaskStatus(task.status) && !task.cancelPersistencePending && !task.statePersistencePending)
-          || (task.status === 'cancelled' && Object.prototype.hasOwnProperty.call(task, 'stopResult'))
-      });
-      if (this._shutdownInProgress) return result;
-      if (task.statePersistencePending || this._isTerminalTaskStatus(task.status)) {
-        if (task.cancelPersistencePending || task.statePersistencePending) return result;
-        this.taskHistoryStore.recordStep(taskId, 'collected_result_ignored', {
-          success: true,
-          details: {
-            status: task.status,
-            reason: 'task already reached a terminal state before collectResponse returned'
-          }
-        });
-        this._syncTaskHistoryMirror(task);
-        this._persistActiveQueue();
-        return result;
-      }
-      await this._finalizeCollectedBackgroundResult(taskId, task, result);
-      return result;
-    });
-  }
-
-  _approvalTaskMatchesActiveSession(task, expectedTaskId, context = {}) {
-    return dialogHandlers.approvalTaskMatchesActiveSession(task, expectedTaskId, context);
-  }
-
-  _resumeApprovalRequiredTasksAfterDialogAnswer(answer, result = {}, expectedTaskId = null, context = {}) {
-    return dialogHandlers.resumeApprovalRequiredTasksAfterDialogAnswer(this, answer, result, expectedTaskId, context);
-  }
-
-  _resumeApprovalRequiredTasksAfterInteraction(action, dialog = {}, result = {}, expectedTaskId = null, context = {}) {
-    return dialogHandlers.resumeApprovalRequiredTasksAfterInteraction(this, action, dialog, result, expectedTaskId, context);
-  }
-
-  async _handleAdoptCurrentTask(req, res) {
-    return taskActionsHandlers.handleAdoptCurrentTask(req, res, this);
-  }
-
-  // ── Background polling (queue-aware) ──────────────────────────────────────
-  //
-  // Polls periodically: checks queue state, runs newChat when the queue clears,
-  // sends the task and waits for the response. Enforces per-task deadline.
-
-  _hasConfirmedTaskStateEvent(taskId, status, interactionRequestId) {
-    const type = {
-      done: 'task.completed', error: 'task.error', queue_timeout: 'task.queue_timeout',
-      review_rejected: 'task.review_rejected', awaiting_review: 'task.review_required',
-      approval_required: 'task.approval_required', cancelled: 'task.cancelled'
-    }[status];
-    const checkpoint = status === 'awaiting_review' || status === 'approval_required';
-    return (this.taskEventStore?.events || []).some(event => event.taskId === taskId && event.type === type
-      && (!checkpoint || (interactionRequestId && event.interactionRequestId === interactionRequestId)));
-  }
-
-  _workflowDependencyConfirmed(task) {
-    if (!task.workflowParentTaskId) return true;
-    const parent = this.taskQueue.get(task.workflowParentTaskId);
-    return parent
-      ? parent.status === 'done' && !parent.statePersistencePending && !parent.cancelPersistencePending
-      : task.workflowParentCompleted === true
-        || this.taskHistoryStore.getTask(task.workflowParentTaskId)?.status === 'completed';
-  }
-
-  _ensureBackgroundPolling() {
-    if (this._shutdownInProgress || this.pollingTimer) return;
-    const pollInterval = 15000;
-    this._pollBackgroundOnce = async () => {
-      // Prevent concurrent polling
-      if (this._shutdownInProgress || this.isPolling) return;
-      this.isPolling = true;
-
-      try {
-        // 定期清理机制：只清理超过一定时间的终态任务。
-        // Paused or running workflow state must remain recoverable for long queues.
-        const now = Date.now();
-        const maxTaskAge = 3600000; // 1小时
-        for (const [taskId, task] of this.taskQueue) {
-          if (this._isTerminalTaskStatus(task.status) && !task.cancelPersistencePending && !task.statePersistencePending
-            && now - task.createdAt > maxTaskAge) {
-            console.log('[Queue] Cleaning up old task', taskId, 'with status', task.status);
-            this.taskQueue.delete(taskId);
-            this.taskQueueService.release(taskId);
-          }
-        }
-
-        // Hoist queue status check above the per-task loop — queue status is
-        // a property of the Trae IDE, not per-task, so one CDP round-trip per
-        // polling cycle suffices regardless of how many tasks are queued.
-        const hasQueuedTasks = Array.from(this.taskQueue.values()).some(
-          t => t.status === 'queued' && !t.statePersistencePending && !this.taskLocks.has(t.taskId)
-            && this._workflowDependencyConfirmed(t) && !isGenericQueueProbeTask(t && t.task)
-        );
-        if (hasQueuedTasks) {
-          try {
-            await this._ensureConnection();
-          } catch (e) {
-            console.error('[Queue] connection preparation failed:', e.message);
-          }
-        }
-        if (this._shutdownInProgress) return;
-
-        let processedSinceYield = 0;
-        let lastYieldAt = Date.now();
-        for (const [taskId, task] of this.taskQueue) {
-          if (this._shutdownInProgress) break;
-          // Full snapshots retain their synchronous durable commits. An
-          // immediately resolved driver/lock promise only yields microtasks,
-          // so bound each batch before allowing sockets and timers to run.
-          if (processedSinceYield >= 25 || Date.now() - lastYieldAt >= 25) {
-            await new Promise(resolve => setImmediate(resolve));
-            if (this._shutdownInProgress) break;
-            processedSinceYield = 0;
-            lastYieldAt = Date.now();
-          }
-          processedSinceYield++;
-          if (this.taskLocks.has(taskId)) continue;
-
-          if (task.statePersistencePending && !task.cancelPersistencePending?.verifyNativeIdentity) {
-            this.taskQueueService.tryAcquire(taskId);
-            try {
-              await this._finalizeBackgroundTask(taskId, task, task.cancelPersistencePending
-                ? 'cancelled' : task.statePersistencePending.status);
-            } catch (error) {
-              console.error('[Queue] Task state persistence retry failed:', taskId, error.code || error.message);
-            } finally {
-              this.taskQueueService.release(taskId);
-            }
-            continue;
-          }
-          if (!this._workflowDependencyConfirmed(task)) continue;
-
-          if (isGenericQueueProbeTask(task && task.task)) {
-            await this._finalizeBackgroundTask(taskId, task, 'cancelled', {
-              error: 'generic_queue_probe_task_rejected'
-            });
-            continue;
-          }
-
-          if (task.status === 'executing' && task.submittedToTrae === true) {
-            this.taskQueueService.tryAcquire(taskId);
-            try {
-              if (await this._finalizePersistedResultIfComplete(taskId, task)) {
-                continue;
-              }
-              if (this._shutdownInProgress) break;
-              await this._collectSubmittedBackgroundTask(taskId, task);
-            } catch (e) {
-              if (this._shutdownInProgress) break;
-              console.error('[Queue] Submitted task', taskId, 'recovery error:', e.message);
-              if (/review gate/i.test(e.message || '')) {
-                const recoveredResult = await this._recoverAwaitingReviewFromGate(task);
-                if (this._shutdownInProgress) break;
-                if (recoveredResult) {
-                  task.result = recoveredResult;
-                  await this._finalizeCollectedBackgroundResult(taskId, task, recoveredResult);
-                  continue;
-                }
-              }
-              if (await this._retryBackgroundTaskAfterError(taskId, task, e)) {
-                continue;
-              }
-              if (this._shutdownInProgress) break;
-              await this._finalizeBackgroundTask(taskId, task, 'error', {
-                error: safeErrorMessage(e)
-              });
-            } finally {
-              this.taskQueueService.release(taskId);
-            }
-            continue;
-          }
-
-          // Skip if task is not queued
-          if (task.status !== 'queued') continue;
-
-          try {
-            await this._withUiActionLock(() => this._shutdownInProgress ? false : this._prepareQueuedTask(task));
-            if (this._shutdownInProgress) break;
-            if (task.cancelRequested || task.statePersistencePending || this._isTerminalTaskStatus(task.status)) continue;
-            let queueStatus = await this.driver.checkQueueStatus();
-            if (this._shutdownInProgress) break;
-            if (task.cancelRequested || task.statePersistencePending || this._isTerminalTaskStatus(task.status)) continue;
-            this._updateQueuedTaskSnapshot(task, queueStatus);
-
-            if ((queueStatus.queued || queueStatus.running) && Array.isArray(task.fallbackModels) && task.fallbackModels.length > 0) {
-              const probe = await this._probeFallbackModels(task);
-              if (this._shutdownInProgress) break;
-              if (task.cancelRequested || task.statePersistencePending || this._isTerminalTaskStatus(task.status)) continue;
-              if (probe.queueStatus) {
-                queueStatus = probe.queueStatus;
-                this._updateQueuedTaskSnapshot(task, queueStatus);
-              }
-            }
-
-            if (task.deadline && Date.now() > task.deadline) {
-              const extended = this._maybeExtendQueuedTaskDeadline(task, queueStatus);
-              if (!extended) {
-                console.log('[Queue] Task', taskId, 'queue timeout after', Date.now() - task.createdAt, 'ms');
-                await this._finalizeBackgroundTask(taskId, task, 'queue_timeout', {
-                  error: 'Task exceeded queue wait timeout'
-                });
-                continue;
-              }
-            }
-
-            // Still queued or actively running — skip this task for now
-            if (queueStatus.running || (queueStatus.queued && queueStatus.canSubmit !== true)) {
-              if (this.wsHandler) {
-                this.wsHandler.notifyTaskStatusChange(taskId, task);
-              }
-              this._syncTaskHistoryMirror(task);
-              this._persistActiveQueue();
-              continue;
-            }
-
-            // Lock this task before execution
-            this.taskQueueService.tryAcquire(taskId);
-            task.status = 'executing';
-            this._syncTaskHistoryMirror(task);
-            this._persistActiveQueue();
-
-            if (this.wsHandler) {
-              this.wsHandler.notifyTaskStatusChange(taskId, task);
-            }
-
-            try {
-              await this._withUiActionLock(async () => {
-                if (this._shutdownInProgress) return;
-                if (task.cancelRequested || task.statePersistencePending || this._isTerminalTaskStatus(task.status)) return;
-                // Create a fresh chat before sending (background poller bypasses
-                // delegate() which would also call newChat)
-                if (task.soloChat) {
-                  await this._switchToTaskSoloChat(task, 'send_task');
-                } else if (task.newConversation !== false) {
-                  await this.driver.newChat();
-                }
-                if (this._shutdownInProgress) return;
-                if (task.cancelRequested || task.statePersistencePending || this._isTerminalTaskStatus(task.status)) return;
-                await this._ensureRequestedWorkspace(task.projectPath);
-                if (this._shutdownInProgress) return;
-                if (task.cancelRequested || task.statePersistencePending || this._isTerminalTaskStatus(task.status)) return;
-                await this.driver.sendMessage(task.task);
-                task.submittedToTrae = true;
-                task.submittedAt = Date.now();
-                if (this._shutdownInProgress) return;
-                if (task.cancelRequested || task.statePersistencePending || this._isTerminalTaskStatus(task.status)) {
-                  if (!task.cancelPersistencePending && typeof this.driver.stopGeneration === 'function') {
-                    await this.driver.stopGeneration();
-                  }
-                  return;
-                }
-                if (!task.soloChat) {
-                  await this._captureTaskSoloChat(task);
-                }
-                if (this._shutdownInProgress) return;
-                this._syncTaskHistoryMirror(task);
-                this._persistActiveQueue();
-                const result = await this.driver.collectResponse({
-                  expectedTask: task.task,
-                  expectedSessionId: task.soloChat?.sessionId,
-                  shouldStop: () => Boolean(this._shutdownInProgress)
-                    || (this._isTerminalTaskStatus(task.status) && !task.cancelPersistencePending && !task.statePersistencePending)
-                    || (task.status === 'cancelled' && Object.prototype.hasOwnProperty.call(task, 'stopResult'))
-                });
-                if (this._shutdownInProgress) return;
-                if (task.statePersistencePending || this._isTerminalTaskStatus(task.status)) {
-                  if (task.cancelPersistencePending || task.statePersistencePending) return;
-                  this.taskHistoryStore.recordStep(taskId, 'collected_result_ignored', {
-                    success: true,
-                    details: {
-                      status: task.status,
-                      reason: 'task already reached a terminal state before collectResponse returned'
-                    }
-                  });
-                  this._syncTaskHistoryMirror(task);
-                  this._persistActiveQueue();
-                  return;
-                }
-                await this._finalizeCollectedBackgroundResult(taskId, task, result);
-              });
-            } catch (e) {
-              if (this._shutdownInProgress) break;
-              console.error('[Queue] Task', taskId, 'execution error:', e.message);
-              if (/review gate/i.test(e.message || '')) {
-                const recoveredResult = await this._recoverAwaitingReviewFromGate(task);
-                if (this._shutdownInProgress) break;
-                if (recoveredResult) {
-                  task.result = recoveredResult;
-                  await this._finalizeCollectedBackgroundResult(taskId, task, recoveredResult);
-                  continue;
-                }
-              }
-              if (await this._retryBackgroundTaskAfterError(taskId, task, e)) {
-                continue;
-              }
-              if (this._shutdownInProgress) break;
-              await this._finalizeBackgroundTask(taskId, task, 'error', {
-                error: safeErrorMessage(e)
-              });
-            } finally {
-              // Unlock the task after execution completes (success or error)
-              this.taskQueueService.release(taskId);
-            }
-          } catch (e) {
-            if (this._shutdownInProgress) break;
-            console.error('[Queue] polling error:', e.message);
-          }
-        }
-      } finally {
-        // Release the polling lock
-        this.isPolling = false;
-      }
-    };
-    this.pollingTimer = this._setInterval(this._pollBackgroundOnce, pollInterval);
-    if (typeof this.pollingTimer.unref === 'function') {
-      this.pollingTimer.unref();
-    }
-    console.log('[Gateway] Background polling started (interval=' + pollInterval + 'ms)');
-  }
-
-  _wakeBackgroundPolling() {
-    if (this._shutdownInProgress || this.isPolling || this._pollWakeTimer || !this._pollBackgroundOnce) return;
-    this._pollWakeTimer = this._setTimeout(() => {
-      this._pollWakeTimer = null;
-      this._pollBackgroundOnce?.().catch(error => console.error('[Queue] wake failed:', safeErrorMessage(error)));
-    }, 0);
-  }
-
-  _stopBackgroundPolling() {
-    if (this._pollWakeTimer) {
-      this._clearTimeout(this._pollWakeTimer);
-      this._pollWakeTimer = null;
-    }
-    this._pollBackgroundOnce = null;
-    if (!this.pollingTimer) return;
-    this._clearInterval(this.pollingTimer);
-    this.pollingTimer = null;
+    return this._driverRouter;
   }
 
   async gracefulShutdown() {
-    if (this._shutdownInProgress) {
-      // Idempotent: a second call (e.g. SIGTERM after SIGINT, or test cleanup
-      // racing with server.on('close')) returns the original promise.
-      return this._shutdownInProgress;
-    }
+    if (this._shutdownInProgress) return this._shutdownInProgress;
     this._shutdownInProgress = (async () => {
       console.log('[Gateway] Starting graceful shutdown...');
 
@@ -3135,9 +486,6 @@ class Gateway {
         console.log('[Gateway] Task history store shut down');
       }
 
-      // Stop the CDP health watcher BEFORE closing the CDP client so any
-      // in-flight probe sees `_stopped = true` and exits cleanly instead of
-      // racing against a half-closed websocket.
       if (this.healthWatcher && typeof this.healthWatcher.stop === 'function') {
         try {
           this.healthWatcher.stop();
@@ -3147,8 +495,6 @@ class Gateway {
         }
       }
 
-      // Tear down WS server + heartbeat interval BEFORE the HTTP server's
-      // close() runs, so upgrade requests don't try to attach to a dying wss.
       if (this.wsHandler && typeof this.wsHandler.close === 'function') {
         try {
           this.wsHandler.close();
@@ -3182,11 +528,11 @@ class Gateway {
             this.server = null;
             resolve();
           });
-          // Drain normal responses first. Silent preconnections and stalled
-          // requests must not keep an operator shutdown pending indefinitely.
           if (!closed && typeof server.closeAllConnections === 'function') {
             closeTimeout = setTimeout(() => {
-              console.warn('[Gateway] HTTP shutdown grace period elapsed; closing remaining connections');
+              console.warn(
+                '[Gateway] HTTP shutdown grace period elapsed; closing remaining connections'
+              );
               server.closeAllConnections();
             }, HTTP_SHUTDOWN_GRACE_MS);
             closeTimeout.unref();
@@ -3197,28 +543,169 @@ class Gateway {
       console.log('[Gateway] Graceful shutdown completed');
     })();
 
-    try {
-      await this._shutdownInProgress;
-    } finally {
-      // Keep `_shutdownInProgress` truthy so repeat callers still see the
-      // resolved promise; clear no state.
-    }
+    await this._shutdownInProgress;
   }
 
-  /**
-   * Alias kept for callers (tests, embedders) that prefer the conventional
-   * `close()` name. Equivalent to `gracefulShutdown()`.
-   */
   close() {
     return this.gracefulShutdown();
   }
 }
 
+Object.assign(Gateway.prototype, {
+  _useRouteTableHandlers: true,
+  // HTTP & metrics guards
+  _isSameGatewayOrigin: httpGuards.isSameGatewayOrigin,
+  _corsHeaders(req) { return httpGuards.corsHeaders(this, req); },
+  _checkOrigin(req) { return httpGuards.checkOrigin(this, req); },
+  _authenticate(req) { return httpGuards.authenticate(this, req); },
+  _resolveRateLimitKey: httpGuards.resolveRateLimitKey,
+  _checkRateLimit(req) { return this.rateLimiter.check(this._resolveRateLimitKey(req)); },
+  _checkIdempotency(req) { return httpGuards.checkIdempotency(this, req); },
+  _fingerprintTaskRequest(request) { return this.taskOrchestrator.fingerprintTaskRequest(request); },
+  _resolveTaskIdempotency(key, request = null) { return httpGuards.resolveTaskIdempotency(this, key, request); },
+  _storeIdempotency(key, response) { return httpGuards.storeIdempotency(this, key, response); },
+  _confirmationFailure(req, body, command, params) { return httpGuards.confirmationFailure(this, req, body, command, params); },
+  _refreshMetricsGauges() { return httpGuards.refreshMetricsGauges(this); },
+  // CDP connection, workspace & mode management
+  _runCheckIn(options) { return cdpConnectionManager.runCheckIn(this, options); },
+  _startAutoCheckIn() { return cdpConnectionManager.startAutoCheckIn(this); },
+  _assertProjectWorkspace(projectPath) { return cdpConnectionManager.assertProjectWorkspace(this, projectPath); },
+  _ensureRequestedWorkspace(projectPath) { return cdpConnectionManager.ensureRequestedWorkspace(this, projectPath); },
+  ...cdpConnectionManager.CONNECTION_PROTOTYPE_METHODS,
+  _selectTraeMode(mode) { return cdpConnectionManager.selectTraeMode(this, mode); },
+  _switchTraeMode(mode, taskId) { return cdpConnectionManager.switchTraeMode(this, mode, taskId); },
+  _prepareQueuedTask(task) { return cdpConnectionManager.prepareQueuedTask(this, task); },
+  _statusSnapshot() { return cdpConnectionManager.buildStatusSnapshot(this); },
+  // Queue state machine & result classification
+  _isTerminalTaskStatus: isTerminalGatewayTaskStatus,
+  _modelProbeIntervalMs(value) { return this.taskQueueService.modelProbeIntervalMs(value); },
+  _maybeExtendQueuedTaskDeadline(task, queueStatus = {}) {
+    return this.taskQueueService.stateMachine.maybeExtendDeadline(task, queueStatus, {
+      driverConfig: this.driver?.config,
+      taskHistoryStore: this.taskHistoryStore,
+    });
+  },
+  _queueFlickerGraceMs() {
+    return this.taskQueueService.stateMachine.getFlickerGraceMs({
+      driverConfig: this.driver?.config,
+      configManager: this.configManager,
+      fallback: DEFAULT_QUEUE_FLICKER_GRACE_MS,
+    });
+  },
+  _updateQueuedTaskSnapshot(task, queueStatus = {}) {
+    return this.taskQueueService.stateMachine.updateSnapshot(task, queueStatus, {
+      graceMs: this._queueFlickerGraceMs(),
+    });
+  },
+  _applyRecentQueueSnapshot(status = {}) {
+    return this.taskQueueService.stateMachine.applyRecentSnapshot(status, this.taskQueue, {
+      graceMs: this._queueFlickerGraceMs(),
+    });
+  },
+  _queueDetailsFromStatus(queueStatus = {}, fallbackModel = null) {
+    return this.taskQueueService.getDetailsFromStatus(queueStatus, fallbackModel);
+  },
+  _normalizeModelSwitchResult(switchResult) { return this.taskQueueService.normalizeModelSwitchResult(switchResult); },
+  _isReviewableResult(result) { return this.taskQueueService.isReviewableResult(result); },
+  _isReviewableTaskResult(result, task = null) { return this.taskQueueService.batchExecutor._isReviewableTaskResult(result, task); },
+  _isSuccessfulTaskResult(result, task = null) { return this.taskQueueService.batchExecutor._isSuccessfulTaskResult(result, task); },
+  _isSuccessfulResult(result) { return this.taskQueueService.isSuccessfulResult(result); },
+  _parseQueuePositionFromText(text) { return this.taskQueueService.stateMachine.parseQueuePositionFromText(text); },
+  _isQueuedTaskResult(result) { return this.taskQueueService.isQueuedTaskResult(result); },
+  _defaultQuestionDialogAnswer(result = {}, action = 'auto') { return this.taskQueueService.defaultQuestionDialogAnswer(result, action); },
+  _backgroundResultRetryMode(result, task = null) { return this.taskQueueService.backgroundResultRetryMode(result, task); },
+  // Background task lifecycle & finalizer
+  _normalizeFollowupTasks(items) { return backgroundTaskLifecycle.normalizeFollowupTasks(this, items); },
+  _normalizeAutoApproveDialog: backgroundTaskLifecycle.normalizeAutoApproveDialog,
+  _normalizeFallbackModels: backgroundTaskLifecycle.normalizeFallbackModels,
+  _probeFallbackModels(task, options) { return backgroundTaskLifecycle.probeFallbackModels(this, task, options); },
+  _refreshQueuedTaskSnapshot(task) { return backgroundTaskLifecycle.refreshQueuedTaskSnapshot(this, task); },
+  _refreshExecutingTaskSnapshot(task) { return backgroundTaskLifecycle.refreshExecutingTaskSnapshot(this, task); },
+  _emitTaskNotification(taskId, task, eventType, extra = {}) { return this.completionSignal.emit(taskId, task, eventType, extra); },
+  _recoverAwaitingReviewFromGate(task) { return backgroundTaskLifecycle.recoverAwaitingReviewFromGate(this, task); },
+  _keepSubmittedTaskWaitingInQueue(taskId, task, result) { return backgroundTaskLifecycle.keepSubmittedTaskWaitingInQueue(this, taskId, task, result); },
+  _tryAutoApproveTaskDialog(taskId, task, result) { return backgroundTaskLifecycle.tryAutoApproveTaskDialog(this, taskId, task, result); },
+  _finalizeCollectedBackgroundResult(taskId, task, result) { return backgroundTaskLifecycle.finalizeCollectedBackgroundResult(this, taskId, task, result); },
+  _finalizePersistedResultIfComplete(taskId, task) { return backgroundTaskLifecycle.finalizePersistedResultIfComplete(this, taskId, task); },
+  _retryBackgroundTaskAfterError(taskId, task, err, options) { return backgroundTaskLifecycle.retryBackgroundTaskAfterError(this, taskId, task, err, options); },
+  _finalizeBackgroundTask(taskId, task, status, payload) { return taskFinalizer.finalizeBackgroundTask(this, taskId, task, status, payload); },
+  _continueReviewedTask(taskId, task, decision, notes) { return taskFinalizer.continueReviewedTask(this, taskId, task, decision, notes); },
+  _historyTaskStatusResponse: taskFinalizer.historyTaskStatusResponse,
+  _hasConfirmedTaskStateEvent(taskId, status, interactionRequestId) { return taskFinalizer.hasConfirmedTaskStateEvent(this, taskId, status, interactionRequestId); },
+  _workflowDependencyConfirmed(task) { return taskFinalizer.workflowDependencyConfirmed(this, task); },
+  // Solo ownership & background poller
+  _normalizeSoloChatTarget: soloOwnership.normalizeSoloChatTarget,
+  _soloChatSwitchCriteria: soloOwnership.soloChatSwitchCriteria,
+  _soloChatCandidateTexts: soloOwnership.soloChatCandidateTexts,
+  _resultBelongsToSubmittedTask: soloOwnership.resultBelongsToSubmittedTask,
+  _soloChatMatchesActive: soloOwnership.soloChatMatchesActive,
+  _findSubmittedTaskForActiveSoloChat(active) { return soloOwnership.findSubmittedTaskForActiveSoloChat(this, active); },
+  _keepSubmittedTaskWaitingForOwnedResult(taskId, task, result, reason) { return soloOwnership.keepSubmittedTaskWaitingForOwnedResult(this, taskId, task, result, reason); },
+  _switchToTaskSoloChat(task, action) { return soloOwnership.switchToTaskSoloChat(this, task, action); },
+  _captureTaskSoloChat(task) { return soloOwnership.captureTaskSoloChat(this, task); },
+  _collectSubmittedBackgroundTask(taskId, task) { return backgroundPoller.collectSubmittedBackgroundTask(this, taskId, task); },
+  _ensureBackgroundPolling() { return backgroundPoller.ensureBackgroundPolling(this); },
+  _wakeBackgroundPolling() { return backgroundPoller.wakeBackgroundPolling(this); },
+  _stopBackgroundPolling() { return backgroundPoller.stopBackgroundPolling(this); },
+  // Dialog, preflight & batch helpers
+  _approvalTaskMatchesActiveSession: dialogHandlers.approvalTaskMatchesActiveSession,
+  _resumeApprovalRequiredTasksAfterDialogAnswer(answer, result = {}, expectedTaskId = null, context = {}) {
+    return dialogHandlers.resumeApprovalRequiredTasksAfterDialogAnswer(this, answer, result, expectedTaskId, context);
+  },
+  _resumeApprovalRequiredTasksAfterInteraction(action, dialog = {}, result = {}, expectedTaskId = null, context = {}) {
+    return dialogHandlers.resumeApprovalRequiredTasksAfterInteraction(this, action, dialog, result, expectedTaskId, context);
+  },
+  _probe: preflightHandlers.runProbe,
+  _compactReadiness: preflightHandlers.compactReadiness,
+  _compactQueue: preflightHandlers.compactQueue,
+  _compactDialog: preflightHandlers.compactDialog,
+  _queueRuntimeSummary() { return preflightHandlers.buildQueueRuntimeSummary(this); },
+  _preflightNextAction: preflightHandlers.computePreflightNextAction,
+  _startBatchExecution(batchId) { return this.taskQueueService.batchExecutor.startBatchExecution(this, batchId); },
+  _executeBatchParallel(batchId) { return this.taskQueueService.batchExecutor.executeBatchParallel(this, batchId); },
+  _executeBatchSequential(batchId) { return this.taskQueueService.batchExecutor.executeBatchSequential(this, batchId); },
+  _executeBatchPriority(batchId) { return this.taskQueueService.batchExecutor.executeBatchPriority(this, batchId); },
+  _executeSingleBatchTask(batchId, taskId) { return this.taskQueueService.batchExecutor.executeSingleBatchTask(this, batchId, taskId); },
+  _refreshBatchState(batch) { return this.taskQueueService.batchExecutor.refreshBatchState(this, batch); },
+  _syncBatchTasksForGatewayTask(taskId) { return this.taskQueueService.batchExecutor.syncBatchTasksForGatewayTask(this, taskId); },
+  _checkBatchCompletion(batchId) { return this.taskQueueService.batchExecutor.checkBatchCompletion(this, batchId); },
+  _notifyBatchComplete(batch) { return this.taskQueueService.batchExecutor.notifyBatchComplete(batch); },
+  // Direct test compatibility handler shims
+  _handleStatus(req, res) { return statusHandlers.handleStatus(req, res, this); },
+  _handleTasksHistory(req, res) { return tasksHandlers.handleTasksHistory(req, res, this); },
+  _handleListTaskEvents(req, res) { return taskEventHandlers.handleListTaskEvents(req, res, this); },
+  _handleAckTaskEvent(req, res) { return taskEventHandlers.handleAckTaskEvent(req, res, this); },
+  _handleGetConfigSchema(req, res) { return configHandlers.handleGetConfigSchema(req, res, this); },
+  _handleCreateSession(req, res) { return sessionsHandlers.handleCreateSession(req, res, this); },
+  _handleDelegate(req, res, sessionId) { return sessionsHandlers.handleDelegate(req, res, this, sessionId); },
+  _handleDelegateAsync(req, res) { return delegateHandlers.handleDelegateAsync(req, res, this); },
+  _handleRestartTraeDebug(req, res) { return traeControlHandlers.handleRestartTraeDebug(req, res, this); },
+  _handleReviewGateStatus(req, res) { return traeControlHandlers.handleReviewGateStatus(req, res, this); },
+  _handleReviewGateResolve(req, res) { return traeControlHandlers.handleReviewGateResolve(req, res, this); },
+  _handleSwitchModel(req, res) { return traeControlHandlers.handleSwitchModel(req, res, this); },
+  _handleQueueStatus(req, res) { return queueHandlers.handleQueueStatus(req, res, this); },
+  _handleOpenProject(req, res) { return projectHandlers.handleOpenProject(req, res, this); },
+  _handleUpdateSelf(req, res) { return projectHandlers.handleUpdateSelf(req, res, this); },
+  _handleSettingsListSections(req, res) { return settingsHandlers.handleSettingsListSections(req, res, this); },
+  _handleSettingsListOptions(req, res) { return settingsHandlers.handleSettingsListOptions(req, res, this); },
+  _handleSettingsRead(req, res) { return settingsHandlers.handleSettingsRead(req, res, this); },
+  _handleSettingsSet(req, res) { return settingsHandlers.handleSettingsSet(req, res, this); },
+  _handleDialogApprove(req, res) { return dialogHandlers.handleDialogApprove(req, res, this); },
+  _handleDialogStatus(req, res) { return dialogHandlers.handleDialogStatus(req, res, this); },
+  _handleTaskStatus(req, res, taskId) { return taskActionsHandlers.handleTaskStatus(req, res, this, taskId); },
+  _handleTaskCancel(req, res, taskId) { return taskActionsHandlers.handleTaskCancel(req, res, this, taskId); },
+  _handleAdoptCurrentTask(req, res) { return taskActionsHandlers.handleAdoptCurrentTask(req, res, this); },
+  _handleBatchSubmit(req, res) { return batchHandlers.handleBatchSubmit(req, res, this); },
+  _handleBatchStatus(req, res, batchId) { return batchHandlers.handleBatchStatus(req, res, this, batchId); },
+  _handleBatchCancel(req, res, batchId) { return batchHandlers.handleBatchCancel(req, res, this, batchId); },
+  _handleDriverAction(req, res, driverName) { return driverDispatchHandlers.handleDriverAction(req, res, this, driverName); },
+});
+
 async function startGateway(options = {}) {
   const gateway = new Gateway(options);
 
   const server = http.createServer((req, res) => {
-    gateway.handleRequest(req, res).catch(err => {
+    gateway.handleRequest(req, res).catch((err) => {
       console.error('[Gateway] Unhandled error:', err);
       gateway._json(req, res, { error: 'Internal server error' }, 500);
     });
@@ -3241,8 +728,6 @@ async function startGateway(options = {}) {
       gateway.wsHandler.initialize(server);
       gateway._ensureBackgroundPolling();
       gateway._startAutoCheckIn();
-      // `close` is the canonical embed/test handle. `gateway.gracefulShutdown()`
-      // remains available for callers already wired to it.
       resolve({ server, gateway, close: () => gateway.gracefulShutdown() });
     });
     server.on('error', reject);
@@ -3250,18 +735,3 @@ async function startGateway(options = {}) {
 }
 
 module.exports = { Gateway, startGateway, sanitizeLog, RateLimiter };
-
-// ── v0.4.0 driver command handling ─────────────────────────────────────
-
-const { DriverRouter: _DriverRouter } = require('./driver-router');
-
-Gateway.prototype._getDriverRouter = function() {
-  if (!this._driverRouter) {
-    this._driverRouter = new _DriverRouter(this.driver);
-  }
-  return this._driverRouter;
-};
-
-Gateway.prototype._handleDriverAction = async function(req, res, driverName) {
-  return driverDispatchHandlers.handleDriverAction(req, res, this, driverName);
-};

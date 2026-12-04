@@ -5,6 +5,8 @@ const {
   DEFAULT_QUEUE_FLICKER_GRACE_MS,
   DEFAULT_QUEUE_PER_TASK_TIMEOUT_MS,
   isTerminalGatewayTaskStatus,
+  hasExplicitWaitValue,
+  pickFirstWaitOption,
   normalizeWaitDurationMs,
   resolveQueueWaitDeadlines,
   maybeExtendQueuedTaskDeadline,
@@ -34,11 +36,27 @@ test('isTerminalGatewayTaskStatus classifies terminal vs active gateway states',
 test('normalizeWaitDurationMs preserves explicit zero unlimited wait when allowZero is true', () => {
   assert.strictEqual(normalizeWaitDurationMs(0, 30000, { allowZero: true }), 0);
   assert.strictEqual(normalizeWaitDurationMs('0', 30000, { allowZero: true }), 0);
+  assert.strictEqual(normalizeWaitDurationMs('  0  ', 30000, { allowZero: true }), 0);
   assert.strictEqual(normalizeWaitDurationMs(0, 30000, { allowZero: false }), 30000);
   assert.strictEqual(normalizeWaitDurationMs(undefined, 0, { allowZero: true }), 0);
+  assert.strictEqual(normalizeWaitDurationMs('', 15000, { allowZero: true }), 15000);
+  assert.strictEqual(normalizeWaitDurationMs('   ', 15000, { allowZero: true }), 15000);
+  assert.strictEqual(normalizeWaitDurationMs(false, 15000, { allowZero: true }), 15000);
+  assert.strictEqual(normalizeWaitDurationMs([], 15000, { allowZero: true }), 15000);
   assert.strictEqual(normalizeWaitDurationMs(-5, 15000, { allowZero: true }), 15000);
   assert.strictEqual(normalizeWaitDurationMs('invalid', 15000, { allowZero: true }), 15000);
   assert.strictEqual(normalizeWaitDurationMs(2500, 15000), 2500);
+});
+
+test('hasExplicitWaitValue and pickFirstWaitOption skip blank/boolean/object values while keeping zero', () => {
+  assert.strictEqual(hasExplicitWaitValue(0), true);
+  assert.strictEqual(hasExplicitWaitValue('0'), true);
+  assert.strictEqual(hasExplicitWaitValue(''), false);
+  assert.strictEqual(hasExplicitWaitValue('   '), false);
+  assert.strictEqual(hasExplicitWaitValue(false), false);
+  assert.strictEqual(hasExplicitWaitValue({}), false);
+  assert.strictEqual(pickFirstWaitOption('', '   ', false, 0, 5000), 0);
+  assert.strictEqual(pickFirstWaitOption('', undefined, null, 2500), 2500);
 });
 
 test('resolveQueueWaitDeadlines leaves unlimited local wait null when maxQueueWaitMs is absent or zero', () => {
@@ -52,6 +70,34 @@ test('resolveQueueWaitDeadlines leaves unlimited local wait null when maxQueueWa
     deadline: null,
     maxDeadline: null,
   });
+  assert.deepStrictEqual(
+    resolveQueueWaitDeadlines({ maxQueueWaitMs: 0 }, { queueMaxWaitMs: 120000 }, 1000),
+    {
+      queueMaxWaitMs: null,
+      deadline: null,
+      maxDeadline: null,
+    }
+  );
+  assert.deepStrictEqual(
+    resolveQueueWaitDeadlines({ maxQueueWaitMs: '0' }, { queueMaxWaitMs: 120000 }, 1000),
+    {
+      queueMaxWaitMs: null,
+      deadline: null,
+      maxDeadline: null,
+    }
+  );
+  assert.deepStrictEqual(
+    resolveQueueWaitDeadlines(
+      { maxQueueWaitMs: '   ' },
+      { queueMaxWaitMs: 120000, queuePerTaskTimeoutMs: 60000 },
+      1000
+    ),
+    {
+      queueMaxWaitMs: 120000,
+      deadline: 61000,
+      maxDeadline: 121000,
+    }
+  );
 });
 
 test('resolveQueueWaitDeadlines clamps initial deadline to per-task timeout and preserves maxDeadline', () => {

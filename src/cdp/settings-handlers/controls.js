@@ -114,36 +114,63 @@ async function _closeSettingsDropdown(client, controlsId) {
 async function _setDropdown(client, labelText, value, agent) {
   const controlsId = await _openSettingsDropdown(client, labelText, agent);
   if (!controlsId) return 'item not found: ' + labelText;
+  let outcome;
+  let primaryError = null;
+  let closeError = null;
   try {
     const options = await _readSettingsDropdownOptions(client, controlsId, agent);
     const matches = options.filter((option) => option.label === value);
     const match = agent && matches.length !== 1 ? null : matches[0];
-    if (!match) return 'option not found: ' + value;
-    await dispatchLeftClick(client, match.x, match.y, { moveFirst: true, withButtons: true });
-    if (agent) {
-      const applied = await _waitForAgentSettingsUi(
-        () => _agentDropdownSelected(client, labelText, match.label, controlsId),
-        Boolean
-      );
-      if (!applied) return 'selection not confirmed: ' + match.label;
+    if (!match) {
+      outcome = 'option not found: ' + value;
     } else {
-      await sleep(400);
+      await dispatchLeftClick(client, match.x, match.y, { moveFirst: true, withButtons: true });
+      if (agent) {
+        const applied = await _waitForAgentSettingsUi(
+          () => _agentDropdownSelected(client, labelText, match.label, controlsId),
+          Boolean
+        );
+        outcome = applied ? 'selected: ' + match.label : 'selection not confirmed: ' + match.label;
+      } else {
+        await sleep(400);
+        outcome = 'selected: ' + match.label;
+      }
     }
-    return 'selected: ' + match.label;
+  } catch (err) {
+    primaryError = err;
   } finally {
-    await _closeSettingsDropdown(client, controlsId);
+    try {
+      await _closeSettingsDropdown(client, controlsId);
+    } catch (err) {
+      closeError = err;
+    }
   }
+  if (primaryError) throw primaryError;
+  if (closeError) throw closeError;
+  return outcome;
 }
 
 async function _listDropdownOptions(client, labelText, agent) {
   const controlsId = await _openSettingsDropdown(client, labelText, agent);
   if (!controlsId) return [];
+  let labels = [];
+  let primaryError = null;
+  let closeError = null;
   try {
     const options = await _readSettingsDropdownOptions(client, controlsId, agent);
-    return [...new Set(options.map((option) => option.label))];
+    labels = [...new Set(options.map((option) => option.label))];
+  } catch (err) {
+    primaryError = err;
   } finally {
-    await _closeSettingsDropdown(client, controlsId);
+    try {
+      await _closeSettingsDropdown(client, controlsId);
+    } catch (err) {
+      closeError = err;
+    }
   }
+  if (primaryError) throw primaryError;
+  if (closeError) throw closeError;
+  return labels;
 }
 
 async function _setToggle(client, labelText, checked) {

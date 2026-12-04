@@ -3,21 +3,12 @@
 /**
  * Delegate-async handler — the heavyweight submit endpoint for
  * background-eligible tasks.
- *
- * Moved verbatim from gateway.js. The original implementation was a
- * class method that called into ~25 Gateway fields and helpers via
- * `this.<x>`. Here it is exposed as a function `handleDelegateAsync(req,
- * res, ctx)` that takes the gateway instance as `ctx`.
- *
- * Behavior is preserved 1:1 — no logic changes, just relocation. The
- * Gateway retains a thin delegating shim `_handleDelegateAsync` so
- * existing gateway.test.js cases that call `gateway._handleDelegateAsync(...)`
- * continue to work unchanged.
  */
 
 const { parseBody } = require('../request-gate');
 const { isGenericQueueProbeTask } = require('../../shared/utils');
 const discovery = require('../../cdp/discovery');
+const { notifyOpenClaw, formatResult } = require('../task-notify');
 
 const ROUTES = [
   { method: 'POST', path: '/api/tasks/delegate', handler: '_handleDelegateAsync', requiresAuth: true, requiresRateLimit: true, requiresBody: true },
@@ -25,7 +16,35 @@ const ROUTES = [
   { method: 'POST', path: '/api/delegate-async', handler: '_handleDelegateAsync', requiresAuth: true, requiresRateLimit: true, requiresBody: true },
 ];
 
-const { notifyOpenClaw, formatResult } = require('../task-notify');
+function buildFallbackQueuedTaskBody(
+  body,
+  { chatId, includeProcessText, followupTasks, fallbackModels, modelProbeIntervalMs }
+) {
+  return {
+    task: body.task,
+    sessionId: body.sessionId,
+    projectPath: body.projectPath,
+    reviewRequired: body.reviewRequired === true,
+    autoContinue: body.autoContinue === true,
+    followupTasks,
+    completionChecks: body.completionChecks,
+    autoApproveDialog: body.autoApproveDialog,
+    chatId,
+    soloChat: body.soloChat,
+    soloChatTarget: body.soloChatTarget,
+    soloChatIndex: body.soloChatIndex,
+    soloChatTitleIncludes: body.soloChatTitleIncludes,
+    soloChatTextIncludes: body.soloChatTextIncludes,
+    newConversation: body.newChat !== false && body.newConversation !== false,
+    includeProcessText,
+    notifyUrl: body.notifyUrl,
+    fallbackModels,
+    autoModelFallback: body.autoModelFallback === true,
+    modelProbeIntervalMs,
+    maxQueueWaitMs: body.maxQueueWaitMs,
+    queueMaxWaitMs: body.queueMaxWaitMs,
+  };
+}
 
 async function handleDelegateAsync(req, res, ctx) {
   const body = await parseBody(req);
@@ -50,11 +69,6 @@ async function handleDelegateAsync(req, res, ctx) {
   await ctx._ensureConnection();
   await ctx._assertProjectWorkspace(body.projectPath);
 
-  // Honest gate: a stale but still-OPEN CDP WebSocket can report isConnected
-  // while the underlying Trae browser is actually gone, so _ensureConnection
-  // may skip reconnection and driver.delegate would hand back a false
-  // "ok: true / unstable" result. Re-verify the CDP endpoint is truly
-  // reachable before delegating. The mock bridge skips this (tests/CI).
   if (!ctx.mockBridge) {
     try {
       await discovery.resolveCDPEndpoint();
@@ -68,7 +82,6 @@ async function handleDelegateAsync(req, res, ctx) {
     }
   }
 
-  // Get queue status with enhanced detection
   let queueStatus = await ctx.driver.checkQueueStatus();
   let modelProbe;
   let queueVisible = queueStatus.queued === true;
@@ -99,7 +112,6 @@ async function handleDelegateAsync(req, res, ctx) {
     body.initialNextModelProbeAt = probeTask.nextModelProbeAt || null;
   }
 
-  // Build queue ETA message
   let queueEtaMessage = '';
   if (queueStatus.queueEstimatedWait) {
     queueEtaMessage = `，预计等待 ${queueStatus.queueEstimatedWait}`;
@@ -112,7 +124,6 @@ async function handleDelegateAsync(req, res, ctx) {
       if (queueVisible && queueStatus.canSubmit === true && !queueStatus.running) {
         // Caller explicitly opted out of local waiting. Let Trae own the queue.
       } else {
-      // Caller doesn't want to wait — return queue info immediately
         return ctx._json(req, res, {
           status: queueStatus.queued ? 'queued' : 'running',
           queueDetails: {
@@ -194,7 +205,6 @@ async function handleDelegateAsync(req, res, ctx) {
     }, 202);
   }
 
-  // Model is idle/ready — execute synchronously with timeout protection
   if (!ctx.driver) {
     return ctx._json(req, res, { error: 'CDP driver not available — connection may have failed' }, 503);
   }
@@ -204,63 +214,76 @@ async function handleDelegateAsync(req, res, ctx) {
   let delegatePromise;
   try {
     const syncTimeout = 180000;
-    const timeoutPromise = new Promise((_, reject) =>
-      { timeoutId = ctx._setTimeout(() => reject(new Error('delegate timeout (' + syncTimeout + 'ms)')), syncTimeout); }
-    );
+    const timeoutPromise = new Promise((_, reject) => {
+      timeoutId = ctx._setTimeout(() => reject(new Error('delegate timeout (' + syncTimeout + 'ms)')), syncTimeout);
+    });
     delegatePromise = ctx.driver.delegate(body.task);
     result = await Promise.race([delegatePromise, timeoutPromise]);
   } catch (e) {
     if (/delegate timeout/i.test(e.message || '') && delegatePromise) {
       const normalizedFollowups = ctx._normalizeFollowupTasks(body.followupTasks);
-      const task = ctx._createQueuedTask({
-        task: body.task,
-        projectPath: body.projectPath,
-        reviewRequired: body.reviewRequired === true,
-        autoContinue: body.autoContinue === true,
-        followupTasks: normalizedFollowups,
-        autoApproveDialog: body.autoApproveDialog,
-        chatId,
-        includeProcessText,
-        notifyUrl: body.notifyUrl
-      }, {
-        queued: true,
-        running: false,
-        queueMessage: 'sync delegate timed out; tracking submitted Trae request in background'
-      });
+      const task = ctx._createQueuedTask(
+        buildFallbackQueuedTaskBody(body, {
+          chatId,
+          includeProcessText,
+          followupTasks: normalizedFollowups,
+          fallbackModels,
+          modelProbeIntervalMs,
+        }),
+        {
+          queued: true,
+          running: false,
+          queueMessage: 'sync delegate timed out; tracking submitted Trae request in background'
+        }
+      );
       task.status = 'executing';
       task.submittedToTrae = true;
       task.submittedAt = Date.now();
       task.error = null;
       ctx.taskQueueService.tryAcquire(task.taskId);
-      await ctx._captureTaskSoloChat(task);
-      ctx._syncTaskHistoryMirror(task);
-      ctx._persistActiveQueue();
+      let lockOwnedBySettlement = false;
+      try {
+        try {
+          await ctx._captureTaskSoloChat(task);
+        } catch (captureErr) {
+          console.warn('[Delegate] Solo chat capture skipped on sync timeout:', captureErr.message);
+        }
+        ctx._syncTaskHistoryMirror(task);
+        ctx._persistActiveQueue();
 
-      delegatePromise
-        .then(async (resolvedResult) => {
-          const liveTask = ctx.taskQueue.get(task.taskId);
-          if (!liveTask || ctx._isTerminalTaskStatus(liveTask.status)) return;
-          await ctx._finalizeCollectedBackgroundResult(task.taskId, liveTask, resolvedResult);
-        })
-        .catch(async (err) => {
-          const liveTask = ctx.taskQueue.get(task.taskId);
-          if (!liveTask || liveTask.statePersistencePending || ctx._isTerminalTaskStatus(liveTask.status)) return;
-          if (await ctx._retryBackgroundTaskAfterError(task.taskId, liveTask, err)) {
-            return;
-          }
-          try {
-            await ctx._finalizeBackgroundTask(task.taskId, liveTask, 'error', {
-              error: err.message
-            });
-          } catch (finalizationError) {
-            if (finalizationError.code !== 'TASK_STORE_UNAVAILABLE') throw finalizationError;
-            // The captured error belongs to this submitted request. The
-            // existing poller retries its pending state, never the model.
-          }
-        })
-        .finally(() => {
+        delegatePromise
+          .then(async (resolvedResult) => {
+            const liveTask = ctx.taskQueue.get(task.taskId);
+            if (!liveTask || ctx._isTerminalTaskStatus(liveTask.status)) return;
+            await ctx._finalizeCollectedBackgroundResult(task.taskId, liveTask, resolvedResult);
+            if (!ctx._isTerminalTaskStatus(liveTask.status) && !liveTask.statePersistencePending) {
+              ctx._ensureBackgroundPolling?.();
+            }
+          })
+          .catch(async (err) => {
+            const liveTask = ctx.taskQueue.get(task.taskId);
+            if (!liveTask || liveTask.statePersistencePending || ctx._isTerminalTaskStatus(liveTask.status)) return;
+            if (await ctx._retryBackgroundTaskAfterError(task.taskId, liveTask, err)) {
+              ctx._ensureBackgroundPolling?.();
+              return;
+            }
+            try {
+              await ctx._finalizeBackgroundTask(task.taskId, liveTask, 'error', {
+                error: err.message
+              });
+            } catch (finalizationError) {
+              if (finalizationError.code !== 'TASK_STORE_UNAVAILABLE') throw finalizationError;
+            }
+          })
+          .finally(() => {
+            ctx.taskQueueService.release(task.taskId);
+          });
+        lockOwnedBySettlement = true;
+      } finally {
+        if (!lockOwnedBySettlement) {
           ctx.taskQueueService.release(task.taskId);
-        });
+        }
+      }
 
       return ctx._json(req, res, {
         taskId: task.taskId,
@@ -280,17 +303,16 @@ async function handleDelegateAsync(req, res, ctx) {
     });
     if (recoveredResult) {
       const normalizedFollowups = ctx._normalizeFollowupTasks(body.followupTasks);
-      const task = ctx._createQueuedTask({
-        task: body.task,
-        projectPath: body.projectPath,
-        reviewRequired: body.reviewRequired === true,
-        autoContinue: body.autoContinue === true,
-        followupTasks: normalizedFollowups,
-        autoApproveDialog: body.autoApproveDialog,
-        chatId,
-        includeProcessText,
-        notifyUrl: body.notifyUrl
-      }, { queued: false, running: false, queueMessage: 'recovered from review gate' });
+      const task = ctx._createQueuedTask(
+        buildFallbackQueuedTaskBody(body, {
+          chatId,
+          includeProcessText,
+          followupTasks: normalizedFollowups,
+          fallbackModels,
+          modelProbeIntervalMs,
+        }),
+        { queued: false, running: false, queueMessage: 'recovered from review gate' }
+      );
       await ctx._finalizeCollectedBackgroundResult(task.taskId, task, recoveredResult);
       return ctx._json(req, res, {
         taskId: task.taskId,
@@ -323,17 +345,16 @@ async function handleDelegateAsync(req, res, ctx) {
 
   if (body.reviewRequired === true || ctx._normalizeFollowupTasks(body.followupTasks).length > 0) {
     const normalizedFollowups = ctx._normalizeFollowupTasks(body.followupTasks);
-    const task = ctx._createQueuedTask({
-      task: body.task,
-      projectPath: body.projectPath,
-      reviewRequired: body.reviewRequired === true,
-      autoContinue: body.autoContinue === true,
-      followupTasks: normalizedFollowups,
-      autoApproveDialog: body.autoApproveDialog,
-      chatId,
-      includeProcessText,
-      notifyUrl: body.notifyUrl
-    }, { queued: false, running: false, queueMessage: 'immediate execution' });
+    const task = ctx._createQueuedTask(
+      buildFallbackQueuedTaskBody(body, {
+        chatId,
+        includeProcessText,
+        followupTasks: normalizedFollowups,
+        fallbackModels,
+        modelProbeIntervalMs,
+      }),
+      { queued: false, running: false, queueMessage: 'immediate execution' }
+    );
     task.submittedToTrae = true;
     task.submittedAt = Date.now();
     task.queueState = 'running';
@@ -362,4 +383,4 @@ async function handleDelegateAsync(req, res, ctx) {
   ctx._json(req, res, responseData);
 }
 
-module.exports = { ROUTES, handleDelegateAsync };
+module.exports = { ROUTES, buildFallbackQueuedTaskBody, handleDelegateAsync };
