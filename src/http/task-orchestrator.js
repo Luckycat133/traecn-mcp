@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const completionChecksPolicy = require('./completion-checks');
 const { isGenericQueueProbeTask, withoutTaskTrace } = require('../shared/utils');
 const { TraeCNAutomationError } = require('../cdp/errors');
+const { resolveQueueWaitDeadlines } = require('./queue-wait-policy');
 
 /**
  * Owns construction and durable acceptance of a background task.
@@ -91,15 +92,12 @@ class TaskOrchestrator {
     });
 
     const driverConfig = this.getDriverConfig() || {};
-    const perTaskTimeoutMs = driverConfig.queuePerTaskTimeoutMs || 600000;
-    const explicitQueueMaxWaitMs = Number(
-      body.maxQueueWaitMs ?? body.queueMaxWaitMs ?? driverConfig.queueMaxWaitMs
-    );
-    const queueMaxWaitMs =
-      Number.isFinite(explicitQueueMaxWaitMs) && explicitQueueMaxWaitMs > 0
-        ? explicitQueueMaxWaitMs
-        : null;
     const now = this.now();
+    const { deadline, maxDeadline } = resolveQueueWaitDeadlines(
+      body,
+      driverConfig,
+      now
+    );
     const task = {
       taskId: historyTaskId,
       sessionId:
@@ -125,8 +123,8 @@ class TaskOrchestrator {
       newConversation: body.newConversation !== false,
       status: 'queued',
       createdAt: now,
-      deadline: queueMaxWaitMs ? now + Math.min(perTaskTimeoutMs, queueMaxWaitMs) : null,
-      maxDeadline: queueMaxWaitMs ? now + queueMaxWaitMs : null,
+      deadline,
+      maxDeadline,
       timeoutExtensions: 0,
       attempts: 0,
       includeProcessText: body.includeProcessText === true,

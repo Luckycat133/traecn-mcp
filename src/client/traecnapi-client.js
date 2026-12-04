@@ -2,6 +2,7 @@
 
 const http = require('http');
 const { StringDecoder } = require('string_decoder');
+const { normalizeWaitDurationMs: normalizeWaitMs } = require('../http/queue-wait-policy');
 
 const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_PORT = 8788;
@@ -22,14 +23,6 @@ const TERMINAL_TASK_STATUSES = Object.freeze([
 
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
-}
-
-function normalizeWaitMs(value, fallback, { allowZero = false } = {}) {
-  if (value === undefined || value === null || value === '') return fallback;
-  const parsed = Number(value);
-  if (!Number.isFinite(parsed)) return fallback;
-  if (parsed === 0 && allowZero) return 0;
-  return parsed > 0 ? parsed : fallback;
 }
 
 function isTerminalTaskStatus(status) {
