@@ -2,7 +2,7 @@
   "name": "openclaw-traecn-plugin",
   "version": "0.7.1",
   "private": true,
-  "description": "OpenClaw plugin for TraeCNclaw integration",
+  "description": "OpenClaw plugin for TraeCN MCP integration",
   "main": "index.js",
   "openclaw": {
     "extensions": [

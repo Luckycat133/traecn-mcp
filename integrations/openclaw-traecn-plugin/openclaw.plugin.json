@@ -74,7 +74,7 @@
     },
     {
       "name": "traecn_command",
-      "description": "Execute a preset TraeCN command through the local TraeCNclaw gateway, including confirmed restart_trae_debug recovery.",
+      "description": "Execute a preset TraeCN command through the local TraeCN MCP gateway, including confirmed restart_trae_debug recovery.",
       "parameters": {
         "type": "object",
         "required": [
@@ -340,7 +340,7 @@
     },
     {
       "name": "traecn_status",
-      "description": "Check if TraeCNclaw gateway is reachable and TraeCN automation is ready.",
+      "description": "Check if the TraeCN MCP gateway is reachable and TraeCN automation is ready.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -903,7 +903,7 @@
     },
     {
       "name": "traecn_update_self",
-      "description": "Update the TraeCNclaw plugin to the latest version.",
+      "description": "Update the TraeCN MCP adapter to the latest version.",
       "parameters": {
         "type": "object",
         "properties": {

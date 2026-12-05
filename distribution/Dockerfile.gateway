@@ -1,4 +1,4 @@
-# Multi-stage Dockerfile for TRAECNclaw.
+# Multi-stage Dockerfile for TraeCN MCP.
 # Stage 1: install all deps (incl. dev) for running tests / lint in CI.
 # Stage 2: lean runtime image with production deps only.
 

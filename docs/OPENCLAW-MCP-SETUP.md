@@ -1,6 +1,6 @@
 # OpenClaw and MCP setup
 
-TRAECNclaw supports two integrations:
+TraeCN MCP supports two integrations:
 
 - The focused stdio MCP server is the preferred Agent interface.
 - The OpenClaw plugin retains broader operator commands for existing OpenClaw deployments.
@@ -12,7 +12,7 @@ different audiences.
 
 - Node.js 22 or later
 - TraeCN with CDP remote debugging enabled
-- TRAECNclaw gateway on `127.0.0.1:8788`
+- TraeCN MCP gateway on `127.0.0.1:8788`
 
 Verify the environment:
 
@@ -41,8 +41,8 @@ npm run setup:mcp -- --output ./traecn-mcp.json
 Merge the resulting `mcpServers.traecn` entry into the host configuration and
 restart or reconnect the host. A standalone Skill installation can run
 `node scripts/setup-mcp.js`; setup fails before writing when it cannot locate a
-matching repository server, installed `traecnclaw` package, or
-`traecn-mcp` executable.
+matching repository server, installed `@luckycat133/traecnclaw` or legacy
+`traecnclaw` package, or `traecn-mcp` executable.
 
 The generated entry uses the skill launcher:
 
@@ -51,7 +51,7 @@ The generated entry uses the skill launcher:
   "mcpServers": {
     "traecn": {
       "command": "node",
-      "args": ["/absolute/path/to/TRAECNclaw/skills/traecn-mcp/scripts/start-mcp.js"],
+      "args": ["/absolute/path/to/traecn-mcp/skills/traecn-mcp/scripts/start-mcp.js"],
       "env": {
         "TRAECN_GATEWAY_HOST": "127.0.0.1",
         "TRAECN_GATEWAY_PORT": "8788",

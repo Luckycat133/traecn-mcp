@@ -29,13 +29,13 @@ configuration, generated mirror, and release templates. Add a narrow old-name
 exception inventory with file/consumer/reason/test/removal criteria rather
 than a global case-insensitive replacement or a broad allowlist.
 
-The public README provenance template still names the old project, and its
-validator currently requires that spelling. Change that presentation sentence
-and its validation together. Likewise, migrate the direct-client sample path
-and its exact assertion in `skill-contract.test.js` together, including the
-generated mirror. Do not change old release digests or the package and Registry
-identifiers as a side effect. Inspect other maintained docs
-separately; archived/versioned evidence is not stale current prose.
+The mirror README now requires the current product name and exact source
+revision in provenance. The direct-client sample and its `skill-contract.test.js`
+assertion use `traecn-mcp` in the canonical Skill and generated mirror. The
+[compatibility inventory](naming-and-architecture.md#compatibility-exception-inventory)
+records the retained values and which changes would retire them. The release
+scan checks current copy at named entrypoints. Historical release records keep
+their original names and digests.
 
 **Acceptance:** canonical product and developer entry names are coherent;
 new accidental product-facing legacy labels fail a focused check; exact
@@ -69,6 +69,10 @@ procedure has executed against fixtures. Unsupported downgrades are clearly
 reported. Bind evidence to source SHA, artifact hash, old/new version, command,
 and observed result. Test real public install channels separately when
 publishing or claiming channel compatibility is in scope.
+
+The [clean-room upgrade evidence](../../../../docs/CLEAN-ROOM-UPGRADE.md)
+records a local artifact replacement, forward recovery, and durable terminal
+replay. It also records the active-state and deployment proofs still pending.
 
 ## P1 — Maintain a real desktop acceptance matrix
 

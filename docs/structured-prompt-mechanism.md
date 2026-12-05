@@ -1,6 +1,6 @@
 # Structured Layered Prompt Mechanism
 
-TRAECNclaw uses a deterministic prompt layering mechanism to help OpenClaw and
+TraeCN MCP uses a deterministic prompt layering mechanism to help OpenClaw and
 MCP clients control Trae CN accurately while keeping the architecture extensible.
 
 ## Layer Order
@@ -42,7 +42,7 @@ Skill modules should follow progressive disclosure:
 
 ## MCP Best Practices
 
-TRAECNclaw maps the architecture to MCP primitives:
+TraeCN MCP maps the architecture to MCP primitives:
 
 - `tools`: executable, typed app actions such as `delegate` or `switch_model`.
 - `prompts`: reusable templates such as `traecn_layered_command`.

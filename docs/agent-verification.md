@@ -1,4 +1,4 @@
-# TRAECNclaw verification reference
+# TraeCN MCP verification reference
 
 Read for runtime, protocol, package or release work. Select evidence for the changed surface; metadata and mock results do not prove live desktop compatibility. Documentation-only edits do not require a live task.
 

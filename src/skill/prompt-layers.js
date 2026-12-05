@@ -150,7 +150,7 @@ const MCP_PROMPTS = Object.freeze([
   {
     name: 'traecn_skill_authoring',
     title: 'TraeCN Skill Authoring',
-    description: 'Creates a concise, progressively disclosed skill plan for extending TraeCNclaw.',
+    description: 'Creates a concise, progressively disclosed skill plan for extending TraeCN MCP.',
     arguments: [
       { name: 'skillName', description: 'New skill module name', required: true },
       { name: 'capability', description: 'Capability the skill adds', required: true }
@@ -221,7 +221,7 @@ function createLayers(command, params = {}, options = {}) {
       id: 'safety',
       title: 'Safety and Control Boundaries',
       content: [
-        'Use only the command and app capabilities exposed by TraeCNclaw.',
+        'Use only the command and app capabilities exposed by TraeCN MCP.',
         'Validate required inputs before acting. Do not invent unavailable UI state.',
         'For destructive, permission, or external side-effect actions, surface the pending decision instead of silently approving.'
       ]

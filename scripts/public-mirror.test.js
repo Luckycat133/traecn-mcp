@@ -75,13 +75,19 @@ try {
 
   assert.match(fs.readFileSync(path.join(tempRoot, 'SOURCE_REVISION'), 'utf8'), new RegExp(revision));
 
-  const readme = fs.readFileSync(path.join(tempRoot, 'README.md'), 'utf8');
+  const readmePath = path.join(tempRoot, 'README.md');
+  const readme = fs.readFileSync(readmePath, 'utf8');
   assert.match(readme, /^# TraeCN MCP\n/);
   assert.match(readme, /contract version 5/i);
   assert.match(readme, /exactly 20/i);
   assert.match(readme, /local-first/i);
   assert.doesNotMatch(readme, /TRAECN_MCP_TOOL_PROFILE/);
   assert.doesNotMatch(readme, /npm\s+(?:install|i)\b[^\n]*\btraecnclaw@0\.3/i);
+  fs.writeFileSync(readmePath, readme.replace('Generated from canonical TraeCN MCP', 'Generated from canonical TRAECNclaw'));
+  assert.deepStrictEqual(verifyPublicMirror({ mirrorRoot: tempRoot, sourceRevision: revision }), [
+    { rule: 'mirror-readme-stale', path: 'README.md' }
+  ]);
+  fs.writeFileSync(readmePath, readme);
 
   const license = fs.readFileSync(path.join(tempRoot, 'LICENSE'), 'utf8');
   assert.match(license, /^MIT License/);

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Linux launcher for TRAECNclaw.
+# Linux launcher for TraeCN MCP.
 # Mirrors start-traecnapi.command for macOS.
 set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"

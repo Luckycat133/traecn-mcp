@@ -136,7 +136,7 @@ const LONG_QUEUE_PROOF_CANCEL_PARAMETERS = {
 const toolDefinitions = [
   {
     name: 'traecn_capabilities',
-    description: 'Return a compact agent-facing catalog of TraeCNclaw commands, HTTP endpoints, MCP surfaces, models, settings sections, and token-saving call order.',
+    description: 'Return a compact agent-facing catalog of TraeCN MCP commands, HTTP endpoints, MCP surfaces, models, settings sections, and token-saving call order.',
     parameters: {
       type: 'object',
       properties: {}
@@ -175,7 +175,7 @@ const toolDefinitions = [
   },
   {
     name: 'traecn_command',
-    description: 'Execute a preset TraeCN command through the local TraeCNclaw gateway. Use traecn_command_set to discover available commands. Core commands include status, readiness, restart_trae_debug, new_chat, delegate, delegate_async, vibe_workflow, task_status, wait_task, review_task, adopt_current_task, cancel_task, stop_generation, cleanup_foreign_solo_queue, cleanup_queue_watch_status, long_queue_proof_start, long_queue_proof_status, long_queue_proof_cancel, review_gate_status, resolve_review_gate, switch_mode, switch_model, queue_status, open_project, settings_read, settings_read_all, settings_set, settings_navigate, settings_back, dialog_status, approve_dialog, dismiss_dialog, batch_submit, batch_status, batch_cancel, and review_code.',
+    description: 'Execute a preset TraeCN command through the local TraeCN MCP gateway. Use traecn_command_set to discover available commands. Core commands include status, readiness, restart_trae_debug, new_chat, delegate, delegate_async, vibe_workflow, task_status, wait_task, review_task, adopt_current_task, cancel_task, stop_generation, cleanup_foreign_solo_queue, cleanup_queue_watch_status, long_queue_proof_start, long_queue_proof_status, long_queue_proof_cancel, review_gate_status, resolve_review_gate, switch_mode, switch_model, queue_status, open_project, settings_read, settings_read_all, settings_set, settings_navigate, settings_back, dialog_status, approve_dialog, dismiss_dialog, batch_submit, batch_status, batch_cancel, and review_code.',
     parameters: {
       type: 'object',
       required: ['command'],
@@ -324,7 +324,7 @@ const toolDefinitions = [
   },
   {
     name: 'traecn_status',
-    description: 'Check if TraeCNclaw gateway is reachable and TraeCN automation is ready.',
+    description: 'Check if the TraeCN MCP gateway is reachable and TraeCN automation is ready.',
     parameters: {
       type: 'object',
       properties: {
@@ -674,7 +674,7 @@ const toolDefinitions = [
   },
   {
     name: 'traecn_update_self',
-    description: 'Update the TraeCNclaw plugin to the latest version.',
+    description: 'Update the TraeCN MCP adapter to the latest version.',
     parameters: {
       type: 'object',
       properties: {
@@ -752,11 +752,11 @@ function resolveClientOptions(config = {}) {
   try {
     url = new URL(config.baseUrl);
   } catch {
-    throw new Error('TraeCNclaw baseUrl must be a valid HTTP gateway origin');
+    throw new Error('TraeCN MCP baseUrl must be a valid HTTP gateway origin');
   }
   if (url.protocol !== 'http:' || url.username || url.password
       || url.pathname !== '/' || url.search || url.hash) {
-    throw new Error('TraeCNclaw baseUrl must be an HTTP gateway origin without credentials, a path, query, or fragment');
+    throw new Error('TraeCN MCP baseUrl must be an HTTP gateway origin without credentials, a path, query, or fragment');
   }
   options.host = url.hostname.replace(/^\[|\]$/g, '');
   options.port = Number(url.port || 80);
@@ -800,7 +800,7 @@ function register(openClaw) {
 
   // registerSlashCommand was removed in OpenClaw 2026.4
   // Slash commands are handled via openclaw.plugin.json
-  console.log(`[TraeCNclaw] Registered ${toolDefinitions.length} tools`);
+  console.log(`[TraeCN MCP] Registered ${toolDefinitions.length} tools`);
 }
 
 const pluginEntry = {

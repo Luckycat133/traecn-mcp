@@ -4,7 +4,7 @@
 /**
  * MCP server launcher for the traecn-mcp skill.
  *
- * Locates and starts the TRAECNclaw stdio MCP server, inheriting stdio
+ * Locates and starts the TraeCN MCP stdio server, inheriting stdio
  * so JSON-RPC messages flow directly between the MCP client and server.
  *
  * Resolution order:
