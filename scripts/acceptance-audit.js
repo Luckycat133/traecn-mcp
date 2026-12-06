@@ -355,7 +355,12 @@ async function main() {
   const domDriverTestSource = readFile('src/cdp/dom-driver.test.js');
   const liveUatSource = readFile('scripts/live-uat.js');
   const longQueueProofSource = readFile('scripts/long-queue-proof.js');
-  const cliSource = readFile('scripts/traecn-cli.js');
+  const cliSource = [
+    readFile('scripts/traecn-cli.js'),
+    readFile('scripts/traecn-cli-ops.js'),
+    readFile('scripts/traecn-cli-wait.js'),
+    readFile('scripts/traecn-cli-cleanup.js')
+  ].join('\n');
   const mcpTestSource = readFile('mcp-server.test.js');
   const skillSource = readFile('src/skill/traecn-skill.js');
   const skillTestSource = readFile('src/skill/skill.test.js');
@@ -501,7 +506,7 @@ async function main() {
     mcpToolNames.includes('traecn_get_task')
       && readFile('src/mcp/stdio-server.js').includes('TaskEventPump')
       && openClawTools.includes('traecn_delegate')
-      && hasAll(readFile('scripts/traecn-cli.js'), ['wait-task', 'autoApproveDialog', 'finalFile'])
+      && hasAll(cliSource, ['wait-task', 'autoApproveDialog', 'finalFile'])
   ) ? 'passed' : 'missing', 'The MCP server pushes task events automatically and keeps one optional task lookup; CLI waiting remains operator-side.', {
     getTaskMcp: mcpToolNames.includes('traecn_get_task')
   });

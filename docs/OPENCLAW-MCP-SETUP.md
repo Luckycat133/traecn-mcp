@@ -1,6 +1,6 @@
 # OpenClaw and MCP setup
 
-TRAECNclaw supports two integrations:
+TraeCN MCP supports two integrations:
 
 - The focused stdio MCP server is the preferred Agent interface.
 - The OpenClaw plugin retains broader operator commands for existing OpenClaw deployments.
@@ -12,7 +12,7 @@ different audiences.
 
 - Node.js 22 or later
 - TraeCN with CDP remote debugging enabled
-- TRAECNclaw gateway on `127.0.0.1:8788`
+- TraeCN MCP gateway on `127.0.0.1:8788`
 
 Verify the environment:
 
