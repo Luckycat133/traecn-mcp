@@ -143,7 +143,7 @@ Stop the gateway, restore the previous repository revision, run `npm ci --omit=d
 
 ## Cloud Deployment (Render / Railway)
 
-TRAECNclaw can be deployed to cloud platforms like **Render** or **Railway**. Since the core function relies on CDP (Chrome DevTools Protocol) to control a local Trae instance, cloud deployment requires additional network configuration to bridge the CDP connection.
+TraeCN MCP can be deployed to cloud platforms like **Render** or **Railway**. Since the core function relies on CDP (Chrome DevTools Protocol) to control a local Trae instance, cloud deployment requires additional network configuration to bridge the CDP connection.
 
 > **Note**: The repository does not ship a `render.yaml` or `railway.json`
 > blueprint. The instructions below describe the manual setup; create the
@@ -155,7 +155,7 @@ TRAECNclaw can be deployed to cloud platforms like **Render** or **Railway**. Si
 ┌─────────────────┐         ┌──────────────────┐         ┌─────────────┐
 │   Cloud Host    │  HTTP   │  Local Machine   │   CDP   │   Trae CN   │
 │  (Render/Railway)│◄───────►│  (Tunnel/Proxy)  │◄────────►│  (Desktop)  │
-│   traecnclaw    │         │  ngrok/localtunnel│        │             │
+│   TraeCN MCP    │         │  ngrok/localtunnel│        │             │
 └─────────────────┘         └──────────────────┘         └─────────────┘
 ```
 

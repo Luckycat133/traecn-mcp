@@ -94,7 +94,7 @@ const COMMAND_DEFINITIONS = Object.freeze([
   },
   {
     command: COMMANDS.STATUS,
-    summary: '检查 TraeCNclaw 网关和 TraeCN 自动化状态',
+    summary: '检查 TraeCN MCP 网关和 TraeCN 自动化状态',
     required: [],
     optional: ['allowAutoStart']
   },

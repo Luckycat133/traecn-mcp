@@ -4,7 +4,7 @@ cd /d "%~dp0"
 node scripts\quickstart.js
 if errorlevel 1 (
   echo.
-  echo TraeCNclaw quickstart failed.
+  echo TraeCN MCP quickstart failed.
   pause
   exit /b %errorlevel%
 )

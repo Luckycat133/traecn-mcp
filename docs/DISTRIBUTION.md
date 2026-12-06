@@ -87,7 +87,7 @@ After the release commit is merged and the full gate passes:
    local `dist/` files alone are not public-channel evidence.
 
 The root Dockerfile and `glama.json` are inspection metadata. They do
-not turn TRAECNclaw into a hosted service and must never include a gateway token
+not turn TraeCN MCP into a hosted service and must never include a gateway token
 or mock bridge.
 
 ## Scoped npm publication
@@ -165,7 +165,7 @@ before retrying. Verify the completed archive against its sidecar before use.
 
 Install the exact bundle into a clean compatible desktop host and verify all 20
 tools before publishing it through Smithery Local. Smithery URL mode is not
-valid because TRAECNclaw does not expose a public Streamable HTTP service.
+valid because TraeCN MCP does not expose a public Streamable HTTP service.
 Record the Smithery page, bundle digest, downloaded digest, host, and tool count.
 
 Smithery CLI 4.11.1 validates the optional MCPB `manifest.tools` summaries as
@@ -220,7 +220,7 @@ known, dry-run and publish the generated Skill path:
 ```sh
 clawhub publish skills/traecn-mcp \
   --slug traecn-mcp \
-  --name "TRAECNclaw MCP" \
+  --name "TraeCN MCP" \
   --version <version> \
   --tags latest,mcp,agent-skills,codex,openclaw,traecn \
   --source-repo Luckycat133/traecn-mcp \

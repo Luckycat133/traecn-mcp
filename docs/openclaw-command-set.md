@@ -14,7 +14,7 @@ Use these two tools first when integrating OpenClaw with TraeCN:
   confirmation state in one compact response.
 - `traecn_command_set`: returns the supported preset commands and their required
   parameters.
-- `traecn_command`: executes one preset command through the local TraeCNclaw
+- `traecn_command`: executes one preset command through the local TraeCN MCP
   gateway.
 
 The command router keeps OpenClaw prompts stable while gateway routes evolve.

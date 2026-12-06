@@ -1,7 +1,7 @@
 # Glama inspection image for TraeCN MCP 0.7.5
 #
 # This image lets Glama build the public package and inspect the stdio MCP
-# schema. Normal TRAECNclaw execution remains local-first: the gateway and
+# schema. Normal TraeCN MCP execution remains local-first: the gateway and
 # TraeCN desktop run on the user's Mac. Do not bake gateway credentials into
 # this image and do not enable mock mode to imitate a live desktop connection.
 

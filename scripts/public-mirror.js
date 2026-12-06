@@ -183,8 +183,9 @@ function verifyPublicMirror({ mirrorRoot, sourceRevision }) {
 
   const readmePath = path.join(mirrorRoot, 'README.md');
   const readme = fs.existsSync(readmePath) ? fs.readFileSync(readmePath, 'utf8') : '';
+  const provenance = `Generated from canonical ${packageInfo.displayName} ${packageInfo.version} at commit \`${sourceRevision}\`.`;
   if (!readme.startsWith(`# ${packageInfo.displayName}\n`)
-      || !readme.includes(`TRAECNclaw ${packageInfo.version}`)
+      || !readme.split(/\r?\n/).includes(provenance)
       || !/contract version 5/i.test(readme)
       || !/exactly 20/i.test(readme)
       || !/local-first/i.test(readme)

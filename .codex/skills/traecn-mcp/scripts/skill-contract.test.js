@@ -69,7 +69,7 @@ assert.deepStrictEqual(recommended.mcpServers.traecn.args, ['SKILL_DIR/scripts/s
 const direct = readJson('assets/mcp-client-config.direct.json');
 assertNoPrivateKeys(direct);
 assert.deepStrictEqual(Object.keys(direct.mcpServers || {}), ['traecn']);
-assert.deepStrictEqual(direct.mcpServers.traecn.args, ['/absolute/path/to/TRAECNclaw/mcp-server.js']);
+assert.deepStrictEqual(direct.mcpServers.traecn.args, ['/absolute/path/to/traecn-mcp/mcp-server.js']);
 
 const skillDocument = fs.readFileSync(path.join(skillRoot, 'SKILL.md'), 'utf8');
 assert.match(

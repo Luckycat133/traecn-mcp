@@ -49,5 +49,5 @@ builds can inspect the stdio schema.
 The server supports MCP `2026-07-28` with optional Tasks negotiation, plus
 initialization-based `2025-11-25` and `2024-11-05` clients.
 
-Generated from canonical TRAECNclaw {{VERSION}} at commit `{{SOURCE_REVISION}}`.
+Generated from canonical TraeCN MCP {{VERSION}} at commit `{{SOURCE_REVISION}}`.
 See `SOURCE_REVISION` and `release-manifest.json` for mirror provenance.

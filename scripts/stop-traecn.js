@@ -47,7 +47,7 @@ function forceKill(pid) {
 }
 
 async function main() {
-  console.log('[TRAECNclaw] Stopping Trae CN + TRAE SOLO CN...');
+  console.log('[TraeCN MCP] Stopping Trae CN + TRAE SOLO CN...');
 
   // Phase 1: polite AppleScript quit (lets the app save state).
   await Promise.all([
@@ -69,12 +69,12 @@ async function main() {
   for (const t of targets) {
     const pids = isRunning(t.pattern);
     if (pids.length === 0) {
-      console.log(`[TRAECNclaw]   ${t.name}: already gone`);
+      console.log(`[TraeCN MCP]   ${t.name}: already gone`);
       continue;
     }
     pids.forEach(forceKill);
     killed += pids.length;
-    console.log(`[TRAECNclaw]   ${t.name}: killed ${pids.length} pid(s) (${pids.join(', ')})`);
+    console.log(`[TraeCN MCP]   ${t.name}: killed ${pids.length} pid(s) (${pids.join(', ')})`);
   }
 
   await new Promise(resolve => setTimeout(resolve, 500));
@@ -85,14 +85,14 @@ async function main() {
     ...isRunning('/TRAE SOLO CN\\.app/Contents/MacOS/Electron')
   ];
   if (remaining.length === 0) {
-    console.log(`[TRAECNclaw] All Trae processes stopped. (killed ${killed} pid(s))`);
+    console.log(`[TraeCN MCP] All Trae processes stopped. (killed ${killed} pid(s))`);
   } else {
-    console.log(`[TRAECNclaw] Warning: ${remaining.length} Trae process(es) still alive: ${remaining.join(', ')}`);
+    console.log(`[TraeCN MCP] Warning: ${remaining.length} Trae process(es) still alive: ${remaining.join(', ')}`);
     process.exit(1);
   }
 }
 
 main().catch(err => {
-  console.error('[TRAECNclaw] stop-traecn failed:', err.message);
+  console.error('[TraeCN MCP] stop-traecn failed:', err.message);
   process.exit(1);
 });

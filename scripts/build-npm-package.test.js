@@ -37,7 +37,7 @@ const readme = publicReadme({
   revision: 'a'.repeat(40)
 });
 assert.ok(readme.includes(`/releases/download/v${source.version}/traecnclaw-${source.version}.tgz`));
-assert.ok(readme.includes(`Generated from canonical TRAECNclaw ${source.version}`));
+assert.ok(readme.includes(`Generated from canonical TraeCN MCP ${source.version}`));
 assert.match(readme, new RegExp('`' + 'a'.repeat(40) + '`'));
 assert.doesNotMatch(readme, /\{\{/);
 assert.doesNotMatch(readme, /Luckycat133\/TRAECNclaw/);

@@ -38,15 +38,30 @@ git grep -n -i -E 'traecnclaw|traecnclaw-mcp|traecnclaw-mcp-skill' -- .
 header nor an old `verified` row establishes the current release/channel state.
 Do not replace names inside that evidence to make it appear current.
 
-The review found a presentation dependency in
-`distribution/public-mirror/README.md.template`: its provenance sentence names
-`TRAECNclaw`, and `scripts/public-mirror.js` verifies that exact old label.
-The direct-client example also has a test pinned to
-`/absolute/path/to/TRAECNclaw/mcp-server.js` in
-`skills/traecn-mcp/scripts/skill-contract.test.js`. Update new-install examples
-and their assertions together, retaining support for actual existing checkout
-paths. Update the provenance template and validator/tests together in a dedicated
-migration cleanup. It is not a reason to rename the scoped npm/Registry identities.
+`npm run check:release-scan` checks current copy in named files. The scanner
+preserves compatible strings only in their owning files and reports any other
+old label with its path and line. `scripts/release-scan.test.js` checks that a
+legacy label fails even beside a retained value on the same line. Dated release
+records such as `docs/CHANNEL-LEDGER.md`, `docs/LAUNCH-KIT.md`, and
+`docs/MIGRATING-TO-0.5.md` are outside this naming check.
+
+### Compatibility exception inventory
+
+| Retained value and owner | Consumer and reason | Regression check | Migration condition |
+| --- | --- | --- | --- |
+| `@luckycat133/traecnclaw` and `traecnclaw-<version>.tgz` in `scripts/build-npm-package.js`; archive and install paths in `Dockerfile`, `distribution/public-mirror/Dockerfile.glama.template`, and `distribution/public-mirror/README.md.template` | Existing npm installs, release downloads, and Glama use the published package and tagged archives | `scripts/build-npm-package.test.js`, `scripts/public-mirror.test.js`, `test:clean-room` | Verify the target package/channel and an installed upgrade while retaining historical artifact names and hashes |
+| `io.github.Luckycat133/traecnclaw` in `package.json`, `scripts/render-registry-metadata.js`, and `distribution/public-mirror/server.json.template` | Official Registry resolves the existing identity | `scripts/render-registry-metadata.test.js`, `scripts/public-mirror.test.js` | Verify a deliberate Registry transition with both old and new installs accounted for |
+| `Luckycat133/traecn-mcp/traecnclaw`, class `Traecnclaw`, and formula path in `Formula/traecnclaw.rb` and `distribution/homebrew/traecnclaw.rb.template` | Existing Homebrew tap installs and upgrades use the formula name | `scripts/homebrew-formula.test.js`, `scripts/public-mirror.test.js` | Prove an upgrade and recovery from the installed formula before changing the identity |
+| `@luckycat133/traecnclaw/mcp` and `traecnclaw/mcp` in `skills/traecn-mcp/scripts/start-mcp.js` | Hosts using already installed packages can resolve their entrypoint. The old unscoped npm release is historical and unsupported as a new install | `skills/traecn-mcp/scripts/start-mcp.test.js`, `test:mcp-stdio-smoke` | Retire a fallback only after the affected install paths have a tested transition |
+| `traecnclaw-mcp-skill` and the former `.codex/skills/traecnclaw-mcp` folder in `scripts/public-mirror.js` | Existing mirror consumers retain provenance and generation removes the exact obsolete mirror path | `scripts/public-mirror.test.js` | Verify existing mirror installs after moving the channel and stop cleanup only when old trees are upgraded |
+| `com.traecnclaw.gateway` and `Library/Logs/TRAECNclaw` in `scripts/gateway-service.js`; `Library/Application Support/TRAECNclaw` and `.traecnclaw` in `scripts/traecn-cli.js`, `src/http/task-store.js`, `src/shared/task-history.js`, and `src/shared/task-event-store.js` | Existing service and queue/history readers recover the same task IDs, pending sessions, and event cursors | `scripts/traecn-cli.test.js`, `src/http/task-queue-service.test.js`, `src/shared/task-history.test.js`, `src/shared/task-event-store.test.js` | Prove old state and service ownership survive an interrupted and repeated migration with disposable copies |
+| `traecnclaw` plugin ID in `integrations/openclaw-traecn-plugin/index.js` and `openclaw.plugin.json` | Existing OpenClaw configuration resolves the same adapter | `integrations/openclaw-traecn-plugin/index.test.js` | Test that an upgraded installation resolves old plugin settings and registrations |
+| `traecnclaw.console.token`, `traecnclaw.v1`, `traecnclaw.bearer.`, and `traecnclaw-openapi.json` in `src/http/web-console/app.js`; protocols also in `src/http/websocket-handler.js` | Existing browser sessions keep their token key, clients keep their handshake, and existing diagnostic downloads retain their filename | `src/http/web-console/app.test.js`, `src/http/websocket-handler.test.js` | Land a client/server compatibility transition and account for existing browser sessions and diagnostic consumers |
+| `traecnclaw` container user in `distribution/Dockerfile.gateway` | The gateway container's existing `USER` and ownership settings refer to the same account | `npm run check:release-scan` checks the allowed occurrences in that template | Verify file ownership and volume access with the replacement account before changing the user |
+
+The mirror README uses the current product name in provenance and binds the
+full source revision. New direct-client examples reference `traecn-mcp` in the
+checkout path. Users can still supply the actual path to an older checkout.
 
 ## Required sequence for a compatibility migration
 
@@ -120,7 +135,8 @@ through the affected client; do not separately implement them in CLI and MCP.
 
 The runtime Skill is a distributable operator package. Its source is
 `skills/traecn-mcp`; `.codex/skills/traecn-mcp` is a complete generated copy.
-The existing `.agents` and `.claude` runtime entries resolve to that package.
+The existing `.agents` and `.claude` runtime symlinks resolve to the generated
+copy.
 Use `sync:skill-contracts` when schemas/metadata change, `sync:local-skill`
 after canonical Skill changes, then their check commands. Keep generated
 references and helpers, not only the frontmatter, synchronized.

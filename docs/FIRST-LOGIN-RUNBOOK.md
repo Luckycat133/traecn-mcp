@@ -8,17 +8,17 @@
 ## 为什么必须人工
 
 TraeCN 的 AI 登录走的是第三方 OAuth（手机号验证码 或 掘金 OAuth）。这两个
-provider 都没有给 TRAECNClaw 留服务端 hook：
+provider 都没有给 TraeCN MCP 留服务端 hook：
 
 | 动作 | 能否走 CDP 自动化 |
 |---|---|
 | 点"登录"按钮 → 打开 OAuth 弹窗 | ✅ 可以 |
 | 在手机号输入框填号 | ⚠️ 可填，但接下来要收短信 |
-| 收短信并填 6 位验证码 | ❌ **必须人工** — TRAECNClaw 拿不到短信、CDP 也读不到第三方 provider 的 iframe |
+| 收短信并填 6 位验证码 | ❌ **必须人工** — TraeCN MCP 拿不到短信、CDP 也读不到第三方 provider 的 iframe |
 | 扫掘金二维码 → 手机端掘金 App 确认 | ❌ **必须人工** — 同上 |
 | OAuth 完成后关弹窗、回到工作台 | ✅ 可以 |
 
-所以"首次登录"这一段，TRAECNClaw **能**做的是：
+所以"首次登录"这一段，TraeCN MCP **能**做的是：
 - 检测"现在需要登录"
 - 告诉 caller 具体是哪个 blocker、当前是手机号还是掘金路径
 - 提供 `readiness.blocker === 'login_required'` + `readiness.nextAction === 'login_traecn'` 信号
@@ -57,7 +57,7 @@ curl -sS -X POST http://127.0.0.1:8788/api/preflight \
 
 ## 人工首次登录步骤（caller 转人类）
 
-1. 打开 TraeCN 桌面应用（**已经启动** — TRAECNClaw gateway 会确认 trae running）
+1. 打开 TraeCN 桌面应用（**已经启动** — TraeCN MCP gateway 会确认 trae running）
 2. 看到未登录页面（手机号 / 掘金二维码 任选）
 3. 走 OAuth 登录一次
 4. 看到工作台（编辑器 / 文件树 / 终端）= 登录成功
@@ -77,20 +77,20 @@ TraeCN 的登录态 **不**永久有效：
 - 退出登录或被服务端吊销 → 立即失效
 - 升级 TraeCN 版本可能踢 cookie（罕见）
 
-TRAECNClaw **能**做的事：
+TraeCN MCP **能**做的事：
 - 每次 `preflight` 都查 `readiness.blocker`，登录掉了立刻报
 - 监控 `Cookies` 文件 mtime，发现文件被改 → 触发下一次 preflight 验证
 - 超过 N 天没看到 `logged_in` 状态 → 主动告警（暂未实现，建议未来加）
 
-TRAECNClaw **不能**做的事：
-- 提前预判 cookie 何时过期（cookie 内容是加密的，TRAECNClaw 没密钥）
+TraeCN MCP **不能**做的事：
+- 提前预判 cookie 何时过期（cookie 内容是加密的，TraeCN MCP 没密钥）
 - 替人类重新走一遍 OAuth（短信/二维码那条路径）
 
 ---
 
 ## 自动化检测 & 自动重启模式
 
-如果 caller 想让 TRAECNClaw 在"cookie 失效"时自动告警（不是自动登录），
+如果 caller 想让 TraeCN MCP 在"cookie 失效"时自动告警（不是自动登录），
 现有能力：
 
 ```bash
@@ -112,9 +112,9 @@ curl -sS -X POST http://127.0.0.1:8788/api/preflight \
 - **多账号切换**：目前没有"切换登录账号"的自动化路径。如果需要换号，
   走人类手动流程，然后清空 `~/Library/Application Support/Trae CN/Cookies`。
 - **多端登录**：同账号多端登录会互相踢（这是 TraeCN 服务端行为，不是
-  TRAECNClaw 的 bug）。
+  TraeCN MCP 的 bug）。
 - **OAuth provider 切换**：手机号 → 掘金 这种切换，需要先在 TraeCN UI
-  登出，再走新 provider 登录，TRAECNClaw 帮不上忙。
+  登出，再走新 provider 登录，TraeCN MCP 帮不上忙。
 
 ---
 
@@ -131,7 +131,7 @@ curl -sS -X POST http://127.0.0.1:8788/api/preflight \
 
 ## 下次接手时该看什么
 
-如果你 / 下一个 agent 接手 TRAECNClaw dev，遇到 `login_required` blocker：
+如果你 / 下一个 agent 接手 TraeCN MCP dev，遇到 `login_required` blocker：
 
 1. **先检查** cookie 文件还在不在：
    `ls -la ~/Library/Application\ Support/Trae\ CN/Cookies`
