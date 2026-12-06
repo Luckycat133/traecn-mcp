@@ -39,6 +39,7 @@ const {
 const httpGuards = require('./gateway-http-guards');
 const soloOwnership = require('./solo-ownership');
 const cdpConnectionManager = require('./cdp-connection-manager');
+const gatewayLifecycle = require('./gateway-lifecycle');
 const backgroundTaskLifecycle = require('./background-task-lifecycle');
 const taskFinalizer = require('./task-finalizer');
 const backgroundPoller = require('./background-poller');
@@ -184,53 +185,7 @@ class Gateway {
     this.configManager.on('configChanged', (data) => this._applyConfigChanges(data.changes));
   }
 
-  _applyConfigChanges(changes) {
-    const config = this.configManager.getConfig();
-    const fullRefresh = Boolean(changes && (changes['*'] || (changes.previous && changes.next)));
-    const changed = (section) => fullRefresh || Boolean(changes && changes[section]);
-
-    if (changed('rateLimit')) {
-      this.rateLimiter = new RateLimiter(config.rateLimit.windowMs, config.rateLimit.maxRequests);
-    }
-    if (changed('cors')) {
-      this.allowedOrigins = config.cors.allowedOrigins;
-    }
-    if (changed('server')) {
-      this.token = config.server.token;
-      this.authHeader = config.server.authHeader;
-    }
-    if (changed('traeControl')) {
-      this.autoStartTrae = config.traeControl.autoStart;
-      this.traeControl.autoStartTrae = config.traeControl.autoStart;
-      this.traeRecoveryCooldownMs = config.traeControl.recoveryCooldownMs;
-      this.traeControl.recoveryCooldownMs = config.traeControl.recoveryCooldownMs;
-      this.traeRecoveryWaitMs = config.traeControl.recoveryWaitMs;
-      this.traeControl.recoveryWaitMs = config.traeControl.recoveryWaitMs;
-    }
-    if (changed('autoRecover')) {
-      this.autoRecover = config.autoRecover.enabled;
-      this.healthWatcher.enabled = config.autoRecover.enabled;
-      this.autoRecoverProbeMs = config.autoRecover.probeIntervalMs;
-      this.healthWatcher.probeIntervalMs = config.autoRecover.probeIntervalMs;
-      this.autoRecoverMax = config.autoRecover.maxRecoveries;
-      this.healthWatcher.maxRecoveries = config.autoRecover.maxRecoveries;
-      this.autoRecoverProbeTimeoutMs = config.autoRecover.probeTimeoutMs;
-      this.healthWatcher.probeTimeoutMs = config.autoRecover.probeTimeoutMs;
-    }
-    if (changed('features')) {
-      this.debugEndpoints = config.features.debugEndpoints;
-      this.mockBridge = config.features.mockBridge;
-      this.enforceOperationConfirmation = config.features.enforceOperationConfirmation;
-    }
-    if (changed('queue')) {
-      const nextPath = this._resolveActiveQueuePersistencePath(config.queue.persistencePath);
-      if (nextPath !== this.activeQueuePersistencePath) {
-        this._persistActiveQueue();
-        this.activeQueuePersistencePath = nextPath;
-        this.taskQueueService.setPersistencePath(nextPath);
-      }
-    }
-  }
+  _applyConfigChanges(changes) { return gatewayLifecycle.applyGatewayConfigChanges(this, changes); }
 
   _setTimeout(callback, delay) {
     if (!this.activeTimers) this.activeTimers = new Set();
@@ -462,89 +417,7 @@ class Gateway {
     return this._driverRouter;
   }
 
-  async gracefulShutdown() {
-    if (this._shutdownInProgress) return this._shutdownInProgress;
-    this._shutdownInProgress = (async () => {
-      console.log('[Gateway] Starting graceful shutdown...');
-
-      this._stopBackgroundPolling();
-      this._clearAllTimers();
-      this._persistActiveQueue();
-      this.taskQueueService.close();
-
-      const taskCount = this.taskQueue.size;
-      this.taskQueue.clear();
-      this.taskQueueService.clearLocks();
-      console.log(`[Gateway] Cleared ${taskCount} tasks from queue`);
-
-      const batchCount = this.batchTasks.size;
-      this.batchTasks.clear();
-      console.log(`[Gateway] Cleared ${batchCount} batch tasks`);
-
-      if (this.taskHistoryStore) {
-        this.taskHistoryStore.shutdown();
-        console.log('[Gateway] Task history store shut down');
-      }
-
-      if (this.healthWatcher && typeof this.healthWatcher.stop === 'function') {
-        try {
-          this.healthWatcher.stop();
-          console.log('[Gateway] CDP health watcher stopped');
-        } catch (e) {
-          console.error('[Gateway] Error stopping health watcher:', e.message);
-        }
-      }
-
-      if (this.wsHandler && typeof this.wsHandler.close === 'function') {
-        try {
-          this.wsHandler.close();
-          console.log('[Gateway] WebSocket handler closed');
-        } catch (e) {
-          console.error('[Gateway] Error closing WebSocket handler:', e.message);
-        }
-        this.wsHandler = null;
-      }
-
-      if (this.client) {
-        try {
-          await this.client.close();
-          console.log('[Gateway] CDP client closed');
-        } catch (e) {
-          console.error('[Gateway] Error closing CDP client:', e.message);
-        }
-        this.client = null;
-        this.driver = null;
-      }
-
-      if (this.server) {
-        await new Promise((resolve) => {
-          const server = this.server;
-          let closed = false;
-          let closeTimeout = null;
-          server.close(() => {
-            closed = true;
-            if (closeTimeout) clearTimeout(closeTimeout);
-            console.log('[Gateway] HTTP server closed');
-            this.server = null;
-            resolve();
-          });
-          if (!closed && typeof server.closeAllConnections === 'function') {
-            closeTimeout = setTimeout(() => {
-              console.warn(
-                '[Gateway] HTTP shutdown grace period elapsed; closing remaining connections'
-              );
-              server.closeAllConnections();
-            }, HTTP_SHUTDOWN_GRACE_MS);
-            closeTimeout.unref();
-          }
-        });
-      }
-
-      console.log('[Gateway] Graceful shutdown completed');
-    })();
-
-    await this._shutdownInProgress;
-  }
+  async gracefulShutdown() { return gatewayLifecycle.gracefulShutdownGateway(this, HTTP_SHUTDOWN_GRACE_MS); }
 
   close() {
     return this.gracefulShutdown();

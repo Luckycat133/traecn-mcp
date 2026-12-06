@@ -35,7 +35,7 @@ const WEB_CONSOLE_ASSETS = new Map([
   [
     '/assets/web-console/app.js',
     {
-      files: ['transport.js', 'views.js', 'dialogs.js', 'app.js'],
+      files: ['transport.js', 'views.js', 'dialogs.js', 'actions.js', 'app.js'],
       contentType: 'text/javascript; charset=utf-8',
     },
   ],
