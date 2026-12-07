@@ -486,6 +486,57 @@ test('TraeCNApiClient constructor accepts custom options', () => {
     server.close();
   });
 
+  await asyncTest('waitForTask applies its deadline to dialog approval and repeated polls', async () => {
+    const originalNow = Date.now;
+    try {
+      for (const expirationPoint of ['snapshot', 'dialog', 'approval']) {
+        let now = 0;
+        Date.now = () => now;
+        const client = new TraeCNApiClient();
+        let reads = 0;
+        let approvals = 0;
+        client.getTaskStatus = async () => {
+          reads++;
+          // Bounded fallback makes the old bypass fail rather than hang the suite.
+          return { status: 200, data: { status: reads > 2 ? 'done' : 'approval_required' } };
+        };
+        client.dialogStatus = async () => {
+          if (expirationPoint === 'dialog') now = 11;
+          return { status: 200, data: { hasDialog: true } };
+        };
+        client.approveDialog = async () => { approvals++; now = 11; return { status: 200 }; };
+        const result = await client.waitForTask('deadline', {
+          timeoutMs: 10, pollMs: 1, autoApproveDialog: 'auto',
+          onSnapshot: async event => {
+            if (expirationPoint === 'snapshot' && event.type === 'task_status') now = 11;
+          }
+        });
+        assert.strictEqual(result.wait.timedOut, true, expirationPoint);
+        assert.strictEqual(result.wait.terminal, false, expirationPoint);
+        assert.strictEqual(reads, 1, expirationPoint);
+        assert.strictEqual(approvals, expirationPoint === 'approval' ? 1 : 0, expirationPoint);
+      }
+    } finally { Date.now = originalNow; }
+  });
+
+  await asyncTest('explicit zero wait timeout takes precedence over the legacy alias', async () => {
+    const originalNow = Date.now;
+    try {
+      let now = 0;
+      let reads = 0;
+      Date.now = () => now;
+      const client = new TraeCNApiClient();
+      client.getTaskStatus = async () => {
+        now += 20;
+        return { status: 200, data: { status: ++reads === 1 ? 'running' : 'done' } };
+      };
+      const result = await client.waitForTask('unlimited', { timeoutMs: 0, waitTimeoutMs: 10, pollMs: 1 });
+      assert.strictEqual(result.wait.timedOut, false);
+      assert.strictEqual(result.wait.timeoutMs, 0);
+      assert.strictEqual(reads, 2);
+    } finally { Date.now = originalNow; }
+  });
+
   await asyncTest('review gate helpers use /api/trae/review-gate', async () => {
     const port = await createMockServer((req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/json' });

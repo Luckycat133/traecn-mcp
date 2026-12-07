@@ -342,5 +342,51 @@ test('TaskOrchestrator resolveIdempotentTask returns null for an unknown or empt
   assert.strictEqual(dependencies.taskQueue.size, 1);
 });
 
+test('default completion policy retains requirements and protects retry identity', () => {
+  const dependencies = createDependencies();
+  const orchestrator = createOrchestrator(dependencies, {
+    normalizeCompletionChecks: undefined,
+    hasCompletionChecks: undefined,
+  });
+  const request = {
+    task: 'create the final report',
+    idempotencyKey: 'completion-policy-key',
+    completionChecks: {
+      requiredFiles: [' REPORT.md ', '', null],
+      requiredText: [{ filePath: ' REPORT.md ', includes: ['finished', '', null] }],
+    },
+  };
+  const task = orchestrator.createQueuedTask(request);
+  assert.deepStrictEqual(task.completionChecks, {
+    requiredFiles: ['REPORT.md'],
+    requiredText: [{ filePath: 'REPORT.md', includes: ['finished'] }],
+  });
+  assert.strictEqual(dependencies.history.steps[0].payload.details.completionChecks, true);
+  const equivalent = { ...request, completionChecks: task.completionChecks };
+  assert.strictEqual(orchestrator.fingerprintTaskRequest(equivalent), task.idempotencyFingerprint);
+  assert.strictEqual(orchestrator.resolveIdempotentTask(request.idempotencyKey, equivalent).statusCode, 202);
+  for (const completionChecks of [
+    { ...task.completionChecks, requiredFiles: ['OTHER.md'] },
+    { ...task.completionChecks, requiredText: [{ filePath: 'REPORT.md', includes: ['different'] }] },
+  ]) {
+    const changed = { ...request, completionChecks };
+    assert.strictEqual(orchestrator.resolveIdempotentTask(request.idempotencyKey, changed).statusCode, 409);
+  }
+});
+
+test('default completion policy records no requirements without checks', () => {
+  const dependencies = createDependencies();
+  const orchestrator = new TaskOrchestrator({
+    taskHistoryStore: dependencies.history,
+    taskQueue: dependencies.taskQueue,
+    taskQueueService: dependencies.queueService,
+  });
+  const request = { task: 'summarize the workspace', idempotencyKey: 'no-completion-checks' };
+  const task = orchestrator.createQueuedTask(request);
+  assert.deepStrictEqual(task.completionChecks, { requiredFiles: [], requiredText: [] });
+  assert.strictEqual(dependencies.history.steps[0].payload.details.completionChecks, false);
+  assert.strictEqual(orchestrator.resolveIdempotentTask(request.idempotencyKey, request).statusCode, 202);
+});
+
 summary();
 if (r.failed > 0) process.exit(1);

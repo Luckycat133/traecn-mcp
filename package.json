@@ -49,7 +49,6 @@
     "scripts/live-uat.js",
     "scripts/lib/**/*.js",
     "scripts/long-queue-proof.js",
-    "scripts/package-skill.js",
     "scripts/public-mirror.js",
     "scripts/quickstart.js",
     "scripts/release-scan.js",

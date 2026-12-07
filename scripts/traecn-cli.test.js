@@ -351,7 +351,10 @@ test('CLI exposes preflight command in help and dispatcher', () => {
 });
 
 test('CLI exposes cleanup-queue command in help and dispatcher', () => {
-  const source = fs.readFileSync(path.join(__dirname, 'traecn-cli.js'), 'utf8');
+  const source = [
+    fs.readFileSync(path.join(__dirname, 'traecn-cli.js'), 'utf8'),
+    fs.readFileSync(path.join(__dirname, 'traecn-cli-cleanup.js'), 'utf8')
+  ].join('\n');
   assert.ok(source.includes("'cleanup-queue'") || source.includes('"cleanup-queue"'));
   assert.ok(source.includes('cmdCleanupQueue'));
   assert.ok(source.includes('/api/solo/chats/cleanup-foreign-queue'));

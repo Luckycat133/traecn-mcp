@@ -40,6 +40,11 @@ completion subscription or notification, or read the same task with
 `traecn_get_task`. Select a workspace, conversation, model, or mode only when
 the task requires a change.
 
+For workflows that specify `completionChecks`, required files and text are
+checked in the task workspace before successful completion or review. These
+requirements also contribute to retry identity: reusing a task's idempotency
+key with different requirements is rejected.
+
 ## Operations and integrations
 
 - **Web console** at [127.0.0.1:8788](http://127.0.0.1:8788/) for human control and task review.

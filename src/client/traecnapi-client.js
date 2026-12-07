@@ -2,6 +2,10 @@
 
 const http = require('http');
 const { StringDecoder } = require('string_decoder');
+const {
+  normalizeWaitDurationMs: normalizeWaitMs,
+  pickFirstWaitOption,
+} = require('../http/queue-wait-policy');
 
 const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_PORT = 8788;
@@ -24,16 +28,28 @@ function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function normalizeWaitMs(value, fallback, { allowZero = false } = {}) {
-  if (value === undefined || value === null || value === '') return fallback;
-  const parsed = Number(value);
-  if (!Number.isFinite(parsed)) return fallback;
-  if (parsed === 0 && allowZero) return 0;
-  return parsed > 0 ? parsed : fallback;
-}
-
 function isTerminalTaskStatus(status) {
   return TERMINAL_TASK_STATUSES.includes(String(status || '').toLowerCase());
+}
+
+function delegationBody(task, options) {
+  const body = { task };
+  if (options.projectPath) body.projectPath = options.projectPath;
+  if (options.sessionId) body.sessionId = options.sessionId;
+  if (options.includeProcessText) body.includeProcessText = true;
+  if (options.waitForQueue !== undefined) body.waitForQueue = options.waitForQueue;
+  if (options.background === true) body.background = true;
+  if (options.forceBackground === true) body.forceBackground = true;
+  if (options.reviewRequired === true) body.reviewRequired = true;
+  if (options.autoContinue === true) body.autoContinue = true;
+  if (Array.isArray(options.followupTasks)) body.followupTasks = options.followupTasks;
+  if (options.completionChecks && typeof options.completionChecks === 'object') body.completionChecks = options.completionChecks;
+  if (options.autoApproveDialog !== undefined) body.autoApproveDialog = options.autoApproveDialog;
+  if (options.notifyUrl) body.notifyUrl = options.notifyUrl;
+  if (Array.isArray(options.fallbackModels)) body.fallbackModels = options.fallbackModels;
+  if (options.autoModelFallback === true) body.autoModelFallback = true;
+  if (options.modelProbeIntervalMs !== undefined) body.modelProbeIntervalMs = options.modelProbeIntervalMs;
+  return body;
 }
 
 class TraeCNApiClient {
@@ -223,54 +239,22 @@ class TraeCNApiClient {
   }
 
   async delegate(task, options = {}) {
-    const body = { task };
-    if (options.projectPath) body.projectPath = options.projectPath;
-    if (options.sessionId) body.sessionId = options.sessionId;
+    const body = delegationBody(task, options);
     if (options.allowAutoStart) body.allowAutoStart = true;
-    if (options.includeProcessText) body.includeProcessText = true;
-    if (options.waitForQueue !== undefined) body.waitForQueue = options.waitForQueue;
-    if (options.background === true) body.background = true;
-    if (options.forceBackground === true) body.forceBackground = true;
-    if (options.reviewRequired === true) body.reviewRequired = true;
-    if (options.autoContinue === true) body.autoContinue = true;
-    if (Array.isArray(options.followupTasks)) body.followupTasks = options.followupTasks;
-    if (options.completionChecks && typeof options.completionChecks === 'object') body.completionChecks = options.completionChecks;
-    if (options.autoApproveDialog !== undefined) body.autoApproveDialog = options.autoApproveDialog;
-    if (options.notifyUrl) body.notifyUrl = options.notifyUrl;
-    if (Array.isArray(options.fallbackModels)) body.fallbackModels = options.fallbackModels;
-    if (options.autoModelFallback === true) body.autoModelFallback = true;
-    if (options.modelProbeIntervalMs !== undefined) body.modelProbeIntervalMs = options.modelProbeIntervalMs;
-    // gateway wraps result in { status: 'done', text, ... };
-    // unwrap the HTTP envelope for clean access by the caller
     const response = await this._request('POST', '/api/delegate', body);
     return response.data || response;
   }
 
   async delegateAsync(task, options = {}) {
-    const body = { task };
-    if (options.projectPath) body.projectPath = options.projectPath;
-    if (options.sessionId) body.sessionId = options.sessionId;
+    const body = delegationBody(task, options);
     if (options.chatId) body.chatId = options.chatId;
     if (options.soloChat && typeof options.soloChat === 'object') body.soloChat = options.soloChat;
     if (Number.isInteger(options.soloChatIndex)) body.soloChatIndex = options.soloChatIndex;
     if (options.soloChatTitleIncludes) body.soloChatTitleIncludes = options.soloChatTitleIncludes;
     if (options.soloChatTextIncludes) body.soloChatTextIncludes = options.soloChatTextIncludes;
     if (options.newChat === false) body.newChat = false;
-    if (options.includeProcessText) body.includeProcessText = true;
-    if (options.waitForQueue !== undefined) body.waitForQueue = options.waitForQueue;
-    if (options.background === true) body.background = true;
-    if (options.forceBackground === true) body.forceBackground = true;
-    if (options.reviewRequired === true) body.reviewRequired = true;
-    if (options.autoContinue === true) body.autoContinue = true;
-    if (Array.isArray(options.followupTasks)) body.followupTasks = options.followupTasks;
-    if (options.completionChecks && typeof options.completionChecks === 'object') body.completionChecks = options.completionChecks;
-    if (options.autoApproveDialog !== undefined) body.autoApproveDialog = options.autoApproveDialog;
-    if (options.notifyUrl) body.notifyUrl = options.notifyUrl;
     if (options.maxQueueWaitMs !== undefined) body.maxQueueWaitMs = options.maxQueueWaitMs;
     if (options.queueMaxWaitMs !== undefined) body.queueMaxWaitMs = options.queueMaxWaitMs;
-    if (Array.isArray(options.fallbackModels)) body.fallbackModels = options.fallbackModels;
-    if (options.autoModelFallback === true) body.autoModelFallback = true;
-    if (options.modelProbeIntervalMs !== undefined) body.modelProbeIntervalMs = options.modelProbeIntervalMs;
     return this._request('POST', '/api/delegate-async', body);
   }
 
@@ -286,9 +270,12 @@ class TraeCNApiClient {
       throw new Error('taskId is required');
     }
 
-    const pollMs = normalizeWaitMs(options.pollMs || options.pollIntervalMs, DEFAULT_TASK_POLL_MS);
+    const pollMs = normalizeWaitMs(
+      pickFirstWaitOption(options.pollMs, options.pollIntervalMs),
+      DEFAULT_TASK_POLL_MS
+    );
     const timeoutMs = normalizeWaitMs(
-      options.timeoutMs || options.waitTimeoutMs,
+      pickFirstWaitOption(options.timeoutMs, options.waitTimeoutMs),
       DEFAULT_TASK_WAIT_TIMEOUT_MS,
       { allowZero: true }
     );
@@ -297,8 +284,18 @@ class TraeCNApiClient {
     const autoApproveDialog = options.autoApproveDialog || options.approveDialogAction || null;
     let attempts = 0;
     let lastSnapshot;
+    let lastStatus = 'unknown';
+    const expired = () => deadline && Date.now() >= deadline;
+    const timedOut = () => ({
+      taskId,
+      status: lastStatus,
+      wait: { terminal: false, timedOut: true, attempts,
+        elapsedMs: Date.now() - startedAt, pollMs, timeoutMs },
+      lastSnapshot
+    });
 
     while (true) {
+      if (attempts > 0 && expired()) return timedOut();
       attempts++;
       const response = await this.getTaskStatus(taskId);
       const data = response.data || {};
@@ -306,6 +303,8 @@ class TraeCNApiClient {
       const persistencePending = Boolean(data.statePersistencePending || data.cancelPersistencePending);
       const elapsedMs = Date.now() - startedAt;
       lastSnapshot = data;
+      lastStatus = status;
+      let approvedDialog = false;
 
       if (typeof options.onSnapshot === 'function') {
         await options.onSnapshot({
@@ -321,6 +320,7 @@ class TraeCNApiClient {
       }
 
       if (!persistencePending && status === 'approval_required' && autoApproveDialog) {
+        if (expired()) return timedOut();
         const dialogResponse = await this.dialogStatus();
         if (typeof options.onSnapshot === 'function') {
           await options.onSnapshot({
@@ -337,6 +337,7 @@ class TraeCNApiClient {
 
         const dialog = dialogResponse.data || {};
         if (dialog.hasDialog) {
+          if (expired()) return timedOut();
           const action = typeof autoApproveDialog === 'string' ? autoApproveDialog : 'auto';
           const approvalResponse = await this.approveDialog(action);
           if (typeof options.onSnapshot === 'function') {
@@ -352,12 +353,11 @@ class TraeCNApiClient {
               data: approvalResponse.data || {}
             });
           }
-          await sleep(Math.min(pollMs, 3000));
-          continue;
+          approvedDialog = true;
         }
       }
 
-      if (!persistencePending && isTerminalTaskStatus(status)) {
+      if (!approvedDialog && !persistencePending && isTerminalTaskStatus(status)) {
         return {
           ...data,
           taskId: data.taskId || taskId,
@@ -373,24 +373,10 @@ class TraeCNApiClient {
         };
       }
 
-      if (deadline && Date.now() >= deadline) {
-        return {
-          taskId,
-          status,
-          wait: {
-            terminal: false,
-            timedOut: true,
-            attempts,
-            elapsedMs: Date.now() - startedAt,
-            pollMs,
-            timeoutMs
-          },
-          lastSnapshot
-        };
-      }
-
-      const remainingMs = deadline ? Math.max(0, deadline - Date.now()) : pollMs;
-      await sleep(deadline ? Math.min(pollMs, remainingMs) : pollMs);
+      if (expired()) return timedOut();
+      const interval = approvedDialog ? Math.min(pollMs, 3000) : pollMs;
+      const remainingMs = deadline ? Math.max(0, deadline - Date.now()) : interval;
+      await sleep(Math.min(interval, remainingMs));
     }
   }
 
