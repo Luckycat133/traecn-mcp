@@ -6,6 +6,7 @@
  * QueueStateMachine, and TraeCNApiClient.
  */
 
+const { findTask } = require('./task-lookup');
 const { getEnvWithFallback, parsePositiveInt } = require('../shared/utils');
 
 const DEFAULT_QUEUE_FLICKER_GRACE_MS = 45000;
@@ -197,7 +198,7 @@ function applyRecentQueueSnapshot(
   if (!taskQueue) return status;
   if (status.queued === true || status.running === true) return status;
   const iterable = typeof taskQueue.values === 'function' ? taskQueue.values() : taskQueue;
-  const task = Array.from(iterable).find((candidate) =>
+  const task = findTask(iterable, (candidate) =>
     hasRecentSubmittedQueueSnapshot(candidate, { graceMs, now })
   );
   if (!task) return status;
