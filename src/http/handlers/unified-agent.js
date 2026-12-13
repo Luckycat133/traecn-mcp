@@ -1,5 +1,6 @@
 'use strict';
 
+const { findTask } = require('../task-lookup');
 const { parseBody } = require('../request-gate');
 const { isGenericQueueProbeTask } = require('../../shared/utils');
 const { TraeCNAutomationError } = require('../../cdp/errors');
@@ -394,7 +395,9 @@ async function handleManageConversation(req, res, ctx) {
 async function resolveInteractionBody(body, req, res, ctx, options = {}) {
   const pendingTask = options.taskId
     ? ctx.taskQueue?.get(options.taskId)
-    : Array.from(ctx.taskQueue?.values() || []).find(task => (task.statePersistencePending || task.cancelPersistencePending) && task.status === 'approval_required');
+    : findTask(ctx.taskQueue?.values() || [], task =>
+      (task.statePersistencePending || task.cancelPersistencePending) && task.status === 'approval_required'
+    );
   if (pendingTask?.statePersistencePending || pendingTask?.cancelPersistencePending) {
     return ctx._json(req, res, {
       error: 'task_state_persistence_pending',
