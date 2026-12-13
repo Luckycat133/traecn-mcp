@@ -21,13 +21,8 @@ Implement the requested outcome in the current branch. Source and executable evi
 - [Distribution and promotion](references/distribution-promotion-plan.md): canonical identity, legacy aliases, GEO and channel migration.
 - [Glama browser runbook](references/glama-browser-runbook.md): reconcile an existing listing without duplicating it.
 
-## Product and naming baseline
-
-The product and canonical repository identity are `traecn-mcp` and `Luckycat133/traecn-mcp`. TraeCN is the desktop application being controlled, not a deprecated project name. GLM-5.2 is a requested UI model label, not proof of the serving backend.
-
-MCP is the Agent surface; the web console is the human surface; CLI is for setup, operations and scripts. All share one local gateway. macOS remains the platform available for real testing. Do not add another product, transport or platform solely for a directory listing.
-
-This maintainer Skill is canonical at `.codex/skills/traecn-mcp-development`. The `.agents` and `.claude` entries are symlinks to this one source. Do not retain a second active maintainer Skill under the old name.
+## Product and naming
+Follow [repository boundaries](../../../AGENTS.md). TraeCN is the controlled macOS app. GLM-5.2 is a UI label only. Keep one gateway. Do not add platforms or transports for directory listings. Preserve a single maintainer source and the separate runtime skill.
 
 Runtime compatibility identifiers are a separate migration. Inspect actual `package.json`, launcher resolution, generated contracts, installed configuration and state paths before changing a package, bin, runtime Skill ID, MCP registry identity, service label or storage directory. The audit records the legacy values still present in its pinned snapshot. Never mechanically replace those values and strand accepted tasks or installed clients.
 

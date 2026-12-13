@@ -8,13 +8,8 @@ MCP is the primary Agent interface, the web console is the human interface, and 
 
 Do not commit local output such as `audit-logs`, `demo-output`, `logs`, `.env`, `dist`, or `node_modules`.
 
-## Repository Development Skill
-
-Use `.codex/skills/traecn-mcp-development/SKILL.md` for repository development, audit, naming migration, recovery, workspace protection, packaging and distribution. `.agents/skills/traecn-mcp-development` and `.claude/skills/traecn-mcp-development` are symlinks to that maintained source.
-
-Load only the relevant reference: `project-audit.md`, `mcp-product-design.md`, `task-recovery.md`, `live-proof-workspace.md`, `distribution-promotion-plan.md` or `glama-browser-runbook.md`.
-
-The runtime operating Skill is separate. At the reviewed remote baseline it remains `skills/traecnclaw-mcp`, mirrored exactly at `.codex/skills/traecnclaw-mcp`; these are compatibility identifiers, not the preferred product brand. Resolve actual current paths before editing. Do not copy the maintainer Skill into public artifacts or change one runtime copy independently.
+## Skills
+Use [maintainer guidance](.codex/skills/traecn-mcp-development/SKILL.md) and only the matching reference for development, audit, naming, recovery, workspace protection or distribution. Verify .agents and .claude links. Never ship this maintainer skill. Runtime [skills/traecn-mcp](skills/traecn-mcp/SKILL.md) and .codex/skills/traecn-mcp must match. Verify actual paths before changing both and the package together.
 
 ## Compatibility and Task Rules
 
@@ -26,17 +21,11 @@ The runtime operating Skill is separate. At the reviewed remote baseline it rema
 - Keep cancellation/persistence checkpoints and follow-up parent completion markers already implemented.
 - Project renaming must not silently replace package IDs, installed bins, environment variables, service labels or state directories. Preserve or explicitly migrate compatibility aliases.
 
-## Tests and Evidence
+## Evidence
+Follow [verification](docs/agent-verification.md). Reconcile local and remote revisions and credit supplied results. For docs check names, links and symlinks. Runtime changes start with a failing regression and owner tests. Add integration and repository checks for lifecycle/protocol changes and clean installation for releases. Separate mock, schema, readiness, real generation, observed queue and recovery evidence.
 
-Use `docs/agent-verification.md`. Accept maintainer-supplied passing tests as a baseline, label evidence provenance, and reconcile local and remote revisions before attributing a result to a commit. Documentation-only edits need focused name/link/symlink checks, not a model task or an automatic full-suite rerun.
-
-Runtime changes need a failing regression and focused owner tests. Cross-cutting lifecycle/protocol changes need relevant integration and repository gates. Packaging/release changes need clean installed-artifact checks. Mock, schema inspection, live readiness, real generation, observed long queue and crash recovery are different claims.
-
-## Distribution and Promotion
-
-The canonical repository is public `Luckycat133/traecn-mcp`; do not repeat the historical assumption that source is private and only a mirror can be submitted. Existing package/channel slugs and historical releases may retain old identifiers. Reconcile rather than duplicate listings; update current source/visible names without rewriting immutable provenance. Treat each dated channel record independently.
-
-Keep README, `llms.txt`, generated setup, actual files and installed commands consistent. Do not advertise an absent runtime-Skill path or bin. Promotion uses real evidence; do not add marketing to MCP task results or fabricate installs, model identity or long-queue success.
+## Distribution
+Public source is Luckycat133/traecn-mcp. Reconcile channels individually, preserve historical IDs and releases, avoid duplicate listings. Align README, llms.txt, setup, installed commands and actual paths. No marketing in task results or invented installs, model identity or queue outcomes.
 
 ## Coding Style & Change Evidence
 
