@@ -416,6 +416,16 @@ async function cmdWait(args) {
     }
 
     if (result.wait && result.wait.timedOut) process.exit(2);
+    // Cancelled history only means rejected with both markers on its last step.
+    if (result.taskId === options.taskId
+      && result.fromHistory === true
+      && result.historyStatus === 'cancelled'
+      && result.status === 'cancelled'
+      && result.lastStep?.action === 'review_rejected'
+      && result.lastStep?.details?.reviewDecision === 'reject') {
+      process.exitCode = 1;
+      return;
+    }
     if (['error', 'queue_timeout', 'review_rejected', 'not_found'].includes(String(result.status || '').toLowerCase())) {
       process.exit(1);
     }

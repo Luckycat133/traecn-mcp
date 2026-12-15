@@ -444,13 +444,17 @@ class TaskHistoryStore extends SnapshotStore {
 
     if (keyword) {
       const kw = keyword.toLowerCase();
+      const escapedKeyword = JSON.stringify(kw).slice(1, -1) !== kw;
       results = results.filter(t => {
         // Check the task string first (cheap); only serialize the result
         // object (expensive) if the task string didn't match.
         if (t.task && t.task.toLowerCase().includes(kw)) return true;
         if (t.result) {
           try {
-            return JSON.stringify(t.result).toLowerCase().includes(kw);
+            if (JSON.stringify(t.result).toLowerCase().includes(kw)) return true;
+            // Copying visible text should not require JSON-escaping quotes, paths or line breaks.
+            return escapedKeyword && typeof t.result.text === 'string'
+              && t.result.text.toLowerCase().includes(kw);
           } catch {
             return false;
           }

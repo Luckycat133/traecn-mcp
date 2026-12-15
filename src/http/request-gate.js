@@ -22,6 +22,7 @@
  */
 
 const zlib = require('zlib');
+const { StringDecoder } = require('node:string_decoder');
 const { URL } = require('url');
 const requestContext = require('../shared/request-context');
 const { secureCompare, SENSITIVE_LOG_KEYS } = require('../shared/utils');
@@ -143,6 +144,7 @@ class RateLimiter {
  */
 function parseBody(req, { maxBytes = DEFAULT_MAX_BODY_BYTES } = {}) {
   return new Promise((resolve, reject) => {
+    const decoder = new StringDecoder('utf8');
     let body = '';
     let size = 0;
 
@@ -153,11 +155,13 @@ function parseBody(req, { maxBytes = DEFAULT_MAX_BODY_BYTES } = {}) {
         req.destroy();
         return;
       }
-      body += chunk;
+      // Network chunks can end partway through a single UTF-8 character.
+      body += typeof chunk === 'string' ? chunk : decoder.write(chunk);
     });
 
     req.on('end', () => {
       try {
+        body += decoder.end();
         resolve(body ? JSON.parse(body) : {});
       } catch {
         reject(new HttpError('Invalid JSON body', 400, 'INVALID_JSON'));

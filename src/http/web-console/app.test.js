@@ -386,6 +386,123 @@ asyncTest('disconnect discards pending task and history reads', async () => {
   assert.deepStrictEqual(controller.state.history.items, []);
 });
 
+function detailHarness() {
+  const { controller } = controllerDouble(() => response(404, {}));
+  controller.state.history.items = [{ taskId: 'A' }, { taskId: 'B' }];
+  controller.element = (_tag, _className, text = '') => ({
+    text,
+    children: [],
+    append(...nodes) {
+      this.children.push(...nodes);
+    },
+    replaceChildren(...nodes) {
+      this.children = nodes;
+    },
+  });
+  controller.button = (label, _style, click) => ({ label, click });
+  const body = controller.element();
+  const actions = controller.element();
+  const dialog = {
+    open: false,
+    showModal() {
+      this.open = true;
+    },
+    close() {
+      this.open = false;
+    },
+  };
+  Object.assign(controller.refs, {
+    'task-detail-dialog': dialog,
+    'task-detail-body': body,
+    'task-detail-actions': actions,
+    'task-detail-state': {},
+    'task-detail-title': {},
+  });
+  const reads = [];
+  controller.request = (path) =>
+    new Promise((resolve, reject) => reads.push({ path, resolve, reject }));
+  const text = (node) => [node.text, ...node.children.map(text)].join(' ');
+  return {
+    controller,
+    reads,
+    open(taskId) {
+      controller.openTaskDetail({ taskId, status: 'done', message: 'prompt-' + taskId });
+    },
+    close: () => dialog.close(),
+    replay: () => actions.children.find((button) => button.label === '查看回放').click(),
+    body: () => text(body),
+  };
+}
+
+asyncTest('a late replay or failure cannot reach another open task', async () => {
+  for (const failure of [false, true]) {
+    const ui = detailHarness();
+    ui.open('A');
+    ui.reads[0].resolve({ taskId: 'A', result: { text: 'result-A' } });
+    await Promise.resolve();
+    const replay = ui.replay();
+    ui.close();
+    ui.open('B');
+    ui.reads[2].resolve({ taskId: 'B', result: { text: 'result-B' } });
+    if (failure) ui.reads[1].reject(new Error('old failure'));
+    else ui.reads[1].resolve({ taskId: 'A', text: 'replay-A' });
+    await replay;
+    assert.match(ui.body(), /result-B/);
+    assert.doesNotMatch(ui.body(), /replay-A/);
+    assert.deepStrictEqual(ui.controller.state.ui.notices, []);
+  }
+});
+
+asyncTest('reopening the same ID retires the previous detail and replay', async () => {
+  const ui = detailHarness();
+  ui.open('A');
+  const replay = ui.replay();
+  ui.close();
+  ui.open('A');
+  ui.reads[2].resolve({ taskId: 'A', result: { text: 'new-result' } });
+  ui.reads[0].resolve({ taskId: 'A', result: { text: 'old-result' } });
+  ui.reads[1].resolve({ taskId: 'A', text: 'old-replay' });
+  await replay;
+  assert.match(ui.body(), /new-result/);
+  assert.doesNotMatch(ui.body(), /old-result|old-replay/);
+});
+
+asyncTest('a slower detail preserves the one requested replay', async () => {
+  const ui = detailHarness();
+  ui.open('A');
+  const replay = ui.replay();
+  ui.reads[1].resolve({ taskId: 'A', text: 'fast-replay' });
+  await replay;
+  assert.match(ui.body(), /fast-replay/);
+  ui.reads[0].resolve({ taskId: 'A', result: { text: 'slow-detail' } });
+  await Promise.resolve();
+  assert.match(ui.body(), /slow-detail/);
+  assert.match(ui.body(), /fast-replay/);
+  assert.deepStrictEqual(
+    ui.reads.map((r) => r.path),
+    ['/api/task/A', '/api/tasks/A/replay']
+  );
+});
+
+asyncTest('only the latest replay remains and a current failure still warns', async () => {
+  const ui = detailHarness();
+  ui.open('A');
+  ui.reads[0].resolve({ taskId: 'A' });
+  await Promise.resolve();
+  const old = ui.replay();
+  const latest = ui.replay();
+  ui.reads[2].resolve({ taskId: 'A', text: 'latest-replay' });
+  ui.reads[1].resolve({ taskId: 'A', text: 'old-replay' });
+  await Promise.all([old, latest]);
+  assert.match(ui.body(), /latest-replay/);
+  assert.doesNotMatch(ui.body(), /old-replay/);
+  const failed = ui.replay();
+  ui.reads[3].reject(new Error('unavailable'));
+  await failed;
+  assert.strictEqual(ui.controller.state.ui.notices[0].title, '回放不可用');
+  assert.match(ui.body(), /latest-replay/);
+});
+
 asyncTest('retired WebSockets cannot deliver events or close a new connection', async () => {
   const { controller, root, timers } = controllerDouble(async () => response(200, {}));
   const sockets = installSocketDouble(root);

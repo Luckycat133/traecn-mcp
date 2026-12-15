@@ -323,6 +323,33 @@ async function continueReviewedTask(ctx, taskId, task, decision, notes = '') {
   };
 }
 
+function historyTimestamp(value) {
+  if (Number.isFinite(value)) return new Date(value).getTime();
+  // Stored dates are ISO timestamps. Avoid parsing bare numbers or local calendar dates.
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T.+(?:Z|[+-]\d{2}:?\d{2})$/.test(value)) {
+    return NaN;
+  }
+  const day = value.slice(0, 10);
+  const midnight = Date.parse(day + 'T00:00:00Z');
+  if (!Number.isFinite(midnight) || new Date(midnight).toISOString().slice(0, 10) !== day) return NaN;
+  return Date.parse(value);
+}
+
+function historyElapsed(record, status) {
+  if (!['done', 'error', 'cancelled', 'queue_timeout', 'review_rejected'].includes(status)) {
+    return record.elapsedMs ||
+      (record.createdAtMs ? Math.max(0, Date.now() - record.createdAtMs) : null);
+  }
+
+  // A terminal duration is fixed, including zero. Only infer it from recorded times.
+  if (Number.isFinite(record.elapsedMs) && record.elapsedMs >= 0) return record.elapsedMs;
+  const started = historyTimestamp(
+    Number.isFinite(record.createdAtMs) ? record.createdAtMs : record.createdAt
+  );
+  const ended = historyTimestamp(record.completedAt);
+  return Number.isFinite(started) && Number.isFinite(ended) && ended >= started ? ended - started : null;
+}
+
 function historyTaskStatusResponse(record) {
   if (!record) return null;
   const statusMap = {
@@ -340,9 +367,7 @@ function historyTaskStatusResponse(record) {
     status,
     historyStatus: record.status,
     createdAt: record.createdAtMs || Date.parse(record.createdAt) || null,
-    elapsed:
-      record.elapsedMs ||
-      (record.createdAtMs ? Math.max(0, Date.now() - record.createdAtMs) : null),
+    elapsed: historyElapsed(record, status),
     completedAt: record.completedAt || null,
     message: status === 'error' ? '执行出错（来自历史记录）' : '任务已从活跃队列移至历史记录',
     fromHistory: true,

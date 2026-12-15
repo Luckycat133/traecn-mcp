@@ -55,8 +55,9 @@ function readStringOption(args, name, fallback = null) {
   return value && !value.startsWith('-') ? value : fallback;
 }
 
-function loadConfig() {
-  if (config) return config;
+function loadConfig(options = {}) {
+  const forUpdate = options?.forUpdate === true;
+  if (config && !forUpdate) return config;
 
   const defaults = {
     host: DEFAULT_HOST,
@@ -65,14 +66,23 @@ function loadConfig() {
   };
 
   try {
-    if (fs.existsSync(CONFIG_FILE)) {
-      const content = fs.readFileSync(CONFIG_FILE, 'utf8');
+    if (forUpdate || fs.existsSync(CONFIG_FILE)) {
+      const content = forUpdate
+        ? new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(fs.readFileSync(CONFIG_FILE))
+        : fs.readFileSync(CONFIG_FILE, 'utf8');
       const parsed = JSON.parse(content);
+      if (forUpdate && (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))) {
+        throw new TypeError('Expected a configuration object');
+      }
       config = { ...defaults, ...parsed };
     } else {
       config = defaults;
     }
-  } catch {
+  } catch (err) {
+    // A read-only fallback must never turn an unreadable file into a new config.
+    if (forUpdate && err?.code !== 'ENOENT') {
+      throw new Error('Cannot read existing configuration; no changes saved.');
+    }
     config = defaults;
   }
 
@@ -141,7 +151,7 @@ ${color('bold', 'SETUP AND OPERATIONS:')}
   ${color('green', 'service')} start|stop|status Manage the macOS LaunchAgent gateway service
   ${color('green', 'check-in')} [--claim]        Read or claim today's TraeCN check-in
   ${color('green', 'status')}                    Show gateway status
-  ${color('green', 'logs')} [lines]              View recent logs
+  ${color('green', 'logs')} [lines]              View active queue entries only (not completed history)
   ${color('green', 'config')} get|set <key>       Read or update host, port, or token
 
 ${color('bold', 'ADVANCED / SCRIPTING:')}

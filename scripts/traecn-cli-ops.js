@@ -84,6 +84,13 @@ async function cmdPlan(args) {
 async function cmdStatus() {
   try {
     const result = await apiRequest('GET', '/api/status');
+    if (result?.status !== 200) {
+      const status = Number.isInteger(result?.status) ? ` (HTTP ${result.status})` : '';
+      throw new Error(`Status request failed${status}`);
+    }
+    if (!['connected', 'disconnected'].includes(result.data?.status)) {
+      throw new Error('Invalid gateway status response');
+    }
     const cfg = loadConfig();
 
     console.log(`\n${color('bold', '═══ TraeCN Gateway Status ═══')}\n`);
@@ -109,6 +116,12 @@ async function cmdModels() {
   try {
     const settings = await apiRequest('GET', '/api/settings/read?section=model');
     const readiness = await apiRequest('GET', '/api/readiness');
+    for (const [source, response] of [['settings', settings], ['readiness', readiness]]) {
+      if (response?.status !== 200) {
+        const status = Number.isInteger(response?.status) ? ` (HTTP ${response.status})` : '';
+        throw new Error(`Model ${source} request failed${status}`);
+      }
+    }
 
     console.log(`\n${color('bold', '═══ Available Models ═══')}\n`);
 
@@ -142,7 +155,7 @@ async function cmdModels() {
 }
 
 async function cmdConfig(args) {
-  const cfg = loadConfig();
+  const cfg = args[0] === 'set' ? null : loadConfig();
 
   if (args.length === 0) {
     console.log(`\n${color('bold', '═══ TraeCN Configuration ═══')}\n`);
@@ -189,7 +202,7 @@ async function cmdConfig(args) {
       process.exit(1);
     }
 
-    const newConfig = { ...cfg };
+    const newConfig = { ...loadConfig({ forUpdate: true }) };
     if (key === 'port') {
       newConfig.port = parseInt(value, 10);
       if (isNaN(newConfig.port)) {
@@ -394,6 +407,13 @@ async function cmdLogs(args) {
 
   try {
     const result = await apiRequest('GET', '/api/queue/status');
+    if (result?.status !== 200) {
+      const status = Number.isInteger(result?.status) ? ` (HTTP ${result.status})` : '';
+      throw new Error(`Queue request failed${status}`);
+    }
+    if (!Array.isArray(result.data?.tasks)) {
+      throw new Error('Invalid queue response: expected a tasks array');
+    }
 
     console.log(`\n${color('bold', `═══ Recent Activity (${lines} entries) ═══`)}\n`);
 
