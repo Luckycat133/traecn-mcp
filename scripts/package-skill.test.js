@@ -78,6 +78,33 @@ for (const excluded of [
   assert.ok(!entries.includes(excluded), `${excluded} must not ship in the public npm package`);
 }
 
+// Assert the packaged documents rather than the preliminary staging files.
+function readNpmMember(file) {
+  const result = spawnSync('tar', ['-xOf', serverArchive, 'package/' + file], { encoding: 'utf8' });
+  assert.strictEqual(result.status, 0, result.stderr);
+  return result.stdout;
+}
+
+const sourceLinks = 'https://github.com/Luckycat133/traecn-mcp/blob/' + manifest.sourceRevision + '/';
+function assertCommonPackagedDocs(readMember) {
+  const development = readMember('docs/development.md');
+  assert.match(development, /traecn-mcp-development Skill \(source checkout only\)/);
+  assert.match(development, /naming and compatibility policy \(source checkout only\)/);
+  assert.doesNotMatch(development, /\]\([^)\n]*\.agents\//);
+  const milestones = readMember('docs/RELEASE-MILESTONES.md');
+  assert.ok(milestones.includes('[canonical Homebrew formula](' + sourceLinks + 'Formula/traecnclaw.rb)'));
+  assert.ok(!milestones.includes('](../Formula/traecnclaw.rb)'));
+}
+assertCommonPackagedDocs(readNpmMember);
+const npmMigration = readNpmMember('docs/MIGRATING-TO-0.5.md');
+assert.ok(npmMigration.includes('](' + sourceLinks + 'docs/CHANNEL-LEDGER.md)'));
+assert.ok(!npmMigration.includes('](CHANNEL-LEDGER.md)'));
+assert.deepStrictEqual(readNpmMember('src/skill/README.md'), fs.readFileSync(
+  path.join(repoRoot, 'src', 'skill', 'README.md'), 'utf8'
+));
+assert.ok(!entries.includes('package/scripts/package-doc-links.js'));
+
+
 const mcpb = manifest.artifacts.find(item => item.path.endsWith('.mcpb'));
 assert.ok(mcpb, 'release manifest must include the MCPB bundle');
 assert.match(mcpb.sha256, /^[a-f0-9]{64}$/);
@@ -131,6 +158,35 @@ const mcpbReadme = spawnSync('unzip', [
 assert.strictEqual(mcpbReadme.status, 0, mcpbReadme.stderr);
 assert.ok(mcpbReadme.stdout.includes(`/releases/download/v${manifest.version}/traecnclaw-${manifest.version}.tgz`));
 assert.doesNotMatch(mcpbReadme.stdout, /Luckycat133\/TRAECNclaw/);
+
+function readMcpbMember(file) {
+  const result = spawnSync('unzip', ['-p', path.join(repoRoot, mcpb.path), file], { encoding: 'utf8' });
+  assert.strictEqual(result.status, 0, result.stderr);
+  return result.stdout;
+}
+assertCommonPackagedDocs(readMcpbMember);
+assert.ok(bundleFiles.includes('docs/LAUNCH-KIT.md'));
+assert.ok(!bundleFiles.includes('scripts/package-doc-links.js'));
+assert.deepStrictEqual(readMcpbMember('docs/MIGRATING-TO-0.5.md'), fs.readFileSync(
+  path.join(repoRoot, 'docs', 'MIGRATING-TO-0.5.md'), 'utf8'
+));
+const ledger = readMcpbMember('docs/CHANNEL-LEDGER.md');
+assert.ok(ledger.includes('](' + sourceLinks + 'Formula/traecnclaw.rb)'));
+assert.ok(ledger.includes('](' + sourceLinks + 'Dockerfile)'));
+assert.ok(!ledger.includes('](../Formula/traecnclaw.rb)'));
+assert.ok(!ledger.includes('](../Dockerfile)'));
+const distribution = readMcpbMember('docs/DISTRIBUTION.md');
+assert.ok(distribution.includes('](' + sourceLinks + 'distribution/listing-copy.md)'));
+assert.ok(!distribution.includes('](../distribution/listing-copy.md)'));
+assert.ok(distribution.includes('](CHANNEL-LEDGER.md)'));
+assert.ok(distribution.includes('](LAUNCH-KIT.md)'));
+const skillReadme = readMcpbMember('src/skill/README.md');
+for (const file of ['simple-api.d.ts', 'traecn-skill.d.ts']) {
+  assert.ok(!bundleFiles.includes('src/skill/' + file));
+  assert.ok(skillReadme.includes('](' + sourceLinks + 'src/skill/' + file + ')'));
+  assert.ok(!skillReadme.includes('](./' + file + ')'));
+}
+
 
 const rebuilt = spawnSync(process.execPath, [path.join(__dirname, 'package-skill.js')], {
   cwd: repoRoot,

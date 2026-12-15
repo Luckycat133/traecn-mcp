@@ -18,6 +18,7 @@ const { MCP_CONTRACT_VERSION, MCP_TOOL_NAMES } = require('../src/mcp/contract');
 const { MCP_TOOLS } = require('../src/mcp/tool-metadata');
 const { publicPackageJson, publicReadme } = require('./build-npm-package');
 const { assertNoSecrets } = require('./package-security');
+const { rewriteStagedDocLinks } = require('./package-doc-links');
 
 const FIXED_MTIME = new Date('2026-01-01T00:00:00Z');
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -190,6 +191,7 @@ function buildMcpb({ outDir, revision, packageInfo, smitheryCompatible = false }
       includeToolSummaries: !smitheryCompatible
     }, published);
     fs.writeFileSync(path.join(stagingRoot, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+    rewriteStagedDocLinks(stagingRoot, { channel: 'mcpb', revision });
     assertNoSecrets(stagingRoot);
 
     // Pin timestamps on directories as well as files so the official packer

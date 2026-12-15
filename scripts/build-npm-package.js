@@ -12,10 +12,10 @@ const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const { assertNoSecrets } = require('./package-security');
+const { PUBLIC_REPOSITORY, rewriteStagedDocLinks } = require('./package-doc-links');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
 const PUBLIC_PACKAGE_NAME = '@luckycat133/traecnclaw';
-const PUBLIC_REPOSITORY = 'https://github.com/Luckycat133/traecn-mcp';
 const PUBLIC_README_TEMPLATE = path.join(
   REPO_ROOT,
   'distribution',
@@ -123,6 +123,7 @@ function buildNpmPackage({
       path.join(REPO_ROOT, 'distribution', 'public-mirror', 'LICENSE'),
       path.join(packageRoot, 'LICENSE')
     );
+    rewriteStagedDocLinks(packageRoot, { channel: 'npm', revision });
     assertNoSecrets(packageRoot);
 
     const publicPack = JSON.parse(run(npmCommand, [
