@@ -166,6 +166,8 @@ function buildMcpb({ outDir, revision, packageInfo, smitheryCompatible = false }
 
     run('npm', ['ci', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: stagingRoot });
     const published = publicPackageJson(packageInfo);
+    // MCPB is a host runtime bundle; the TypeScript declarations ship via npm.
+    delete published.types;
     fs.writeFileSync(
       path.join(stagingRoot, 'package.json'),
       `${JSON.stringify(published, null, 2)}\n`,

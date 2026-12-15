@@ -55,6 +55,13 @@ assert.strictEqual(Object.hasOwn(published, 'private'), false);
 assert.deepStrictEqual(published.os, ['darwin']);
 assert.deepStrictEqual(published.publishConfig, { access: 'public' });
 assert.strictEqual(Object.hasOwn(published.scripts, 'test'), false);
+assert.strictEqual(published.types, 'src/skill/simple-api.d.ts');
+for (const file of [published.types, 'src/skill/traecn-skill.d.ts']) {
+  assert.ok(entries.includes(`package/${file}`), `${file} missing from npm package`);
+  const declaration = spawnSync('tar', ['-xOf', serverArchive, `package/${file}`]);
+  assert.strictEqual(declaration.status, 0, declaration.stderr.toString());
+  assert.deepStrictEqual(declaration.stdout, fs.readFileSync(path.join(repoRoot, file)));
+}
 
 const publicReadme = spawnSync('tar', ['-xOf', serverArchive, 'package/README.md'], {
   encoding: 'utf8'
@@ -94,6 +101,24 @@ assert.strictEqual(mcpbPackageJson.status, 0, mcpbPackageJson.stderr);
 const mcpbPublished = JSON.parse(mcpbPackageJson.stdout);
 assert.strictEqual(mcpbPublished.name, '@luckycat133/traecnclaw');
 assert.strictEqual(Object.hasOwn(mcpbPublished, 'private'), false);
+assert.strictEqual(Object.hasOwn(mcpbPublished, 'types'), false);
+assert.strictEqual(mcpbPublished.main, published.main);
+assert.deepStrictEqual(mcpbPublished.exports, published.exports);
+assert.deepStrictEqual(mcpbPublished.bin, published.bin);
+const packedManifest = spawnSync('unzip', ['-p', path.join(repoRoot, mcpb.path), 'manifest.json'], {
+  encoding: 'utf8'
+});
+assert.strictEqual(packedManifest.status, 0, packedManifest.stderr);
+const { server } = JSON.parse(packedManifest.stdout);
+assert.strictEqual(server.entry_point, 'mcp-server.js');
+for (const file of [
+  server.entry_point,
+  mcpbPublished.main,
+  ...Object.values(mcpbPublished.exports),
+  ...Object.values(mcpbPublished.bin)
+]) {
+  assert.ok(bundleFiles.includes(file.replace(/^\.\//, '')), `${file} missing from MCPB bundle`);
+}
 assert.strictEqual(
   mcpbPublished.repository.url,
   'https://github.com/Luckycat133/traecn-mcp.git'
