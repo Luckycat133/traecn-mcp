@@ -27,8 +27,15 @@ assert.ok(fs.statSync(serverArchive).isFile());
 const listed = spawnSync('tar', ['-tzf', serverArchive], { encoding: 'utf8' });
 assert.strictEqual(listed.status, 0, listed.stderr);
 const entries = listed.stdout.trim().split('\n');
+const cliFiles = [
+  'scripts/traecn-cli.js',
+  'scripts/traecn-cli-cleanup.js',
+  'scripts/traecn-cli-ops.js',
+  'scripts/traecn-cli-wait.js'
+];
 for (const required of [
   'package/mcp-server.js',
+  ...cliFiles.map(file => `package/${file}`),
   'package/LICENSE',
   'package/scripts/gateway-service.js',
   'package/src/mcp/contract.js',
@@ -73,6 +80,9 @@ const mcpbEntries = spawnSync('unzip', ['-Z1', path.join(repoRoot, mcpb.path)], 
 assert.strictEqual(mcpbEntries.status, 0, mcpbEntries.stderr);
 const bundleFiles = mcpbEntries.stdout.trim().split('\n');
 assert.ok(bundleFiles.includes('LICENSE'));
+for (const file of cliFiles) {
+  assert.ok(bundleFiles.includes(file), `${file} missing from MCPB bundle`);
+}
 assert.ok(bundleFiles.includes('src/shared/snapshot-store.js'));
 assert.ok(!bundleFiles.includes('scripts/package-skill.js'));
 const mcpbPackageJson = spawnSync('unzip', [
