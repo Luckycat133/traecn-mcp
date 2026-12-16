@@ -333,7 +333,7 @@ class TaskHistoryStore extends SnapshotStore {
       createdAtMs,
       sortKey: options.sortKey || String(createdAtMs),
       completedAt: options.completedAt || null,
-      elapsedMs: options.elapsedMs || null,
+      elapsedMs: options.elapsedMs ?? null,
       steps: Array.isArray(options.steps) ? options.steps : [],
       metadata: options.metadata || {}
     };
