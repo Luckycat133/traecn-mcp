@@ -695,6 +695,61 @@ test('pending task cards expose refresh and cancellation retry without stale dec
   assert.match(text(controller.renderTaskCard(cancellation)), /重试取消/);
 });
 
+asyncTest('history refresh invalidates a delayed page and a failed append retries that page', async () => {
+  const { controller } = controllerDouble(() => response(200, {}));
+  controller.state.connection.auth = 'ready';
+  const pending = [];
+  controller.request = (url) => new Promise((resolve, reject) => pending.push({ url, resolve, reject }));
+  const old = Array.from({ length: 45 }, (_, i) => ({ taskId: String(i + 1), status: 'completed' }));
+  const current = [{ taskId: 'new', status: 'completed' }, ...old];
+  const page = (rows, n) => ({ tasks: rows.slice((n - 1) * 20, n * 20), pagination: { hasNext: rows.length > n * 20 } });
+  controller.dispatch({ type: 'HISTORY', page: page(old, 1), append: false });
+
+  const delayed = controller.loadHistory(2, true);
+  const duplicate = controller.loadHistory(2, true);
+  const refresh = controller.loadHistory(1, false);
+  const suppressed = pending.length;
+  pending.find((entry) => entry.url.includes('page=1')).resolve(page(current, 1));
+  await refresh;
+  pending.filter((entry) => entry.url.includes('page=2')).forEach((entry) => entry.resolve(page(old, 2)));
+  await Promise.all([delayed, duplicate]);
+  assert.strictEqual(suppressed, 2);
+  assert.strictEqual(controller.historyPage, 1);
+  assert.strictEqual(controller.state.history.items.length, 20);
+
+  const failed = controller.loadHistory(2, true);
+  pending.at(-1).reject(new Error('fixture failure'));
+  await failed;
+  assert.strictEqual(controller.historyPage, 1);
+
+  for (const n of [2, 3]) {
+    const read = controller.loadHistory(controller.historyPage + 1, true);
+    assert.match(pending.at(-1).url, new RegExp('page=' + n + '&'));
+    pending.at(-1).resolve(page(current, n));
+    await read;
+  }
+  assert.deepStrictEqual(controller.state.history.items.map((item) => item.taskId), current.map((item) => item.taskId));
+});
+
+asyncTest('hydration history cannot overwrite a newer automatic refresh', async () => {
+  const { controller } = controllerDouble(() => response(200, {}));
+  controller.state.connection.auth = 'ready';
+  const pending = [];
+  controller.request = (url) => {
+    if (!url.startsWith('/api/tasks/history')) return Promise.resolve({});
+    return new Promise((resolve) => pending.push(resolve));
+  };
+  const hydration = controller.hydrate();
+  await Promise.resolve();
+  const automatic = controller.loadHistory(1, false);
+  const payload = (taskId) => ({ tasks: [{ taskId, status: 'completed' }] });
+  pending[1](payload('fresh'));
+  await automatic;
+  pending[0](payload('old'));
+  await hydration;
+  assert.deepStrictEqual(controller.state.history.items.map((item) => item.taskId), ['fresh']);
+});
+
 (async () => {
   await pendingAsyncTests();
   summary();

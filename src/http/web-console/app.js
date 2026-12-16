@@ -87,6 +87,7 @@
         this.pendingSubmission = null;
         this.startedAt = Date.now();
         this.historyPage = 1;
+        this.historyRequest = null;
         this.taskDrafts = new Map();
         this.subscribedTaskIds = new Set();
         this.lastStatuses = new Map();
@@ -313,14 +314,16 @@
           ['mode', '/api/detect-mode'],
           ['conversations', '/api/conversations'],
           ['queue', '/api/queue/status'],
-          ['history', '/api/tasks/history?page=1&limit=20'],
           ['readiness', '/api/readiness'],
           ['config', '/api/config'],
           ['configDiff', '/api/config/diff'],
           ['metrics', '/metrics.json'],
           ['openapi', '/openapi.json'],
         ];
-        const results = await Promise.allSettled(requests.map(([, path]) => this.request(path)));
+        const results = await Promise.allSettled([
+          ...requests.map(([, path]) => this.request(path)),
+          this.loadHistory(1, false, { hydration: true }),
+        ]);
         if (sessionVersion !== this.sessionVersion) return;
         for (let index = 0; index < requests.length; index += 1) {
           const [kind] = requests[index];
@@ -373,12 +376,6 @@
           );
           return;
         }
-        if (kind === 'history') {
-          this.historyPage = 1;
-          this.dispatch({ type: 'HISTORY', page: payload, append: false });
-          this.mergeHistoryTasks(payload?.tasks || []);
-          return;
-        }
         this.catalog[kind] = payload;
         this.render();
       }
@@ -419,16 +416,27 @@
         this.render();
       }
 
-      async loadHistory(page, append) {
+      async loadHistory(page, append, { hydration = false } = {}) {
         if (this.state.connection.auth !== 'ready') return;
+        const sessionVersion = this.sessionVersion;
+        if (append && (page !== this.historyPage + 1 ||
+          this.historyRequest?.sessionVersion === sessionVersion)) return;
+        const request = { sessionVersion };
+        this.historyRequest = request;
+        const isCurrent = () => this.historyRequest === request &&
+          this.sessionVersion === sessionVersion && this.state.connection.auth === 'ready';
         try {
           const payload = await this.request(`/api/tasks/history?page=${page}&limit=20`);
+          if (!isCurrent()) return;
           this.historyPage = page;
           this.dispatch({ type: 'HISTORY', page: payload, append });
           this.mergeHistoryTasks(payload?.tasks || []);
         } catch (error) {
-          if (error instanceof SessionChangedError) return;
-          this.notice('history-failed', 'warning', '历史加载失败', safeErrorMessage(error));
+          if (!isCurrent() || error instanceof SessionChangedError) return;
+          if (hydration) this.handleHydrationError('history', error);
+          else this.notice('history-failed', 'warning', '历史加载失败', safeErrorMessage(error));
+        } finally {
+          if (this.historyRequest === request) this.historyRequest = null;
         }
       }
 
