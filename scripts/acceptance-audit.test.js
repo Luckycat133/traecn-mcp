@@ -137,6 +137,53 @@ test('scoreRealLongQueue accepts clean final recovery despite historical queue c
   assert.strictEqual(score.evidence[0].completionChecksPassed, true);
 });
 
+test('offline audit distinguishes unreadable queue files from confirmed empty queues', () => {
+  const dir = tempDir();
+  const historyPath = path.join(dir, 'task-history.json');
+  fs.writeFileSync(historyPath, JSON.stringify({ tasks: [] }));
+  try {
+    const cases = [
+      { name: 'truncated', source: '{"tasks":[', status: 'partial', count: null },
+      { name: 'null document', source: 'null', status: 'partial', count: null },
+      { name: 'missing tasks key', source: '{"version":1}', status: 'partial', count: null },
+      { name: 'different tasks shape', source: '{"tasks":{}}', status: 'partial', count: null },
+      { name: 'missing task row', source: '{"tasks":[null]}', status: 'partial', count: null },
+      { name: 'directory in place of file', directory: true, status: 'partial', count: null },
+      { name: 'valid empty queue', source: '{"tasks":[]}', status: 'passed', count: 0 },
+      { name: 'valid non-empty queue', source: '{"tasks":[{"taskId":"待处理-id"}]}',
+        status: 'partial', count: 1, ids: ['待处理-id'] },
+      { name: 'new install has no snapshot yet', status: 'passed', count: 0 }
+    ];
+    for (const [index, check] of cases.entries()) {
+      const queuePath = path.join(dir, 'queue-' + index + '.json');
+      if (check.directory) fs.mkdirSync(queuePath);
+      if (check.source !== undefined) fs.writeFileSync(queuePath, check.source, 'utf8');
+      const command = spawnSync(process.execPath, [path.join(__dirname, 'acceptance-audit.js'), '--no-live'], {
+        cwd: path.resolve(__dirname, '..'), encoding: 'utf8', timeout: 15000,
+        env: {
+          HOME: dir, PATH: process.env.PATH,
+          TRAECN_ACTIVE_QUEUE_PERSISTENCE_PATH: queuePath,
+          TRAECN_TASK_HISTORY_PERSISTENCE_PATH: historyPath,
+          TRAECN_LONG_QUEUE_PROOF_DIR: path.join(dir, 'no-proofs')
+        }
+      });
+      assert.strictEqual(command.status, 0, check.name + ': ' + command.stderr);
+      const report = JSON.parse(command.stdout);
+      assert.strictEqual(report.liveChecked, false);
+      const item = report.results.find(entry => entry.name === 'active_queue_clean');
+      assert.strictEqual(item.status, check.status, check.name);
+      assert.strictEqual(item.evidence.taskCount, check.count, check.name);
+      assert.deepStrictEqual(item.evidence.taskIds, check.ids || [], check.name);
+      if (check.count === null) assert.strictEqual(item.evidence.error, 'ACTIVE_QUEUE_UNREADABLE');
+      if (check.source !== undefined) assert.strictEqual(fs.readFileSync(queuePath, 'utf8'), check.source);
+      if (check.directory) assert.strictEqual(fs.statSync(queuePath).isDirectory(), true);
+      if (!check.directory && check.source === undefined) assert.strictEqual(fs.existsSync(queuePath), false);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('require-complete exits nonzero when real GLM-5.2 proof is missing', () => {
   const dir = tempDir();
   const activeQueuePath = path.join(dir, 'active-queue.json');
