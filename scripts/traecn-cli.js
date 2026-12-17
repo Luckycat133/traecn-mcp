@@ -62,9 +62,10 @@ function loadConfig(options = {}) {
   const defaults = {
     host: DEFAULT_HOST,
     port: DEFAULT_PORT,
-    token: resolveGatewayToken()
+    token: forUpdate ? '' : resolveGatewayToken()
   };
 
+  let loaded;
   try {
     if (forUpdate || fs.existsSync(CONFIG_FILE)) {
       const content = forUpdate
@@ -74,17 +75,21 @@ function loadConfig(options = {}) {
       if (forUpdate && (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))) {
         throw new TypeError('Expected a configuration object');
       }
-      config = { ...defaults, ...parsed };
+      loaded = { ...defaults, ...parsed };
     } else {
-      config = defaults;
+      loaded = defaults;
     }
   } catch (err) {
     // A read-only fallback must never turn an unreadable file into a new config.
     if (forUpdate && err?.code !== 'ENOENT') {
       throw new Error('Cannot read existing configuration; no changes saved.');
     }
-    config = defaults;
+    loaded = defaults;
   }
+
+  // Runtime overrides affect reads and requests, not other fields in a config set.
+  if (forUpdate) return loaded;
+  config = loaded;
 
   if (Object.prototype.hasOwnProperty.call(process.env, 'TRAECN_GATEWAY_HOST')) {
     config.host = process.env.TRAECN_GATEWAY_HOST;

@@ -102,6 +102,41 @@ test('loadConfig uses environment variable for token when set', () => {
   delete process.env.TRAECN_GATEWAY_TOKEN;
 });
 
+test('config set preserves stored fields instead of committing environment overrides', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'traecn-cli-config-'));
+  try {
+    const file = path.join(dir, 'settings.json');
+    const stored = { host: '127.0.0.1', port: 3004, token: 'stored-placeholder', userSetting: 'keep' };
+    fs.writeFileSync(file, JSON.stringify(stored));
+    const clean = { ...process.env, TRAECN_CONFIG_FILE: file };
+    for (const key of ['TRAECN_GATEWAY_HOST', 'TRAECN_HOST', 'TRAECN_GATEWAY_PORT', 'TRAECN_PORT', 'TRAECN_GATEWAY_TOKEN']) {
+      delete clean[key];
+    }
+    const run = (env, ...args) => {
+      const result = spawnSync(process.execPath, [path.join(__dirname, 'traecn-cli.js'), 'config', ...args],
+        { env, encoding: 'utf8', timeout: 10000 });
+      assert.strictEqual(result.status, 0, result.stderr);
+      return result.stdout.trim();
+    };
+    const temporary = { ...clean, TRAECN_GATEWAY_HOST: '127.0.0.12', TRAECN_GATEWAY_PORT: '3999',
+      TRAECN_GATEWAY_TOKEN: 'temporary-placeholder' };
+    assert.strictEqual(run(temporary, 'get', 'port'), '3999');
+    run(temporary, 'set', 'port', '3011');
+    assert.deepStrictEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { ...stored, port: 3011 });
+    assert.strictEqual(run(clean, 'get', 'port'), '3011');
+    assert.strictEqual(run(temporary, 'get', 'port'), '3999');
+
+    const newFile = path.join(dir, 'new-settings.json');
+    run({ ...temporary, TRAECN_CONFIG_FILE: newFile }, 'set', 'host', '127.0.0.2');
+    const initialized = JSON.parse(fs.readFileSync(newFile, 'utf8'));
+    assert.strictEqual(initialized.host, '127.0.0.2');
+    assert.strictEqual(initialized.token, '');
+    assert.strictEqual(initialized.port, require('./lib/cli-config').DEFAULT_PORT);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('apiRequest applies the CLI 60 second timeout to the HTTP client', () => {
   const { TraeCNApiClient } = require('../src/client/traecnapi-client');
   const originalRequest = TraeCNApiClient.prototype._request;
