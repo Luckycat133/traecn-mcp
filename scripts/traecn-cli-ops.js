@@ -403,7 +403,13 @@ async function cmdBatch(args) {
 }
 
 async function cmdLogs(args) {
-  const lines = parseInt(args[0], 10) || 50;
+  const raw = args[0];
+  const lines = raw === undefined ? 50 : Number(raw);
+  if ((raw !== undefined && !/^\d+$/.test(raw)) || !Number.isSafeInteger(lines) || lines <= 0) {
+    console.error(color('red', 'Error: logs line count must be a positive safe integer'));
+    process.exit(1);
+    return;
+  }
 
   try {
     const result = await apiRequest('GET', '/api/queue/status');

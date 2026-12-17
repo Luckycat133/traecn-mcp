@@ -51,3 +51,18 @@ test('logs preserves the limit and server order', async t => {
   assert.deepEqual(errors, []);
   assert.deepEqual(exits, []);
 });
+
+test('logs rejects invalid line counts before reading the queue', async t => {
+  const errors = [], exits = [];
+  t.mock.method(console, 'error', value => errors.push(value));
+  t.mock.method(process, 'exit', code => exits.push(code));
+  const { cmdLogs } = createTraecnCliOps({
+    color: (_color, text) => text,
+    apiRequest: async () => { throw new Error('queue called with invalid arguments'); },
+  });
+  for (const limit of ['-2', '0', '2foo', '1.5', '9007199254740992']) {
+    await cmdLogs([limit]);
+    assert.match(errors.at(-1), /positive safe integer/);
+  }
+  assert.deepEqual(exits, [1, 1, 1, 1, 1]);
+});
