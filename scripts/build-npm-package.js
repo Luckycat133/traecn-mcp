@@ -131,8 +131,20 @@ function buildNpmPackage({
     ], { cwd: packageRoot }))[0];
     if (!publicPack?.filename) throw new Error('npm pack did not report a public artifact');
 
-    fs.rmSync(outPath, { force: true });
-    fs.copyFileSync(path.join(workRoot, publicPack.filename), outPath);
+    // Stage the complete artifact on the destination filesystem. A failed
+    // copy must neither truncate nor remove a previously usable release file.
+    const pending = fs.mkdtempSync(path.join(outDir, '.traecn-npm-package-'));
+    const candidate = path.join(pending, path.basename(outPath));
+    let bytes;
+    let sha256;
+    try {
+      fs.copyFileSync(path.join(workRoot, publicPack.filename), candidate);
+      bytes = fs.statSync(candidate).size;
+      sha256 = sha256File(candidate);
+      fs.renameSync(candidate, outPath);
+    } finally {
+      fs.rmSync(pending, { recursive: true, force: true });
+    }
     return {
       outPath,
       package: {
@@ -143,8 +155,8 @@ function buildNpmPackage({
         public: true,
         os: ['darwin']
       },
-      bytes: fs.statSync(outPath).size,
-      sha256: sha256File(outPath)
+      bytes,
+      sha256
     };
   } finally {
     fs.rmSync(workRoot, { recursive: true, force: true });

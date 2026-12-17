@@ -1,6 +1,10 @@
 'use strict';
 
 const assert = require('assert');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
 const {
   PUBLIC_PACKAGE_NAME,
   PUBLIC_REPOSITORY,
@@ -41,5 +45,54 @@ assert.ok(readme.includes(`Generated from canonical TraeCN MCP ${source.version}
 assert.match(readme, new RegExp('`' + 'a'.repeat(40) + '`'));
 assert.doesNotMatch(readme, /\{\{/);
 assert.doesNotMatch(readme, /Luckycat133\/TRAECNclaw/);
+
+// Real pack/CLI; inject a partial write only at the final destination copy.
+const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'traecn build npm test '));
+try {
+  const outDir = path.join(fixture, 'output dir');
+  fs.mkdirSync(outDir);
+  const filename = `traecnclaw-${source.version}.tgz`;
+  const archive = path.join(outDir, filename);
+  const old = Buffer.from('previous complete package');
+  fs.writeFileSync(archive, old);
+  const hook = path.join(fixture, 'fixture-copy-failure.js');
+  fs.writeFileSync(hook, `
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const copy = fs.copyFileSync;
+    fs.copyFileSync = function (source, dest, ...args) {
+      const file = path.resolve(dest);
+      if (file.startsWith(process.env.FIXTURE_OUTPUT + path.sep) &&
+          path.basename(file) === process.env.FIXTURE_FILENAME) {
+        fs.writeFileSync(file, 'partial new package');
+        throw Object.assign(new Error('fixture: output disk is full'), { code: 'ENOSPC' });
+      }
+      return copy.call(fs, source, dest, ...args);
+    };
+  `);
+  const cli = path.join(__dirname, 'build-npm-package.js');
+  const run = (args = []) => spawnSync(process.execPath, [...args, cli, '--out', outDir], {
+    encoding: 'utf8',
+    env: { ...process.env, npm_config_offline: 'true', npm_config_cache: path.join(fixture, 'npm cache'),
+      FIXTURE_OUTPUT: outDir, FIXTURE_FILENAME: filename },
+  });
+  const failed = run(['--require', hook]);
+  assert.strictEqual(failed.status, 1, failed.stdout || failed.stderr);
+  assert.match(failed.stderr, /fixture: output disk is full/);
+  assert.deepStrictEqual(fs.readFileSync(archive), old, 'copy failure must preserve the previous artifact bytes');
+  assert.deepStrictEqual(fs.readdirSync(outDir), [filename], 'failed build must clean up its partial file');
+
+  const successful = run();
+  assert.strictEqual(successful.status, 0, successful.stderr);
+  assert.match(successful.stdout, /Wrote /);
+  const extract = spawnSync('tar', ['-xOzf', archive, 'package/package.json'], { encoding: 'utf8' });
+  assert.strictEqual(extract.status, 0, extract.stderr);
+  const packaged = JSON.parse(extract.stdout);
+  assert.strictEqual(packaged.name, PUBLIC_PACKAGE_NAME);
+  assert.strictEqual(packaged.version, source.version);
+  assert.deepStrictEqual(fs.readdirSync(outDir), [filename]);
+} finally {
+  fs.rmSync(fixture, { recursive: true, force: true });
+}
 
 console.log('[build-npm-package.test.js] PASS');
