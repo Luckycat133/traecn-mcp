@@ -43,7 +43,12 @@ function renderRegistryMetadata({
 
 function option(argv, name) {
   const index = argv.indexOf(name);
-  return index === -1 ? null : argv[index + 1] || null;
+  if (index === -1) return null;
+  const value = argv[index + 1];
+  if (!value?.trim() || value.startsWith('--')) {
+    throw new Error(`${name} requires a file path (use ./ for names beginning with --)`);
+  }
+  return value;
 }
 
 function main(argv = process.argv.slice(2)) {
