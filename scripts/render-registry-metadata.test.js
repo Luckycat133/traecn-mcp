@@ -57,6 +57,20 @@ try {
     assert.match(result.stderr, /--out requires a file path/);
     assert.strictEqual(fs.readFileSync(output, 'utf8'), 'preserve previous metadata\n');
   }
+  const first = path.join(fixture, 'first.json');
+  fs.writeFileSync(first, 'preserve explicit metadata\n');
+  for (const args of [
+    ['--otu', 'requested.json'],
+    ['--out', 'first.json', '--out', 'requested.json'],
+    ['--out', 'first.json', 'requested.json'],
+  ]) {
+    const result = cli(...args);
+    assert.strictEqual(result.status, 1, result.stdout || result.stderr);
+    assert.match(result.stderr, /expected no arguments or a single --out/);
+    assert.strictEqual(fs.readFileSync(output, 'utf8'), 'preserve previous metadata\n');
+    assert.strictEqual(fs.readFileSync(first, 'utf8'), 'preserve explicit metadata\n');
+    assert.strictEqual(fs.existsSync(path.join(fixture, 'requested.json')), false);
+  }
   const explicit = cli('--out', 'relative/manual.json');
   assert.strictEqual(explicit.status, 0, explicit.stderr);
   assert.deepStrictEqual(JSON.parse(fs.readFileSync(path.join(fixture, 'relative/manual.json'), 'utf8')), JSON.parse(renderRegistryMetadata()));

@@ -52,7 +52,11 @@ function option(argv, name) {
 }
 
 function main(argv = process.argv.slice(2)) {
-  const outputPath = path.resolve(option(argv, '--out') || path.join(REPO_ROOT, 'dist', 'server.json'));
+  const requestedOutput = option(argv, '--out');
+  if (argv.length !== 0 && (argv.length !== 2 || argv[0] !== '--out')) {
+    throw new Error('expected no arguments or a single --out <file path>');
+  }
+  const outputPath = path.resolve( requestedOutput || path.join(REPO_ROOT, 'dist', 'server.json'));
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
   fs.writeFileSync(outputPath, renderRegistryMetadata(), 'utf8');
   console.log(`[render-registry-metadata] Wrote ${outputPath}`);
