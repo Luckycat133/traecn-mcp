@@ -228,6 +228,28 @@ async function cmdConfig(args) {
   process.exit(1);
 }
 
+async function readBatchStatus(batchId) {
+  const response = await apiRequest('GET', `/api/tasks/batch/${encodeURIComponent(batchId)}`);
+  const batch = response.data;
+  if (response.status === 404) {
+    throw new Error(`Batch ${batchId} not found`);
+  }
+  if (response.status !== 200) {
+    throw new Error(batch?.error || `Reading batch status failed (HTTP ${response.status})`);
+  }
+  if (batch?.batchId !== batchId) {
+    throw new Error(`Status not confirmed for batch ${batchId}`);
+  }
+  const counts = [batch.totalCount, batch.completedCount, batch.failedCount];
+  if (!['running', 'completed', 'cancelled'].includes(batch.status) ||
+      !counts.every(count => Number.isSafeInteger(count) && count >= 0) ||
+      batch.completedCount + batch.failedCount > batch.totalCount ||
+      !Array.isArray(batch.tasks)) {
+    throw new Error(`Invalid batch status for ${batchId}`);
+  }
+  return batch;
+}
+
 async function cmdBatch(args) {
   if (args.length === 0) {
     console.error(color('red', 'Error: Batch command required'));
@@ -302,13 +324,13 @@ async function cmdBatch(args) {
 
         while (true) {
           await new Promise(r => setTimeout(r, 1000));
-          const status = await apiRequest('GET', `/api/tasks/batch/${result.data.batchId}`);
-          completed = status.data.completedCount + status.data.failedCount;
+          const status = await readBatchStatus(result.data.batchId);
+          completed = status.completedCount + status.failedCount;
           showProgress(completed, total, 'Progress');
 
-          if (status.data.status === 'completed' || status.data.status === 'cancelled') {
-            console.log(color('green', `\n✓ Batch ${status.data.status}`));
-            console.log(color('dim', `Completed: ${status.data.completedCount}, Failed: ${status.data.failedCount}`));
+          if (status.status === 'completed' || status.status === 'cancelled') {
+            console.log(color('green', `\n✓ Batch ${status.status}`));
+            console.log(color('dim', `Completed: ${status.completedCount}, Failed: ${status.failedCount}`));
             break;
           }
         }
@@ -332,14 +354,7 @@ async function cmdBatch(args) {
     }
 
     try {
-      const result = await apiRequest('GET', `/api/tasks/batch/${batchId}`);
-
-      if (result.status === 404) {
-        console.error(color('red', `Error: Batch ${batchId} not found`));
-        process.exit(1);
-      }
-
-      const batch = result.data;
+      const batch = await readBatchStatus(batchId);
       console.log(`\n${color('bold', `═══ Batch ${batch.batchId} ═══`)}\n`);
       console.log(`  ${color('cyan', 'Status:')}     ${batch.status === 'completed' ? color('green', '● Completed') : batch.status === 'cancelled' ? color('red', '● Cancelled') : color('yellow', '● ' + batch.status)}`);
       console.log(`  ${color('cyan', 'Strategy:')}   ${batch.strategy}`);

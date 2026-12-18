@@ -730,6 +730,70 @@ asyncTest('batch cancel reports success only for a confirmed cancellation', asyn
   }
 });
 
+asyncTest('batch status and submit follow verify gateway status and receipt identity', async () => {
+  const http = require('node:http');
+  const { once } = require('node:events');
+  const batchId = 'batch_123456_abc';
+  const receipt = { batchId, status: 'completed', strategy: 'parallel', totalCount: 1,
+    completedCount: 1, failedCount: 0, tasks: [{ taskId: 'task-fixture', status: 'done' }] };
+  let response;
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    requests.push([req.method, req.url]);
+    req.resume();
+    const reply = req.method === 'POST'
+      ? { code: 202, body: { batchId, status: 'running' } }
+      : response;
+    res.writeHead(reply.code, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(reply.body));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'traecn-batch-fixture-'));
+  const input = path.join(dir, 'tasks.json');
+  fs.writeFileSync(input, JSON.stringify(['fixture only; never dispatched']));
+  const run = (...args) => new Promise(resolve => {
+    execFile(process.execPath, [path.join(__dirname, 'traecn-cli.js'), 'batch', ...args], {
+      env: { ...process.env, TRAECN_GATEWAY_HOST: '127.0.0.1', TRAECN_GATEWAY_PORT: String(server.address().port),
+        TRAECN_GATEWAY_TOKEN: 'fixture-token' },
+      timeout: 4000,
+    }, (error, stdout, stderr) => resolve({ code: error ? error.code : 0, stdout, stderr }));
+  });
+  try {
+    for (const [code, body, diagnostic] of [
+      [503, { ...receipt, error: 'Storage temporarily unavailable' }, /Storage temporarily unavailable/],
+      [404, { error: 'not found' }, /not found/],
+      [200, { ...receipt, batchId: 'other-batch' }, /not confirmed/],
+      [200, { ...receipt, completedCount: -1 }, /Invalid batch status/],
+    ]) {
+      response = { code, body };
+      const result = await run('status', batchId);
+      assert.strictEqual(result.code, 1, JSON.stringify(result));
+      assert.doesNotMatch(result.stdout, /Completed|other-batch/);
+      assert.match(result.stderr, diagnostic);
+    }
+    response = { code: 200, body: receipt };
+    const status = await run('status', batchId);
+    assert.strictEqual(status.code, 0, status.stderr);
+    assert.match(status.stdout, /Completed/);
+
+    response = { code: 503, body: { ...receipt, error: 'Storage temporarily unavailable' } };
+    const follow = await run('submit', input);
+    assert.strictEqual(follow.code, 1, JSON.stringify(follow));
+    assert.match(follow.stdout, new RegExp(batchId)); // durable ID for subsequent status check
+    assert.doesNotMatch(follow.stdout, /Batch completed/);
+    assert.match(follow.stderr, /Storage temporarily unavailable/);
+    assert.deepStrictEqual(requests, [
+      ...Array(5).fill(['GET', `/api/tasks/batch/${batchId}`]),
+      ['POST', '/api/tasks/batch'],
+      ['GET', `/api/tasks/batch/${batchId}`],
+    ]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
 r.pendingAsyncTests().then(() => {
   summary();
   process.exitCode = r.failed > 0 ? 1 : 0;
