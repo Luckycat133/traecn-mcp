@@ -137,6 +137,32 @@ test('config set preserves stored fields instead of committing environment overr
   }
 });
 
+test('config set port rejects malformed input without rewriting stored settings', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'traecn-cli-port-'));
+  try {
+    const file = path.join(dir, 'settings.json');
+    const original = Buffer.from('{ "host":"127.0.0.1","port":3004,"userSetting":"keep" }\n');
+    fs.writeFileSync(file, original);
+    const run = (port) => spawnSync(process.execPath, [path.join(__dirname, 'traecn-cli.js'), 'config', 'set', 'port', port],
+      { env: { ...process.env, TRAECN_CONFIG_FILE: file }, encoding: 'utf8', timeout: 10000 });
+    const invalid = ['3011junk', '3011.25', '0', '65536'];
+    const observed = invalid.map(port => {
+      const result = run(port);
+      const untouched = fs.readFileSync(file).equals(original);
+      fs.writeFileSync(file, original);
+      return [port, result.status, untouched];
+    });
+    assert.deepStrictEqual(observed, invalid.map(port => [port, 1, true]));
+    for (const port of ['3011', '65535']) {
+      const result = run(port);
+      assert.strictEqual(result.status, 0, result.stderr);
+      assert.strictEqual(JSON.parse(fs.readFileSync(file)).port, Number(port));
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('apiRequest applies the CLI 60 second timeout to the HTTP client', () => {
   const { TraeCNApiClient } = require('../src/client/traecnapi-client');
   const originalRequest = TraeCNApiClient.prototype._request;

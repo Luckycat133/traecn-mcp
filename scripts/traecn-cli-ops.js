@@ -204,11 +204,12 @@ async function cmdConfig(args) {
 
     const newConfig = { ...loadConfig({ forUpdate: true }) };
     if (key === 'port') {
-      newConfig.port = parseInt(value, 10);
-      if (isNaN(newConfig.port)) {
-        console.error(color('red', 'Error: Port must be a number'));
+      const port = Number(value);
+      if (!/^[0-9]+$/.test(value) || !Number.isInteger(port) || port < 1 || port > 65535) {
+        console.error(color('red', 'Error: Port must be an integer from 1 to 65535'));
         process.exit(1);
       }
+      newConfig.port = port;
     } else {
       newConfig[key] = value;
     }
