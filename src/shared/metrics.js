@@ -147,6 +147,19 @@ class Histogram {
     };
   }
 
+  // /metrics.json exposes a single summary across all labeled duration series.
+  getAggregate() {
+    const buckets = Object.fromEntries(this.buckets.map(bound => [bound, 0]));
+    let count = 0;
+    let sum = 0;
+    for (const [key, observations] of this.counts) {
+      count += this.totalCounts.get(key);
+      sum += this.sums.get(key);
+      for (const [bound, n] of observations) buckets[bound] += n;
+    }
+    return { count, sum, buckets };
+  }
+
   getPercentile(labels = {}, percentile) {
     const data = this.get(labels);
     if (data.count === 0) return 0;
@@ -170,12 +183,10 @@ class Histogram {
 
     for (const [key, bucketMap] of this.counts) {
       const otherLabels = key === '_total' ? '' : `,${key}`;
-      let lastCount = 0;
       for (const bucket of this.buckets) {
-        lastCount = bucketMap.get(bucket) || 0;
-        lines.push(`${this.name}_bucket{le="${bucket}"${otherLabels}} ${lastCount}`);
+        lines.push(`${this.name}_bucket{le="${bucket}"${otherLabels}} ${bucketMap.get(bucket) || 0}`);
       }
-      lines.push(`${this.name}_bucket{le="+Inf"${otherLabels}} ${lastCount}`);
+      lines.push(`${this.name}_bucket{le="+Inf"${otherLabels}} ${this.totalCounts.get(key)}`);
     }
 
     renderSamples(lines, `${this.name}_sum`, this.sums);
@@ -347,7 +358,7 @@ class MetricsCollector {
   getMetrics() {
     return {
       httpRequests: this.httpRequestsTotal.getAll(),
-      httpDuration: this.httpRequestDuration.get(),
+      httpDuration: this.httpRequestDuration.getAggregate(),
       activeSessions: this.activeSessions.get(),
       activeTasks: this.activeTasks.get(),
       tasksTotal: this.tasksTotal.getAll(),

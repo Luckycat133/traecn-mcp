@@ -209,6 +209,35 @@ function testHistogramPrometheusOutput() {
   console.log('✓ testHistogramPrometheusOutput passed');
 }
 
+function testHttpDurationTotalsAcrossScrapeFormats() {
+  const collector = new MetricsCollector({ prefix: 'test' });
+  try {
+    collector.recordHttpRequest('GET', '/api/status', 200, 10000, 16000);
+    collector.recordHttpRequest('GET', '/api/status', 200, 13000);
+    collector.recordHttpRequest('POST', '/api/delegate', 202, 25);
+
+    const lines = collector.toPrometheus().split('\n');
+    assert.ok(lines.includes('test_http_request_duration_ms_bucket{le="10000",method="GET",path="/api/status"} 1'));
+    assert.ok(lines.includes('test_http_request_duration_ms_bucket{le="+Inf",method="GET",path="/api/status"} 2'));
+    assert.ok(lines.includes('test_http_request_duration_ms_count{method="GET",path="/api/status"} 2'));
+    assert.ok(lines.includes('test_http_request_duration_ms_bucket{le="+Inf",method="POST",path="/api/delegate"} 1'));
+    assert.ok(lines.includes('test_http_request_size_bytes_bucket{le="+Inf"} 1'));
+
+    const durations = JSON.parse(collector.toJson()).httpDuration;
+    assert.strictEqual(durations.count, 3);
+    assert.strictEqual(durations.sum, 23025);
+    assert.strictEqual(durations.buckets[25], 1);
+    assert.strictEqual(durations.buckets[10000], 2);
+    collector.reset();
+    assert.deepStrictEqual(collector.getMetrics().httpDuration, {
+      count: 0, sum: 0, buckets: Object.fromEntries(getHistogramBuckets().map(b => [b, 0]))
+    });
+  } finally {
+    collector.close();
+  }
+  console.log('✓ testHttpDurationTotalsAcrossScrapeFormats passed');
+}
+
 function testMetricsCollectorCreation() {
   const collector = new MetricsCollector({ prefix: 'test' });
   assert.ok(collector.httpRequestsTotal);
@@ -477,6 +506,7 @@ function runAllTests() {
   testHistogramPercentile();
   testHistogramReset();
   testHistogramPrometheusOutput();
+  testHttpDurationTotalsAcrossScrapeFormats();
   testMetricsCollectorCreation();
   testRecordHttpRequest();
   testSetActiveSessions();
