@@ -341,7 +341,10 @@ class MetricsCollector {
 
   setCdpConnection(status) {
     if (!this.enabled) return;
-    this.cdpConnections.set(status === 'connected' ? 1 : 0, { status });
+    const connected = status === 'connected';
+    // A disconnect must clear the same series that a connect raised.
+    this.cdpConnections.set(connected ? 1 : 0, { status: 'connected' });
+    if (!connected) this.cdpConnections.set(0, { status });
   }
 
   setQueueSize(type, size) {

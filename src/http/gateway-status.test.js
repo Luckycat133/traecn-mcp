@@ -74,6 +74,29 @@ const server = http.createServer((req, res) => {
     assert.strictEqual(status.traeAdapter.appVersion, '3.4.25');
     assert.strictEqual(status.traeAdapter.verified, false);
   });
+
+  await r.asyncTest('both metrics endpoints clear the connected count on disconnect and restore it on reconnect', async () => {
+    const metricsServer = http.createServer((req, res) => gateway.handleRequest(req, res));
+    await new Promise(resolve => metricsServer.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${metricsServer.address().port}`;
+    const previous = gateway.client;
+    try {
+      for (const [connected, expected] of [[false, 0], [true, 1], [false, 0], [false, 0], [true, 1]]) {
+        gateway.client = connected ? { isConnected: true } : null;
+        const json = await fetch(`${base}/metrics.json`);
+        assert.strictEqual(json.status, 200);
+        assert.strictEqual((await json.json()).cdpConnections['status="connected"'], expected);
+        const text = await fetch(`${base}/metrics`);
+        assert.strictEqual(text.status, 200);
+        assert.ok((await text.text()).split('\n').includes(
+          `traecn_cdp_connections{status="connected"} ${expected}`
+        ));
+      }
+    } finally {
+      gateway.client = previous;
+      await new Promise(resolve => metricsServer.close(resolve));
+    }
+  });
 })().catch(error => {
   console.error(error);
   process.exitCode = 1;
