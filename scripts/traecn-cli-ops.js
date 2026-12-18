@@ -386,8 +386,15 @@ async function cmdBatch(args) {
       }
 
       if (result.status === 400) {
-        console.error(color('yellow', `Warning: ${result.data.error}`));
+        console.error(color('yellow', `Warning: ${result.data?.error || 'Batch cannot be cancelled'}`));
         process.exit(1);
+      }
+
+      if (result.status !== 200) {
+        throw new Error(result.data?.error || `Batch cancellation failed (HTTP ${result.status})`);
+      }
+      if (result.data?.batchId !== batchId || result.data?.status !== 'cancelled') {
+        throw new Error(`Cancellation not confirmed for batch ${batchId}`);
       }
 
       console.log(color('green', `✓ Batch ${batchId} cancelled`));

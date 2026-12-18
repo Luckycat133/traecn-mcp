@@ -4,7 +4,7 @@ const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const { spawnSync } = require('child_process');
+const { execFile, spawnSync } = require('child_process');
 
 const TEST_CONFIG_FILE = path.join(os.tmpdir(), `traecn-cli-test-${process.pid}.json`);
 process.env.TRAECN_CONFIG_FILE = TEST_CONFIG_FILE;
@@ -687,5 +687,50 @@ test('taskId format includes batchId prefix', () => {
   assert.ok(taskId.endsWith('_0'));
 });
 
-summary();
-process.exit(r.failed > 0 ? 1 : 0);
+asyncTest('batch cancel reports success only for a confirmed cancellation', async () => {
+  const http = require('node:http');
+  const { once } = require('node:events');
+  const batchId = 'batch_123456_abc';
+  let response;
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    requests.push([req.method, req.url]);
+    res.writeHead(response.code, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(response.body));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const run = () => new Promise(resolve => {
+    execFile(process.execPath, [path.join(__dirname, 'traecn-cli.js'), 'batch', 'cancel', batchId], {
+      env: { ...process.env, TRAECN_GATEWAY_HOST: '127.0.0.1', TRAECN_GATEWAY_PORT: String(server.address().port),
+        TRAECN_GATEWAY_TOKEN: 'fixture-token' },
+      timeout: 5000,
+    }, (error, stdout, stderr) => resolve({ code: error ? error.code : 0, stdout, stderr }));
+  });
+  try {
+    const cases = [
+      { code: 503, body: { error: 'Task storage unavailable' } },
+      { code: 429, body: { error: 'Rate limited' } },
+      { code: 200, body: { batchId, status: 'running' } },
+      { code: 200, body: { batchId: 'another-batch', status: 'cancelled' } },
+    ];
+    for (response of cases) {
+      const result = await run();
+      assert.strictEqual(result.code, 1, JSON.stringify(result));
+      assert.doesNotMatch(result.stdout, /cancelled/);
+      assert.match(result.stderr, response.code === 200 ? /not confirmed/ : new RegExp(response.body.error));
+    }
+    response = { code: 200, body: { batchId, status: 'cancelled' } };
+    const result = await run();
+    assert.strictEqual(result.code, 0, result.stderr);
+    assert.match(result.stdout, new RegExp(`Batch ${batchId} cancelled`));
+    assert.deepStrictEqual(requests, Array(5).fill(['DELETE', `/api/tasks/batch/${batchId}`]));
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+r.pendingAsyncTests().then(() => {
+  summary();
+  process.exitCode = r.failed > 0 ? 1 : 0;
+});
