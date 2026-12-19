@@ -3,8 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
-const { DEFAULT_TASK_POLL_MS, isTerminalTaskStatus } = require('../src/client/command-set');
-const { TraeCNApiClient } = require('../src/client/traecnapi-client');
+const { TraeCNApiClient, DEFAULT_TASK_POLL_MS, isTerminalTaskStatus } = require('../src/client/traecnapi-client');
 
 function createTraecnCliWait(deps) {
   const { color, loadConfig, apiRequest, hasCompletionChecks } = deps;
@@ -139,7 +138,7 @@ function buildDetachedWaitCommand(options, cwd = process.cwd()) {
   const stderrFile = path.resolve(options.stderrFile || defaultWaitOutputPath(logFile, 'wait.stderr') || `wait-${safeTaskName}.stderr`);
   const args = [
     process.execPath,
-    __filename,
+    path.join(__dirname, 'traecn-cli.js'),
     'wait',
     options.taskId,
     '--poll-ms',

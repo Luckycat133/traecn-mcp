@@ -554,6 +554,47 @@ test('buildDetachedWaitCommand creates non-recursive screen command', () => {
   assert.ok(!shellCommand.includes('--detach'));
 });
 
+asyncTest('detached wait runs the public CLI and writes real final and log records', async () => {
+  const { buildDetachedWaitCommand, parseWaitArgs } = require('./traecn-cli');
+  const { once } = require('node:events');
+  const run = require('node:util').promisify(execFile);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "traecn wait's "));
+  const taskId = 'fixture-detached-wait';
+  const seen = [];
+  const server = require('node:http').createServer((req, res) => {
+    seen.push([req.method, req.url]);
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ taskId, status: 'awaiting_review' }));
+  });
+  try {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const env = { ...process.env, TRAECN_GATEWAY_HOST: '127.0.0.1',
+      TRAECN_GATEWAY_PORT: String(server.address().port), TRAECN_GATEWAY_TOKEN: 'fixture' };
+    const options = parseWaitArgs([taskId, '--detach', '--log', path.join(dir, 'evidence.jsonl')]);
+    const command = buildDetachedWaitCommand(options, dir);
+    // Exercise the worker that screen would start, without starting a background session.
+    await run('/bin/sh', ['-c', command.screenArgs[4]], { env, timeout: 4000 });
+    assert.deepStrictEqual(seen, [['GET', '/api/task/' + taskId]]);
+    const final = JSON.parse(fs.readFileSync(command.finalFile, 'utf8'));
+    assert.strictEqual(final.taskId, taskId);
+    assert.strictEqual(final.status, 'awaiting_review');
+    assert.strictEqual(final.wait.pollMs, options.pollMs);
+    assert.strictEqual(final.wait.pollMs, require('../src/client/traecnapi-client').DEFAULT_TASK_POLL_MS);
+    const event = JSON.parse(fs.readFileSync(command.logFile, 'utf8'));
+    assert.strictEqual(event.taskId, taskId);
+    assert.strictEqual(event.status, final.status);
+    assert.strictEqual(fs.readFileSync(command.stderrFile, 'utf8'), '');
+
+    const foreground = await run(process.execPath, [path.join(__dirname, 'traecn-cli.js'), 'wait', taskId], { env, timeout: 4000 });
+    assert.ok(foreground.stdout.includes('ended at status: awaiting_review'));
+    assert.deepStrictEqual(seen, Array(2).fill(['GET', '/api/task/' + taskId]));
+  } finally {
+    if (server.listening) await new Promise(resolve => server.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('acquireCleanupWatchLock creates and releases a cleanup watcher lock', () => {
   clearModuleCache();
   const { acquireCleanupWatchLock, readCleanupWatchLock } = require('./traecn-cli');
