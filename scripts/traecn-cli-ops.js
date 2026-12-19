@@ -326,11 +326,24 @@ async function cmdBatch(args) {
         while (true) {
           await new Promise(r => setTimeout(r, 1000));
           const status = await readBatchStatus(result.data.batchId);
+          if (status.totalCount !== total) {
+            throw new Error(`Batch task count mismatch: submitted ${total}, received ${status.totalCount}`);
+          }
           completed = status.completedCount + status.failedCount;
           showProgress(completed, total, 'Progress');
 
           if (status.status === 'completed' || status.status === 'cancelled') {
-            console.log(color('green', `\n✓ Batch ${status.status}`));
+            // "completed" means all tasks settled, not that all of them succeeded.
+            if (status.status === 'cancelled' || status.failedCount > 0 || (status.cancelledCount ?? 0) > 0) {
+              console.error(color('red', `Batch ${status.batchId} ${status.status}: ${status.completedCount}/${total} completed, ${status.failedCount} failed, ${status.cancelledCount ?? 0} cancelled`));
+              process.exitCode = 1;
+              return;
+            }
+            if (status.completedCount !== total || status.tasks.length !== total ||
+                status.tasks.some(task => task?.status !== 'done')) {
+              throw new Error(`Batch ${status.batchId} terminal receipt mismatch; not all ${total} tasks are confirmed done`);
+            }
+            console.log(color('green', '\n✓ Batch completed'));
             console.log(color('dim', `Completed: ${status.completedCount}, Failed: ${status.failedCount}`));
             break;
           }

@@ -811,6 +811,31 @@ asyncTest('batch status and submit follow verify gateway status and receipt iden
       ['POST', '/api/tasks/batch'],
       ['GET', `/api/tasks/batch/${batchId}`],
     ]);
+
+    // Transport acceptance is not successful execution of this submitted batch.
+    for (const [terminal, code] of [
+      [{ ...receipt, completedCount: 0, failedCount: 1, tasks: [{ taskId: 'task-fixture', status: 'error' }] }, 1],
+      [{ ...receipt, status: 'cancelled', completedCount: 0, cancelledCount: 1, tasks: [{ taskId: 'task-fixture', status: 'cancelled' }] }, 1],
+      [{ ...receipt, completedCount: 0, cancelledCount: 1, tasks: [{ taskId: 'task-fixture', status: 'cancelled' }] }, 1],
+      [{ ...receipt, totalCount: 0, completedCount: 0, tasks: [] }, 1],
+      [{ ...receipt, tasks: [{ taskId: 'task-fixture', status: 'error' }] }, 1],
+      [{ ...receipt, totalCount: 2, completedCount: 1, failedCount: 1, tasks: [
+        ...receipt.tasks, { taskId: 'second', status: 'queue_timeout' },
+      ] }, 1],
+      [receipt, 0],
+    ]) {
+      response = { code: 200, body: terminal };
+      fs.writeFileSync(input, JSON.stringify(terminal.totalCount === 2 ? ['one', 'two'] : ['one']));
+      const submit = await run('submit', input);
+      assert.strictEqual(submit.code, code, JSON.stringify(submit));
+      assert.match(submit.stdout, new RegExp(batchId));
+      if (code) {
+        assert.doesNotMatch(submit.stdout, /✓ Batch (?:completed|cancelled)/);
+        assert.match(submit.stderr, /cancelled|failed|mismatch/i);
+      } else {
+        assert.match(submit.stdout, /✓ Batch completed/);
+      }
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
     await new Promise(resolve => server.close(resolve));
