@@ -15,6 +15,7 @@ const { runtimeDefault } = require('../config/runtime-schema');
 const DEFAULT_DISCOVERY_PORTS = ['9222', '9223', '9224', '9225', '9226', '9230', '9333', '9334'];
 
 const CDP_REQUEST_TIMEOUT_MS = 5000;
+const MAX_CDP_RESPONSE_BYTES = 4 * 1024 * 1024;
 
 function classifyWorkspaceTarget(target = {}) {
   const url = String(target.url || '').split(/[?#]/, 1)[0].toLowerCase();
@@ -143,11 +144,24 @@ async function fetchCDPTargetsHTTP(host, port) {
         reject(new Error(`CDP /json/list returned HTTP ${res.statusCode}`));
         return;
       }
-      let data = '';
-      res.on('data', chunk => data += chunk);
+      const chunks = [];
+      let totalBytes = 0;
+      let aborted = false;
+      res.on('data', chunk => {
+        if (aborted) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        totalBytes += buf.length;
+        if (totalBytes > MAX_CDP_RESPONSE_BYTES) {
+          aborted = true;
+          req.destroy(new Error('CDP /json/list response exceeds maximum size'));
+          return;
+        }
+        chunks.push(buf);
+      });
       res.on('end', () => {
+        if (aborted) return;
         try {
-          resolve(JSON.parse(data));
+          resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
         } catch (err) {
           reject(new Error(`Failed to parse CDP targets: ${err.message}`));
         }
@@ -213,11 +227,24 @@ async function fetchCDPVersionHTTP(host, port) {
         reject(new Error(`CDP /json/version returned HTTP ${res.statusCode}`));
         return;
       }
-      let data = '';
-      res.on('data', chunk => data += chunk);
+      const chunks = [];
+      let totalBytes = 0;
+      let aborted = false;
+      res.on('data', chunk => {
+        if (aborted) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        totalBytes += buf.length;
+        if (totalBytes > MAX_CDP_RESPONSE_BYTES) {
+          aborted = true;
+          req.destroy(new Error('CDP /json/version response exceeds maximum size'));
+          return;
+        }
+        chunks.push(buf);
+      });
       res.on('end', () => {
+        if (aborted) return;
         try {
-          resolve(JSON.parse(data));
+          resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
         } catch (err) {
           reject(new Error(`Failed to parse CDP version: ${err.message}`));
         }

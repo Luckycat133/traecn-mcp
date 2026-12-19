@@ -134,6 +134,30 @@ test('TraeCNApiClient constructor accepts custom options', () => {
     }
   });
 
+  await asyncTest('HTTP response byte accounting uses UTF-8 byte length for string chunks', async () => {
+    const { EventEmitter } = require('events');
+    const origRequest = http.request;
+    http.request = (_opts, onRes) => {
+      const req = new EventEmitter();
+      req.write = () => {};
+      req.destroy = (err) => { if (err) req.emit('error', err); };
+      req.end = () => {
+        const res = new EventEmitter();
+        res.statusCode = 200;
+        onRes(res);
+        // 400k CJK chars has .length < 1 MiB, but 1.2 MB UTF-8 bytes > 1 MiB cap.
+        res.emit('data', JSON.stringify({ text: '中'.repeat(400000) }));
+      };
+      return req;
+    };
+    try {
+      const client = new TraeCNApiClient({ port: 8788, timeout: 1000 });
+      await assert.rejects(client.getStatus(), /Response body too large/);
+    } finally {
+      http.request = origRequest;
+    }
+  });
+
   await asyncTest('HTTP responses reject a premature connection close', async () => {
     const port = await createMockServer((_req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': 100 });
@@ -828,6 +852,19 @@ test('TraeCNApiClient constructor accepts custom options', () => {
     const client = new TraeCNApiClient({ port, timeout: 3000 });
     const result = await client.healthCheck();
     assert.strictEqual(result, true);
+    server.close();
+  });
+
+  await asyncTest('getTaskStatus and getBatchStatus encode traversal segments', async () => {
+    const port = await createMockServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, url: req.url }));
+    });
+    const client = new TraeCNApiClient({ port, timeout: 3000 });
+    await client.getTaskStatus('../config');
+    assert.strictEqual(lastRequest.url, '/api/task/..%2Fconfig');
+    await client.getBatchStatus('../admin');
+    assert.strictEqual(lastRequest.url, '/api/tasks/batch/..%2Fadmin');
     server.close();
   });
 

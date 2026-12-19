@@ -107,6 +107,74 @@ test('stdio decoder recovers from an invalid Content-Length header without losin
   assert.deepStrictEqual(frames[2].message, { id: 2 });
 });
 
+test('stdio decoder rejects oversized Content-Length and newline frames without buffering unbounded memory', () => {
+  const decoder = new McpStdioDecoder(64);
+  const oversizedCl = `Content-Length: 200\r\n\r\n${'x'.repeat(200)}`;
+  const valid = encodeMessage({ id: 9, text: '安全' }, 'content-length');
+  const frames = decoder.push(oversizedCl + valid);
+  assert.strictEqual(frames.length, 2);
+  assert.ok(frames[0].error instanceof RangeError);
+  assert.deepStrictEqual(frames[1], { framing: 'content-length', message: { id: 9, text: '安全' } });
+
+  const lineDecoder = new McpStdioDecoder(32);
+  const lineFrames = lineDecoder.push(`${'a'.repeat(100)}\n{"id":10}\n`);
+  assert.strictEqual(lineFrames.length, 2);
+  assert.ok(lineFrames[0].error instanceof RangeError);
+  assert.deepStrictEqual(lineFrames[1].message, { id: 10 });
+});
+
+test('stdio decoder drains oversized Content-Length across 3 chunks and resyncs', () => {
+  const decoder = new McpStdioDecoder(64);
+  const bodyLength = 200;
+  const valid = encodeMessage({ id: 11, text: '恢复' }, 'content-length');
+  const chunk1 = `Content-Length: ${bodyLength}\r\n\r\n${'x'.repeat(50)}`;
+  const chunk2 = 'y'.repeat(100);
+  const chunk3 = `${'z'.repeat(50)}${valid}`;
+
+  const frames1 = decoder.push(chunk1);
+  assert.strictEqual(frames1.length, 1);
+  assert.ok(frames1[0].error instanceof RangeError);
+  assert.strictEqual(decoder.skipBytesRemaining, 150);
+
+  const frames2 = decoder.push(chunk2);
+  assert.deepStrictEqual(frames2, []);
+  assert.strictEqual(decoder.skipBytesRemaining, 50);
+
+  const frames3 = decoder.push(chunk3);
+  assert.strictEqual(frames3.length, 1);
+  assert.deepStrictEqual(frames3[0], { framing: 'content-length', message: { id: 11, text: '恢复' } });
+  assert.strictEqual(decoder.skipBytesRemaining, 0);
+});
+
+test('stdio decoder skips oversized newline frames across chunks and resyncs', () => {
+  const decoder = new McpStdioDecoder(32);
+  const frames1 = decoder.push('a'.repeat(40));
+  assert.strictEqual(frames1.length, 1);
+  assert.ok(frames1[0].error instanceof RangeError);
+  assert.strictEqual(decoder.skipUntilNewline, true);
+
+  const frames2 = decoder.push('b'.repeat(40));
+  assert.deepStrictEqual(frames2, []);
+  assert.strictEqual(decoder.skipUntilNewline, true);
+
+  const frames3 = decoder.push('c'.repeat(20) + '\n{"id":12}\n');
+  assert.strictEqual(frames3.length, 1);
+  assert.deepStrictEqual(frames3[0], { framing: 'newline', message: { id: 12 } });
+  assert.strictEqual(decoder.skipUntilNewline, false);
+});
+
+test('stdio decoder preserves multi-byte UTF-8 split across Buffer chunks', () => {
+  const decoder = new McpStdioDecoder();
+  const msg = { jsonrpc: '2.0', id: 3, method: 'ping', params: { text: '你好世界🚀' } };
+  const encoded = Buffer.from(encodeMessage(msg));
+  const splitIdx = encoded.indexOf(Buffer.from('你')) + 1;
+  assert.deepStrictEqual(decoder.push(encoded.subarray(0, splitIdx)), []);
+  assert.deepStrictEqual(decoder.push(encoded.subarray(splitIdx)), [{
+    framing: 'newline',
+    message: msg
+  }]);
+});
+
 test('stdio rejects invalid request ids before dispatch', () => {
   for (const id of [null, true, {}, [], 1.5]) {
     assert.throws(() => assertJsonRpcRequest({ jsonrpc: '2.0', id, method: 'ping' }),

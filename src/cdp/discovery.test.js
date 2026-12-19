@@ -186,6 +186,30 @@ test('fetchCDPTargets rejects on connection failure', async () => {
   }
 });
 
+asyncTest('fetchCDPTargets and fetchCDPVersion preserve split multi-byte UTF-8 chunks', async () => {
+  const targetsPayload = [{ id: 't1', type: 'page', title: '中文工作区 🚀', url: 'vscode-file://workbench.html' }];
+  const versionPayload = { Browser: 'TraeCN/1.0', 'User-Agent': '中文代理' };
+  const targetBytes = Buffer.from(JSON.stringify(targetsPayload));
+  const versionBytes = Buffer.from(JSON.stringify(versionPayload));
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    const bytes = req.url === '/json/version' ? versionBytes : targetBytes;
+    const split = Math.floor(bytes.length / 2) + 1;
+    res.write(bytes.subarray(0, split));
+    setTimeout(() => res.end(bytes.subarray(split)), 10);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const port = server.address().port;
+    const targets = await fetchCDPTargets('127.0.0.1', port);
+    const version = await fetchCDPVersion('127.0.0.1', port);
+    assert.deepStrictEqual(targets, targetsPayload);
+    assert.deepStrictEqual(version, versionPayload);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
 test('fetchCDPVersion rejects on connection failure', async () => {
   try {
     await fetchCDPVersion('127.0.0.1', 1);

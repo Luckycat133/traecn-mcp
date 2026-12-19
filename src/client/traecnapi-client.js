@@ -91,12 +91,13 @@ class TraeCNApiClient {
         const decoder = new StringDecoder('utf8');
         res.on('error', reject);
         res.on('data', chunk => {
-          responseBytes += chunk.length;
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+          responseBytes += buf.length;
           if (responseBytes > MAX_RESPONSE_BYTES) {
             req.destroy(new Error('Response body too large'));
             return;
           }
-          responseBody += decoder.write(chunk);
+          responseBody += decoder.write(buf);
         });
         res.on('end', () => {
           responseBody += decoder.end();
