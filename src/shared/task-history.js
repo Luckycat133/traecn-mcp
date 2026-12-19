@@ -96,8 +96,8 @@ class TaskHistoryStore extends SnapshotStore {
 
     const temp = this._loadCandidate(tempPath, 'temp');
     if (temp) {
+      this._recoveryTempPath = tempPath;
       this._applyDocument(temp.document);
-      this._removeIfExists(tempPath);
       this._removeIfExists(`${backupPath}.tmp`);
       this._rewriteRecoveredSnapshot('temp');
       return;
