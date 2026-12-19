@@ -36,7 +36,7 @@ function write(relative, contents, mode) {
 
 try {
   for (const dir of ['bin', 'scripts/lib', 'dist', '.release']) mkdirSync(path.join(fixture, dir), { recursive: true });
-  for (const file of ['verify-release.js', 'build-npm-package.js', 'package-security.js', 'lib/file-checksum.js']) {
+  for (const file of ['verify-release.js', 'build-npm-package.js', 'package-doc-links.js', 'package-security.js', 'lib/file-checksum.js']) {
     cpSync(path.join(__dirname, file), path.join(fixture, 'scripts', file));
   }
   write('package.json', JSON.stringify({ version: '0.7.1' }));

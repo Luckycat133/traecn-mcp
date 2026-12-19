@@ -1,8 +1,12 @@
 name: Verify
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   push:
-    branches: [main, 'chore/refactor-traecn-main-*']
+    branches: [main, 'chore/refactor-traecn-main-*', 'refactor/*']
   pull_request:
   workflow_dispatch:
 
