@@ -121,30 +121,40 @@ async function cmdModels() {
         const status = Number.isInteger(response?.status) ? ` (HTTP ${response.status})` : '';
         throw new Error(`Model ${source} request failed${status}`);
       }
+      if (!response.data || typeof response.data !== 'object' || Array.isArray(response.data)) {
+        throw new Error(`Invalid model ${source} response`);
+      }
     }
 
-    console.log(`\n${color('bold', '═══ Available Models ═══')}\n`);
+    const { options, items, data } = settings.data;
+    const currentModel = typeof readiness.data.currentModel === 'string'
+      ? readiness.data.currentModel.trim() : '';
+    const entries = (Array.isArray(options) ? options : [options]).flatMap(model => {
+      if (typeof model === 'string' && model.trim()) return [{ id: model.trim(), name: model.trim() }];
+      if (!model || typeof model !== 'object' || Array.isArray(model)) return [];
+      const id = typeof model.id === 'string' ? model.id.trim() : '';
+      const name = typeof model.name === 'string' ? model.name.trim() : '';
+      return id || name ? [{ id, name }] : [];
+    });
 
-    if (settings.data.options) {
-      const models = Array.isArray(settings.data.options)
-        ? settings.data.options
-        : [settings.data.options];
-
-      models.forEach((model, _index) => {
-        const isActive = readiness.data.currentModel === model ||
-                        (typeof model === 'object' && readiness.data.currentModel === model.id);
-        const marker = isActive ? color('green', ' ● ') : '   ';
-        const name = typeof model === 'string' ? model : model.name || model.id || JSON.stringify(model);
-        console.log(`  ${marker} ${name}`);
-      });
-    } else if (settings.data.data) {
+    const heading = entries.length ? 'Available Models' : 'TraeCN Model Status';
+    console.log(`\n${color('bold', '═══ ' + heading + ' ═══')}\n`);
+    if (entries.length) {
+      for (const { id, name } of entries) {
+        const marker = currentModel && (currentModel === id || currentModel === name)
+          ? color('green', ' ● ') : '   ';
+        console.log(`  ${marker} ${name || id}`);
+      }
+    } else if ((Array.isArray(items) && items.length) || data) {
+      // The current endpoint returns a settings snapshot (items/raw), not a
+      // catalog. Do not claim settings labels or control values are models.
       console.log(color('dim', '  Model settings available, check UI for options'));
     } else {
       console.log(color('dim', '  No model information available'));
     }
 
-    if (readiness.data.currentModel) {
-      console.log(`\n  ${color('cyan', 'Current Model:')} ${color('white', readiness.data.currentModel)}`);
+    if (currentModel) {
+      console.log(`\n  ${color('cyan', 'Current Model:')} ${color('white', currentModel)}`);
     }
 
     console.log('');
