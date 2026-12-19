@@ -9,6 +9,23 @@ const { sanitizeLog } = require('./utils');
 const { runtimeDefault } = require('../config/runtime-schema');
 
 const LOG_LEVELS = ['error', 'warn', 'info', 'debug', 'trace'];
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function sanitizeUntrustedObject(value, depth = 0) {
+  if (value === null || typeof value !== 'object') return value;
+  if (depth > 20) return {};
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeUntrustedObject(item, depth + 1));
+  }
+  const clean = {};
+  for (const key of Object.getOwnPropertyNames(value)) {
+    if (FORBIDDEN_KEYS.has(key)) continue;
+    const prop = Object.getOwnPropertyDescriptor(value, key);
+    if (!prop || !Object.prototype.propertyIsEnumerable.call(value, key)) continue;
+    clean[key] = sanitizeUntrustedObject(prop.value, depth + 1);
+  }
+  return clean;
+}
 
 const CONFIG_SCHEMA = {
   logLevel: {
@@ -371,13 +388,15 @@ class ConfigManager extends EventEmitter {
 
   _mergeConfig(newConfig, recordHistory = true) {
     const previousConfig = this._deepClone(this._config);
+    const safeConfig = sanitizeUntrustedObject(newConfig) || {};
 
     for (const key of Object.keys(CONFIG_SCHEMA)) {
-      if (newConfig[key] !== undefined) {
-        if (typeof newConfig[key] === 'object' && newConfig[key] !== null && !Array.isArray(newConfig[key])) {
-          this._config[key] = { ...this._config[key], ...newConfig[key] };
+      if (FORBIDDEN_KEYS.has(key)) continue;
+      if (safeConfig[key] !== undefined) {
+        if (typeof safeConfig[key] === 'object' && safeConfig[key] !== null && !Array.isArray(safeConfig[key])) {
+          this._config[key] = sanitizeUntrustedObject({ ...this._config[key], ...safeConfig[key] });
         } else {
-          this._config[key] = newConfig[key];
+          this._config[key] = safeConfig[key];
         }
       }
     }
@@ -670,15 +689,17 @@ class ConfigManager extends EventEmitter {
 
   update(updates, source = 'api') {
     const previousConfig = this._deepClone(this._config);
+    const safeUpdates = sanitizeUntrustedObject(updates) || {};
 
-    this.validate(updates);
+    this.validate(safeUpdates);
 
     const changes = {};
-    for (const [key, value] of Object.entries(updates)) {
+    for (const [key, value] of Object.entries(safeUpdates)) {
+      if (FORBIDDEN_KEYS.has(key)) continue;
       if (JSON.stringify(this._config[key]) !== JSON.stringify(value)) {
         changes[key] = { previous: this._config[key], next: value };
         if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
-          this._config[key] = { ...this._config[key], ...value };
+          this._config[key] = sanitizeUntrustedObject({ ...this._config[key], ...value });
         } else {
           this._config[key] = value;
         }

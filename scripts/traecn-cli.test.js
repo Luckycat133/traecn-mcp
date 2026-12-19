@@ -260,6 +260,89 @@ test('saveConfig returns boolean result', () => {
   assert.strictEqual(typeof result, 'boolean');
 });
 
+test('saveConfig writes mode 0600 atomically and rejects symlink targets', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'traecn-cli-atomic-'));
+  try {
+    const configPath = path.join(dir, 'config.json');
+    const targetPath = path.join(dir, 'outside-target.json');
+    fs.writeFileSync(targetPath, '{"token":"untouched"}', 'utf8');
+
+    const writeResult = spawnSync(process.execPath, ['-e', `
+      const assert = require('assert');
+      const fs = require('fs');
+      const { saveConfig } = require('./scripts/traecn-cli');
+      const ok = saveConfig({ host: '127.0.0.1', port: 8788, token: 'secret-token' });
+      assert.strictEqual(ok, true);
+      const stat = fs.statSync(process.env.TRAECN_CONFIG_FILE);
+      assert.strictEqual(stat.mode & 0o777, 0o600);
+      assert.strictEqual(JSON.parse(fs.readFileSync(process.env.TRAECN_CONFIG_FILE, 'utf8')).token, 'secret-token');
+    `], {
+      cwd: path.resolve(__dirname, '..'),
+      encoding: 'utf8',
+      env: { ...process.env, TRAECN_CONFIG_FILE: configPath }
+    });
+    assert.strictEqual(writeResult.status, 0, writeResult.stderr || writeResult.stdout);
+
+    fs.unlinkSync(configPath);
+    fs.symlinkSync(targetPath, configPath);
+
+    const symlinkResult = spawnSync(process.execPath, ['-e', `
+      const assert = require('assert');
+      const { saveConfig } = require('./scripts/traecn-cli');
+      assert.strictEqual(saveConfig({ host: '127.0.0.1', port: 8788, token: 'overwrite' }), false);
+    `], {
+      cwd: path.resolve(__dirname, '..'),
+      encoding: 'utf8',
+      env: { ...process.env, TRAECN_CONFIG_FILE: configPath }
+    });
+    assert.strictEqual(symlinkResult.status, 0, symlinkResult.stderr || symlinkResult.stdout);
+    assert.strictEqual(JSON.parse(fs.readFileSync(targetPath, 'utf8')).token, 'untouched');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('loadConfig ignores invalid ports, strips prototype keys, and preserves cause on forUpdate failure', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'traecn-cli-hardening-'));
+  try {
+    const configPath = path.join(dir, 'config.json');
+    fs.writeFileSync(configPath, '{"host":"127.0.0.1","port":8788,"__proto__":{"polluted":true},"constructor":{"bad":1},"prototype":{"bad":2}}', 'utf8');
+
+    const checkResult = spawnSync(process.execPath, ['-e', `
+      const assert = require('assert');
+      const fs = require('fs');
+      const { loadConfig } = require('./scripts/traecn-cli');
+      const cfg = loadConfig();
+      assert.strictEqual(cfg.port, 8788);
+      assert.strictEqual(({}).polluted, undefined);
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(cfg, '__proto__'), false);
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(cfg, 'constructor'), false);
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(cfg, 'prototype'), false);
+
+      fs.writeFileSync(process.env.TRAECN_CONFIG_FILE, '{not-valid-json', 'utf8');
+      let caught = null;
+      try {
+        loadConfig({ forUpdate: true });
+      } catch (err) {
+        caught = err;
+      }
+      assert.ok(caught instanceof Error);
+      assert.ok(caught.cause instanceof SyntaxError);
+    `], {
+      cwd: path.resolve(__dirname, '..'),
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        TRAECN_CONFIG_FILE: configPath,
+        TRAECN_GATEWAY_PORT: 'not-a-port'
+      }
+    });
+    assert.strictEqual(checkResult.status, 0, checkResult.stderr || checkResult.stdout);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('batch tasks JSON format validation - array format', () => {
   const validBatch = [
     { task: 'Task 1' },

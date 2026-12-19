@@ -4,6 +4,7 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const crypto = require('crypto');
 const { spawnSync } = require('child_process');
 const {
   TraeCNApiClient,
@@ -55,6 +56,33 @@ function readStringOption(args, name, fallback = null) {
   return value && !value.startsWith('-') ? value : fallback;
 }
 
+function isSafeConfigKey(key) {
+  return key !== '__proto__' && key !== 'constructor' && key !== 'prototype';
+}
+
+function mergeSafeConfig(defaults, parsed) {
+  const merged = { ...defaults };
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return merged;
+  }
+  for (const key of Object.keys(parsed)) {
+    if (!isSafeConfigKey(key)) continue;
+    merged[key] = parsed[key];
+  }
+  return merged;
+}
+
+function parseGatewayPort(raw) {
+  if (raw === undefined || raw === null) return null;
+  const trimmed = String(raw).trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsedPort = Number(trimmed);
+  if (Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535) {
+    return parsedPort;
+  }
+  return null;
+}
+
 function loadConfig(options = {}) {
   const forUpdate = options?.forUpdate === true;
   if (config && !forUpdate) return config;
@@ -75,14 +103,14 @@ function loadConfig(options = {}) {
       if (forUpdate && (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))) {
         throw new TypeError('Expected a configuration object');
       }
-      loaded = { ...defaults, ...parsed };
+      loaded = mergeSafeConfig(defaults, parsed);
     } else {
       loaded = defaults;
     }
   } catch (err) {
     // A read-only fallback must never turn an unreadable file into a new config.
     if (forUpdate && err?.code !== 'ENOENT') {
-      throw new Error('Cannot read existing configuration; no changes saved.');
+      throw new Error('Cannot read existing configuration; no changes saved.', { cause: err });
     }
     loaded = defaults;
   }
@@ -97,9 +125,11 @@ function loadConfig(options = {}) {
     config.host = process.env.TRAECN_HOST;
   }
   if (Object.prototype.hasOwnProperty.call(process.env, 'TRAECN_GATEWAY_PORT')) {
-    config.port = parseInt(process.env.TRAECN_GATEWAY_PORT, 10);
+    const validPort = parseGatewayPort(process.env.TRAECN_GATEWAY_PORT);
+    if (validPort !== null) config.port = validPort;
   } else if (Object.prototype.hasOwnProperty.call(process.env, 'TRAECN_PORT')) {
-    config.port = parseInt(process.env.TRAECN_PORT, 10);
+    const validPort = parseGatewayPort(process.env.TRAECN_PORT);
+    if (validPort !== null) config.port = validPort;
   }
   if (Object.prototype.hasOwnProperty.call(process.env, 'TRAECN_GATEWAY_TOKEN')) config.token = process.env.TRAECN_GATEWAY_TOKEN;
 
@@ -107,10 +137,37 @@ function loadConfig(options = {}) {
 }
 
 function saveConfig(newConfig) {
+  let tmpPath = null;
   try {
-    fs.writeFileSync(CONFIG_FILE, JSON.stringify(newConfig, null, 2));
+    try {
+      const existingStat = fs.lstatSync(CONFIG_FILE);
+      if (existingStat.isSymbolicLink()) {
+        return false;
+      }
+    } catch (statErr) {
+      if (statErr?.code !== 'ENOENT') {
+        return false;
+      }
+    }
+
+    const dir = path.dirname(CONFIG_FILE);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const suffix = `${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
+    tmpPath = path.join(dir, `.${path.basename(CONFIG_FILE)}.${suffix}.tmp`);
+    const payload = JSON.stringify(newConfig, null, 2);
+    fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    fs.chmodSync(tmpPath, 0o600);
+    fs.renameSync(tmpPath, CONFIG_FILE);
+    tmpPath = null;
     return true;
   } catch {
+    if (tmpPath) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // Ignore cleanup errors.
+      }
+    }
     return false;
   }
 }
