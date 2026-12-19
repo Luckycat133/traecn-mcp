@@ -215,7 +215,8 @@ async function cmdConfig(args) {
     }
 
     if (saveConfig(newConfig)) {
-      console.log(color('green', `✓ ${key} set to "${value}"`));
+      const confirmation = key === 'token' ? `token: ${value ? '[set]' : '[not set]'}` : `${key} set to "${value}"`;
+      console.log(color('green', `✓ ${confirmation}`));
     } else {
       console.error(color('red', `Error: Failed to save config`));
       process.exit(1);

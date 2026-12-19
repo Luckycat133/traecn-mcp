@@ -137,6 +137,29 @@ test('config set preserves stored fields instead of committing environment overr
   }
 });
 
+test('config set reports token state without echoing its value', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'traecn-cli-token-'));
+  try {
+    const file = path.join(dir, 'settings.json');
+    const run = (key, value) => {
+      const result = spawnSync(process.execPath, [path.join(__dirname, 'traecn-cli.js'), 'config', 'set', key, value],
+        { env: { ...process.env, TRAECN_CONFIG_FILE: file }, encoding: 'utf8', timeout: 10000 });
+      assert.strictEqual(result.status, 0, result.stderr);
+      return result.stdout + result.stderr;
+    };
+    const fixture = 'dummy-cli-token-for-test';
+    const confirmation = run('token', fixture);
+    assert.ok(!confirmation.includes(fixture), 'token was exposed in confirmation');
+    assert.ok(confirmation.includes('[set]'));
+    assert.strictEqual(JSON.parse(fs.readFileSync(file, 'utf8')).token, fixture);
+    assert.ok(run('token', '').includes('[not set]'));
+    assert.strictEqual(JSON.parse(fs.readFileSync(file, 'utf8')).token, '');
+    assert.ok(run('port', '3011').includes('port set to "3011"'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('config set port rejects malformed input without rewriting stored settings', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'traecn-cli-port-'));
   try {
