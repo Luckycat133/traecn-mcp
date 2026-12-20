@@ -68,22 +68,36 @@ function nativeApprovalVisible(node, allowOffscreen = false) {
   return true;
 }
 
-function inspectNativeCommandPanel(panel) {
+function inspectNativeCommandPanel(panel, excludedSelector = EXCLUDED_PANEL_CLOSEST_SELECTOR, selectors = null) {
+  const cfg = selectors || {
+    title: '.titleText-riH9wY',
+    warning: '.permissionDesc-r9VNEE',
+    commandBlock: '.commandBlock-FOjqqZ',
+    commandText: '.commandText-rHrSgO',
+    actionItem: '.confirmActionItem-R9PwIE',
+    actionLabel: '.confirmActionLabel-FBOWQC',
+    questionTitleRe: /^是否允许运行这个命令[？?]$/,
+    highRiskWarningRe: /检测到高风险命令/,
+    actionLabelRe: /^(运行|跳过)$/
+  };
+  const questionTitleRe = cfg.questionTitleRe || new RegExp(cfg.questionTitleReSource, cfg.questionTitleReFlags || '');
+  const highRiskWarningRe = cfg.highRiskWarningRe || new RegExp(cfg.highRiskWarningReSource, cfg.highRiskWarningReFlags || '');
+  const actionLabelRe = cfg.actionLabelRe || new RegExp(cfg.actionLabelReSource, cfg.actionLabelReFlags || '');
   if (!nativeApprovalVisible(panel)
-    || panel.closest('.notifications-toasts, .notifications-list-container, .notification-toast, .notification-toast-container, .notification-list-item, pre, code, .markdown-renderer')) return null;
-  const title = panel.querySelector('.titleText-riH9wY');
-  const warning = panel.querySelector('.permissionDesc-r9VNEE');
-  const block = panel.querySelector('.commandBlock-FOjqqZ');
-  const commandNode = block?.querySelector('.commandText-rHrSgO');
+    || panel.closest(excludedSelector)) return null;
+  const title = panel.querySelector(cfg.title);
+  const warning = panel.querySelector(cfg.warning);
+  const block = panel.querySelector(cfg.commandBlock);
+  const commandNode = block?.querySelector(cfg.commandText);
   if (!nativeApprovalVisible(title) || !nativeApprovalVisible(warning) || !nativeApprovalVisible(commandNode)) return null;
   const question = String(title.textContent || '').trim();
   const command = String(commandNode.textContent || '').trim();
-  if (!/^是否允许运行这个命令[？?]$/.test(question)
-    || !/检测到高风险命令/.test(warning.textContent || '') || !command) return null;
-  const actions = Array.from(panel.querySelectorAll('.confirmActionItem-R9PwIE')).flatMap(node => {
-    const labelNode = node.querySelector('.confirmActionLabel-FBOWQC');
+  if (!questionTitleRe.test(question)
+    || !highRiskWarningRe.test(warning.textContent || '') || !command) return null;
+  const actions = Array.from(panel.querySelectorAll(cfg.actionItem)).flatMap(node => {
+    const labelNode = node.querySelector(cfg.actionLabel);
     const label = nativeApprovalVisible(labelNode) ? String(labelNode.textContent || '').trim() : '';
-    return nativeApprovalVisible(node) && /^(运行|跳过)$/.test(label) ? [{ node, label }] : [];
+    return nativeApprovalVisible(node) && actionLabelRe.test(label) ? [{ node, label }] : [];
   });
   if (!actions.some(item => item.label === '运行') || !actions.some(item => item.label === '跳过')
     || actions.some(item => item.node.getAttribute('aria-busy') === 'true')) return null;

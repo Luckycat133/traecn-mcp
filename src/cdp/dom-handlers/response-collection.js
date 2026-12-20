@@ -80,19 +80,45 @@ const FINAL_ASSISTANT_RESULT_MARKERS = [
   /\bLikely\s+bug\s*[:：]/i
 ];
 
-function findLastMarkerIndex(value, pattern) {
-  if (!pattern || typeof pattern.source !== 'string') return -1;
+const MARKER_REGEX_CACHE_MAX = 256;
+const _markerRegexCache = new Map();
+
+function getNormalizedGlobalRegex(pattern) {
+  if (!pattern || typeof pattern.source !== 'string') return null;
   const sourceFlags = typeof pattern.flags === 'string' ? pattern.flags : '';
   const flags = sourceFlags.includes('g') ? sourceFlags : `${sourceFlags}g`;
-  let globalPattern;
+  const cacheKey = `${flags}\0${pattern.source}`;
+  if (_markerRegexCache.has(cacheKey)) {
+    const cached = _markerRegexCache.get(cacheKey);
+    cached.lastIndex = 0;
+    return cached;
+  }
+  let compiled;
   try {
-    globalPattern = new RegExp(pattern.source, flags);
+    compiled = new RegExp(pattern.source, flags);
   } catch {
     try {
-      globalPattern = new RegExp(pattern.source, sourceFlags.replace(/g/g, '') + 'g');
+      compiled = new RegExp(pattern.source, sourceFlags.replace(/g/g, '') + 'g');
     } catch {
-      return value.lastIndexOf(pattern.source);
+      return null;
     }
+  }
+  if (compiled) {
+    if (_markerRegexCache.size >= MARKER_REGEX_CACHE_MAX) {
+      const oldestKey = _markerRegexCache.keys().next().value;
+      _markerRegexCache.delete(oldestKey);
+    }
+    _markerRegexCache.set(cacheKey, compiled);
+    compiled.lastIndex = 0;
+  }
+  return compiled;
+}
+
+function findLastMarkerIndex(value, pattern) {
+  if (!pattern || typeof pattern.source !== 'string') return -1;
+  const globalPattern = getNormalizedGlobalRegex(pattern);
+  if (!globalPattern) {
+    return value.lastIndexOf(pattern.source);
   }
   let lastIndex = -1;
   let match;

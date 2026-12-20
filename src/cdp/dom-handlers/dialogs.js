@@ -44,6 +44,54 @@ const {
 
 const NATIVE_COMMAND_PANEL = Symbol('nativeCommandPanel');
 
+function _buildApprovalSnapshot(dialog) {
+  const commandAssessment = dialog.isCommandExec
+    ? _assessCommandApproval(dialog.command)
+    : null;
+  const snapshot = {
+    needsApproval: true,
+    question: dialog.title || 'Trae需要您确认',
+    dialogType: dialog.type || 'approval',
+    buttons: dialog.buttons || [],
+    options: dialog.options || [],
+    isCommandExec: dialog.isCommandExec || false,
+    canAutoApprove: dialog.isCommandExec ? false : dialog.canAutoApprove === true,
+    command: dialog.command ? (dialog.nativePanel ? String(dialog.command) : String(dialog.command).slice(0, 1200)) : null,
+    approvalDecision: commandAssessment?.decision || null,
+    commandRisk: commandAssessment?.risk || null,
+    riskReasons: commandAssessment?.reasonCodes || [],
+  };
+  // Keep the observed DOM kind private; clients retain command_execution.
+  if (dialog.nativePanel) Object.defineProperty(snapshot, NATIVE_COMMAND_PANEL, { value: true });
+  return snapshot;
+}
+
+async function _confirmNativePanelDismissal(driver, expectedCommand, action, buttonText) {
+  const probe = {
+    expression: `(function() {
+      var nativeApprovalVisible = ${nativeApprovalVisible.toString()};
+      var excludedSelector = ${safeJsValue(EXCLUDED_PANEL_CLOSEST_SELECTOR)};
+      return Array.from(document.querySelectorAll(${safeJsValue(NATIVE_COMMAND_PANEL_SELECTOR)})).some(function(panel) {
+        var command = panel.querySelector('.commandText-rHrSgO');
+        return nativeApprovalVisible(panel, true) && command
+          && !panel.closest(excludedSelector)
+          && String(command.textContent || '').trim() === ${safeJsValue(expectedCommand)};
+      });
+    })()`,
+    returnByValue: true
+  };
+  const deadline = Date.now() + Math.max(800, driver.config.postActionDelayMs || 0);
+  let remaining = await driver.client.send('Runtime.evaluate', probe);
+  while (remaining.result?.value === true && Date.now() < deadline) {
+    await sleep(50);
+    remaining = await driver.client.send('Runtime.evaluate', probe);
+  }
+  if (remaining.result?.value !== false) {
+    return { success: false, action, buttonClicked: buttonText, error: 'Native command approval panel disappearance could not be confirmed' };
+  }
+  return null;
+}
+
 async function checkForApprovalDialog(driver) {
   try {
     const result = await driver.client.send('Runtime.evaluate', {
@@ -52,8 +100,12 @@ async function checkForApprovalDialog(driver) {
           var reviewButtonText = ${reviewQuestionButtonText.toString()};
           var isReviewScopeQuestionCard = ${isReviewScopeQuestionCard.toString()};
           var notificationSelector = ${safeJsValue(NOTIFICATION_SELECTOR)};
+          var excludedPanelSelector = ${safeJsValue(EXCLUDED_PANEL_CLOSEST_SELECTOR)};
           var nativeApprovalVisible = ${nativeApprovalVisible.toString()};
-          var inspectNativeCommandPanel = ${inspectNativeCommandPanel.toString()};
+          var rawInspectNativeCommandPanel = ${inspectNativeCommandPanel.toString()};
+          var inspectNativeCommandPanel = function(panel) {
+            return rawInspectNativeCommandPanel(panel, excludedPanelSelector, null);
+          };
           var nativePanels = document.querySelectorAll(${safeJsValue(NATIVE_COMMAND_PANEL_SELECTOR)});
           for (var np = 0; np < nativePanels.length; np++) {
             var nativePanel = inspectNativeCommandPanel(nativePanels[np]);
@@ -321,25 +373,7 @@ async function checkForApprovalDialog(driver) {
 
     const dialog = result.result?.value;
     if (dialog && dialog.found) {
-      const commandAssessment = dialog.isCommandExec
-        ? _assessCommandApproval(dialog.command)
-        : null;
-      const snapshot = {
-        needsApproval: true,
-        question: dialog.title || 'Trae\\u9700\\u8981\\u60a8\\u786e\\u8ba4',
-        dialogType: dialog.type || 'approval',
-        buttons: dialog.buttons || [],
-        options: dialog.options || [],
-        isCommandExec: dialog.isCommandExec || false,
-        canAutoApprove: dialog.isCommandExec ? false : dialog.canAutoApprove === true,
-        command: dialog.command ? (dialog.nativePanel ? String(dialog.command) : String(dialog.command).slice(0, 1200)) : null,
-        approvalDecision: commandAssessment?.decision || null,
-        commandRisk: commandAssessment?.risk || null,
-        riskReasons: commandAssessment?.reasonCodes || [],
-      };
-      // Keep the observed DOM kind private; clients retain command_execution.
-      if (dialog.nativePanel) Object.defineProperty(snapshot, NATIVE_COMMAND_PANEL, { value: true });
-      return snapshot;
+      return _buildApprovalSnapshot(dialog);
     }
     return { needsApproval: false };
   } catch (e) {
@@ -383,7 +417,11 @@ async function approveDialog(driver, action, options = {}) {
           var action = ${JSON.stringify(action)};
           if (${nativePanel}) {
             var nativeApprovalVisible = ${nativeApprovalVisible.toString()};
-            var inspectNativeCommandPanel = ${inspectNativeCommandPanel.toString()};
+            var excludedPanelSelector = ${safeJsValue(EXCLUDED_PANEL_CLOSEST_SELECTOR)};
+            var rawInspectNativeCommandPanel = ${inspectNativeCommandPanel.toString()};
+            var inspectNativeCommandPanel = function(panel) {
+              return rawInspectNativeCommandPanel(panel, excludedPanelSelector, null);
+            };
             var expectedCommand = ${safeJsValue(expectedCommand)};
             var pendingPanels = Array.from(document.querySelectorAll(${safeJsValue(NATIVE_COMMAND_PANEL_SELECTOR)}))
               .map(inspectNativeCommandPanel).filter(Boolean);
@@ -479,33 +517,25 @@ async function approveDialog(driver, action, options = {}) {
             }
           }
 
+          function dispatchClick(btn) {
+            var rect = btn.getBoundingClientRect();
+            var cx = rect.x + rect.width / 2;
+            var cy = rect.y + rect.height / 2;
+            btn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: 0, buttons: 1, pointerType: 'mouse' }));
+            btn.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: 0, buttons: 1, pointerType: 'mouse' }));
+            btn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, clientX: cx, clientY: cy }));
+            btn.click();
+            return { clicked: true, buttonText: (btn.innerText || btn.textContent || '').trim() };
+          }
+
           // First pass: exact match
           for (var b = 0; b < buttonsToSearch.length; b++) {
             var btn = buttonsToSearch[b];
             if (btn.offsetParent === null) continue;
-            var text = (btn.closest(${safeJsValue(REVIEW_QUESTION_CARD_SELECTOR)})
-              ? reviewButtonText(btn) : (btn.innerText || btn.textContent || '').trim()).toLowerCase();
+            var text = (btn.closest(${safeJsValue(REVIEW_QUESTION_CARD_SELECTOR)}) ? reviewButtonText(btn) : (btn.innerText || btn.textContent || '').trim()).toLowerCase();
             if (isNegativeMatch(text)) continue;
             for (var t = 0; t < targetLabels.length; t++) {
-              if (text === targetLabels[t].toLowerCase() || text.includes(targetLabels[t].toLowerCase())) {
-                var rect = btn.getBoundingClientRect();
-                btn.dispatchEvent(new PointerEvent('pointerdown', {
-                  bubbles: true, cancelable: true, composed: true,
-                  clientX: rect.x + rect.width / 2, clientY: rect.y + rect.height / 2,
-                  button: 0, buttons: 1, pointerType: 'mouse'
-                }));
-                btn.dispatchEvent(new PointerEvent('pointerup', {
-                  bubbles: true, cancelable: true, composed: true,
-                  clientX: rect.x + rect.width / 2, clientY: rect.y + rect.height / 2,
-                  button: 0, buttons: 1, pointerType: 'mouse'
-                }));
-                btn.dispatchEvent(new MouseEvent('click', {
-                  bubbles: true, cancelable: true,
-                  clientX: rect.x + rect.width / 2, clientY: rect.y + rect.height / 2
-                }));
-                btn.click();
-                return { clicked: true, buttonText: (btn.innerText || btn.textContent || '').trim() };
-              }
+              if (text === targetLabels[t].toLowerCase() || text.includes(targetLabels[t].toLowerCase())) return dispatchClick(btn);
             }
           }
 
@@ -516,25 +546,7 @@ async function approveDialog(driver, action, options = {}) {
             var text = (btn.innerText || btn.textContent || '').trim().toLowerCase();
             if (isNegativeMatch(text)) continue;
             for (var t = 0; t < targetLabels.length; t++) {
-              if (text.includes(targetLabels[t].toLowerCase()) || targetLabels[t].toLowerCase().includes(text)) {
-                var rect = btn.getBoundingClientRect();
-                btn.dispatchEvent(new PointerEvent('pointerdown', {
-                  bubbles: true, cancelable: true, composed: true,
-                  clientX: rect.x + rect.width / 2, clientY: rect.y + rect.height / 2,
-                  button: 0, buttons: 1, pointerType: 'mouse'
-                }));
-                btn.dispatchEvent(new PointerEvent('pointerup', {
-                  bubbles: true, cancelable: true, composed: true,
-                  clientX: rect.x + rect.width / 2, clientY: rect.y + rect.height / 2,
-                  button: 0, buttons: 1, pointerType: 'mouse'
-                }));
-                btn.dispatchEvent(new MouseEvent('click', {
-                  bubbles: true, cancelable: true,
-                  clientX: rect.x + rect.width / 2, clientY: rect.y + rect.height / 2
-                }));
-                btn.click();
-                return { clicked: true, buttonText: (btn.innerText || btn.textContent || '').trim() };
-              }
+              if (text.includes(targetLabels[t].toLowerCase()) || targetLabels[t].toLowerCase().includes(text)) return dispatchClick(btn);
             }
           }
 
@@ -547,27 +559,8 @@ async function approveDialog(driver, action, options = {}) {
     const clickResult = result.result?.value || {};
     if (clickResult.clicked) {
       if (nativePanel) {
-        const probe = {
-          expression: `(function() {
-            var nativeApprovalVisible = ${nativeApprovalVisible.toString()};
-            return Array.from(document.querySelectorAll(${safeJsValue(NATIVE_COMMAND_PANEL_SELECTOR)})).some(function(panel) {
-              var command = panel.querySelector('.commandText-rHrSgO');
-              return nativeApprovalVisible(panel, true) && command
-                && !panel.closest(${safeJsValue(EXCLUDED_PANEL_CLOSEST_SELECTOR)})
-                && String(command.textContent || '').trim() === ${safeJsValue(expectedCommand)};
-            });
-          })()`,
-          returnByValue: true
-        };
-        const deadline = Date.now() + Math.max(800, driver.config.postActionDelayMs || 0);
-        let remaining = await driver.client.send('Runtime.evaluate', probe);
-        while (remaining.result?.value === true && Date.now() < deadline) {
-          await sleep(50);
-          remaining = await driver.client.send('Runtime.evaluate', probe);
-        }
-        if (remaining.result?.value !== false) {
-          return { success: false, action, buttonClicked: clickResult.buttonText, error: 'Native command approval panel disappearance could not be confirmed' };
-        }
+        const dismissalFailure = await _confirmNativePanelDismissal(driver, expectedCommand, action, clickResult.buttonText);
+        if (dismissalFailure) return dismissalFailure;
       } else {
         await sleep(driver.config.postActionDelayMs);
       }

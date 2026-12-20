@@ -874,6 +874,30 @@ test('TraeCNApiClient constructor accepts custom options', () => {
     assert.strictEqual(result, false);
   });
 
+  await asyncTest('executeCommand forwards BATCH_SUBMIT tasks and options to submitBatch', async () => {
+    const { executeCommand, COMMANDS } = require('./command-set');
+    let receivedArgs = null;
+    const mockClient = {
+      async submitBatch(tasks, options) {
+        receivedArgs = { tasks, options };
+        return { status: 202, data: { batchId: 'batch_cmd_1' } };
+      }
+    };
+    const result = await executeCommand(mockClient, COMMANDS.BATCH_SUBMIT, {
+      tasks: [{ task: 'alpha' }],
+      strategy: 'parallel',
+      maxConcurrency: 2,
+      onComplete: 'notify'
+    });
+    assert.strictEqual(result.data.batchId, 'batch_cmd_1');
+    assert.deepStrictEqual(receivedArgs.tasks, [{ task: 'alpha' }]);
+    assert.deepStrictEqual(receivedArgs.options, {
+      strategy: 'parallel',
+      maxConcurrency: 2,
+      onComplete: 'notify'
+    });
+  });
+
   console.log(`\n[traecnapi-client.test.js] Results: ${passed} passed, ${failed} failed\n`);
   process.exit(failed > 0 ? 1 : 0);
 })();

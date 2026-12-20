@@ -357,8 +357,7 @@ async function executeCommand(client, command, params = {}) {
       });
     case COMMANDS.BATCH_SUBMIT:
       requireParam(params, 'tasks');
-      return client.submitBatch({
-        tasks: params.tasks,
+      return client.submitBatch(params.tasks, {
         strategy: params.strategy,
         maxConcurrency: params.maxConcurrency,
         onComplete: params.onComplete

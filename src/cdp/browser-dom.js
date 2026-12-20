@@ -1,6 +1,27 @@
 'use strict';
 
 const DOM_DOC_CACHE_TTL = 2000;
+const COMPILED_REGEX_CACHE_MAX = 512;
+const _compiledRegexCache = new Map();
+
+function compileCachedRegExp(pattern, flags = '') {
+  if (typeof pattern !== 'string' || pattern.length === 0) return null;
+  const cacheKey = `${flags}\0${pattern}`;
+  if (_compiledRegexCache.has(cacheKey)) {
+    return _compiledRegexCache.get(cacheKey);
+  }
+  try {
+    const compiled = new RegExp(pattern, flags);
+    if (_compiledRegexCache.size >= COMPILED_REGEX_CACHE_MAX) {
+      const oldestKey = _compiledRegexCache.keys().next().value;
+      _compiledRegexCache.delete(oldestKey);
+    }
+    _compiledRegexCache.set(cacheKey, compiled);
+    return compiled;
+  } catch {
+    return null;
+  }
+}
 
 class DomCache {
   constructor() {
@@ -398,6 +419,10 @@ async function clickByTextEx(client, selectors, text, options = {}) {
     : String(text);
 
   const isRegex = text instanceof RegExp;
+  const compiledHostRegex = isRegex ? compileCachedRegExp(text.source, text.flags) : null;
+  if (isRegex && !compiledHostRegex) {
+    return { ok: false, reason: 'invalid_regex' };
+  }
 
   const fnDecl = `function() {
     const selectors = arguments[0];
@@ -409,16 +434,22 @@ async function clickByTextEx(client, selectors, text, options = {}) {
     const clickMode = arguments[6];
 
     const radixAvailable = (clickMode === 'radix') && (typeof window.__radixClick === 'function');
+    const regexCache = new Map();
 
     function matchOne(haystack) {
       if (typeof haystack !== 'string') return false;
       const candidate = trim ? haystack.trim() : haystack;
       if (isRegex) {
-        try {
-          return new RegExp(pattern).test(candidate);
-        } catch {
-          return false;
+        let re = regexCache.get(pattern);
+        if (re === undefined) {
+          try {
+            re = new RegExp(pattern);
+          } catch {
+            re = null;
+          }
+          regexCache.set(pattern, re);
         }
+        return re ? re.test(candidate) : false;
       }
       if (exact) return candidate === pattern;
       return candidate.toLowerCase().includes(pattern.toLowerCase());
