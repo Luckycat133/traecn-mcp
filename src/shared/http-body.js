@@ -1,6 +1,71 @@
 'use strict';
 
+const { StringDecoder } = require('string_decoder');
+
 const DEFAULT_MAX_BODY_BYTES = 1 * 1024 * 1024; // 1 MiB
+
+/**
+ * Read an incoming HTTP response stream into a UTF-8 string with a hard byte limit.
+ */
+function readStreamWithLimit(stream, options = {}) {
+  const maxBytes = options.maxBytes ?? DEFAULT_MAX_BODY_BYTES;
+  const onOverflow = options.onOverflow;
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let totalBytes = 0;
+    let aborted = false;
+    let decoder = null;
+    let text = '';
+    const useDecoder = options.useDecoder === true;
+    if (useDecoder) decoder = new StringDecoder('utf8');
+
+    stream.on('data', (chunk) => {
+      if (aborted) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+      totalBytes += buf.length;
+      if (totalBytes > maxBytes) {
+        aborted = true;
+        if (typeof onOverflow === 'function') {
+          onOverflow(totalBytes, maxBytes);
+        }
+        const err = new Error(options.overflowMessage || `Response body too large (> ${maxBytes} bytes)`);
+        if (typeof options.onReject === 'function') {
+          options.onReject(err);
+          resolve({ ok: false, bytes: totalBytes, error: err.message });
+        } else {
+          reject(err);
+        }
+        return;
+      }
+      if (useDecoder) {
+        text += decoder.write(buf);
+      } else {
+        chunks.push(buf);
+      }
+    });
+
+    stream.on('end', () => {
+      if (aborted) return;
+      if (useDecoder) {
+        text += decoder.end();
+        resolve({ ok: true, text, bytes: totalBytes });
+      } else {
+        resolve({ ok: true, text: Buffer.concat(chunks).toString('utf8'), bytes: totalBytes });
+      }
+    });
+
+    stream.on('error', (err) => {
+      if (aborted) return;
+      aborted = true;
+      if (typeof options.onError === 'function') {
+        options.onError(err);
+        resolve({ ok: false, bytes: totalBytes, error: err.message });
+      } else {
+        reject(err);
+      }
+    });
+  });
+}
 
 /**
  * Read the request body as a UTF-8 string with a hard size limit.
@@ -191,6 +256,7 @@ function validateSchema(value, schema) {
 module.exports = {
   readBodyWithLimit,
   readJsonBody,
+  readStreamWithLimit,
   validateSchema,
   DEFAULT_MAX_BODY_BYTES,
 };

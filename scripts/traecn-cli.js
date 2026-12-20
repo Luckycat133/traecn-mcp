@@ -4,7 +4,6 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const crypto = require('crypto');
 const { spawnSync } = require('child_process');
 const {
   TraeCNApiClient,
@@ -56,21 +55,8 @@ function readStringOption(args, name, fallback = null) {
   return value && !value.startsWith('-') ? value : fallback;
 }
 
-function isSafeConfigKey(key) {
-  return key !== '__proto__' && key !== 'constructor' && key !== 'prototype';
-}
-
-function mergeSafeConfig(defaults, parsed) {
-  const merged = { ...defaults };
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return merged;
-  }
-  for (const key of Object.keys(parsed)) {
-    if (!isSafeConfigKey(key)) continue;
-    merged[key] = parsed[key];
-  }
-  return merged;
-}
+const { mergeSafeObject: mergeSafeConfig } = require('../src/shared/safe-object');
+const { writeFileAtomic0600 } = require('../src/shared/atomic-file');
 
 function parseGatewayPort(raw) {
   if (raw === undefined || raw === null) return null;
@@ -137,39 +123,7 @@ function loadConfig(options = {}) {
 }
 
 function saveConfig(newConfig) {
-  let tmpPath = null;
-  try {
-    try {
-      const existingStat = fs.lstatSync(CONFIG_FILE);
-      if (existingStat.isSymbolicLink()) {
-        return false;
-      }
-    } catch (statErr) {
-      if (statErr?.code !== 'ENOENT') {
-        return false;
-      }
-    }
-
-    const dir = path.dirname(CONFIG_FILE);
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const suffix = `${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
-    tmpPath = path.join(dir, `.${path.basename(CONFIG_FILE)}.${suffix}.tmp`);
-    const payload = JSON.stringify(newConfig, null, 2);
-    fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
-    fs.chmodSync(tmpPath, 0o600);
-    fs.renameSync(tmpPath, CONFIG_FILE);
-    tmpPath = null;
-    return true;
-  } catch {
-    if (tmpPath) {
-      try {
-        fs.unlinkSync(tmpPath);
-      } catch {
-        // Ignore cleanup errors.
-      }
-    }
-    return false;
-  }
+  return writeFileAtomic0600(CONFIG_FILE, JSON.stringify(newConfig, null, 2));
 }
 
 // Thin compatibility shim. The TraeCNApiClient (openclaw integration lib)

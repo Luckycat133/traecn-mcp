@@ -9,9 +9,25 @@ const {
   PUBLIC_PACKAGE_NAME,
   PUBLIC_REPOSITORY,
   PUBLIC_SCRIPT_NAMES,
+  parseNpmPackEntry,
   publicPackageJson,
   publicReadme
 } = require('./build-npm-package');
+
+assert.deepStrictEqual(
+  parseNpmPackEntry(JSON.stringify([{ filename: 'traecn-1.0.0.tgz' }])),
+  { filename: 'traecn-1.0.0.tgz' }
+);
+assert.deepStrictEqual(
+  parseNpmPackEntry(JSON.stringify({ '@luckycat133/traecnclaw': { filename: 'luckycat133-traecnclaw-1.0.0.tgz' } })),
+  { filename: 'luckycat133-traecnclaw-1.0.0.tgz' }
+);
+assert.deepStrictEqual(
+  parseNpmPackEntry(JSON.stringify({ filename: 'direct-1.0.0.tgz' })),
+  { filename: 'direct-1.0.0.tgz' }
+);
+assert.strictEqual(parseNpmPackEntry('[]'), null);
+assert.strictEqual(parseNpmPackEntry('{}'), null);
 
 const source = require('../package.json');
 const published = publicPackageJson(source);

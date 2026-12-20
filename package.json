@@ -62,6 +62,7 @@
     "scripts/traecn-cli-wait.js",
     "src/**/*.js",
     "src/**/*.d.ts",
+    "src/skill/README.md",
     "src/http/web-console/*.html",
     "src/http/web-console/*.css",
     "src/trae-adapters/**/fixtures/*.json",

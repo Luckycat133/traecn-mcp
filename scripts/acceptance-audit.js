@@ -363,7 +363,10 @@ async function main() {
   ].join('\n');
   const gatewayTestSource = readFile('src/http/gateway.test.js');
   const domDriverSource = readFile('src/cdp/dom-driver.js');
-  const soloChatHandlerSource = readFile('src/cdp/dom-handlers/solo-chat.js');
+  const soloChatHandlerSource = [
+    readFile('src/cdp/dom-handlers/solo-chat.js'),
+    readFile('src/cdp/dom-handlers/solo-chat-helpers.js')
+  ].join('\n');
   const soloCleanupSource = `${domDriverSource}\n${soloChatHandlerSource}`;
   const domDriverTestSource = readFile('src/cdp/dom-driver.test.js');
   const liveUatSource = readFile('scripts/live-uat.js');

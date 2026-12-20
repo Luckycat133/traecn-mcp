@@ -1,11 +1,11 @@
 'use strict';
 
 const http = require('http');
-const { StringDecoder } = require('string_decoder');
 const {
   normalizeWaitDurationMs: normalizeWaitMs,
   pickFirstWaitOption,
 } = require('../http/queue-wait-policy');
+const { readStreamWithLimit } = require('../shared/http-body');
 
 const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_PORT = 8788;
@@ -85,29 +85,27 @@ class TraeCNApiClient {
         headers,
         timeout: this.timeout,
         signal: options.signal
-      }, (res) => {
-        let responseBody = '';
-        let responseBytes = 0;
-        const decoder = new StringDecoder('utf8');
-        res.on('error', reject);
-        res.on('data', chunk => {
-          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
-          responseBytes += buf.length;
-          if (responseBytes > MAX_RESPONSE_BYTES) {
-            req.destroy(new Error('Response body too large'));
-            return;
-          }
-          responseBody += decoder.write(buf);
-        });
-        res.on('end', () => {
-          responseBody += decoder.end();
+      }, async (res) => {
+        try {
+          const result = await readStreamWithLimit(res, {
+            maxBytes: MAX_RESPONSE_BYTES,
+            useDecoder: true,
+            overflowMessage: 'Response body too large',
+            onOverflow: () => {
+              req.destroy(new Error('Response body too large'));
+            },
+            onReject: reject,
+            onError: reject
+          });
           try {
-            const parsed = JSON.parse(responseBody);
+            const parsed = JSON.parse(result.text);
             resolve({ status: res.statusCode, data: parsed });
           } catch {
-            resolve({ status: res.statusCode, data: responseBody });
+            resolve({ status: res.statusCode, data: result.text });
           }
-        });
+        } catch {
+          // Handled via onReject/onError callbacks.
+        }
       });
 
       req.on('error', reject);

@@ -9,23 +9,8 @@ const { sanitizeLog } = require('./utils');
 const { runtimeDefault } = require('../config/runtime-schema');
 
 const LOG_LEVELS = ['error', 'warn', 'info', 'debug', 'trace'];
-const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-
-function sanitizeUntrustedObject(value, depth = 0) {
-  if (value === null || typeof value !== 'object') return value;
-  if (depth > 20) return {};
-  if (Array.isArray(value)) {
-    return value.map((item) => sanitizeUntrustedObject(item, depth + 1));
-  }
-  const clean = {};
-  for (const key of Object.getOwnPropertyNames(value)) {
-    if (FORBIDDEN_KEYS.has(key)) continue;
-    const prop = Object.getOwnPropertyDescriptor(value, key);
-    if (!prop || !Object.prototype.propertyIsEnumerable.call(value, key)) continue;
-    clean[key] = sanitizeUntrustedObject(prop.value, depth + 1);
-  }
-  return clean;
-}
+const { FORBIDDEN_KEYS, sanitizeUntrustedObject } = require('./safe-object');
+const { writeFileAtomic0600 } = require('./atomic-file');
 
 const CONFIG_SCHEMA = {
   logLevel: {
@@ -737,7 +722,10 @@ class ConfigManager extends EventEmitter {
       const persisted = this._isEncryptionEnabled()
         ? secretVault.encryptObject(this._config, this._secretsOptions())
         : this._config;
-      fs.writeFileSync(this.configFile, JSON.stringify(persisted, null, 2), 'utf8');
+      const serialized = JSON.stringify(persisted, null, 2);
+      if (!writeFileAtomic0600(this.configFile, serialized, { encoding: 'utf8' })) {
+        fs.writeFileSync(this.configFile, serialized, 'utf8');
+      }
     } catch (err) {
       console.error('[ConfigManager] Failed to save config file:', err.message);
     }

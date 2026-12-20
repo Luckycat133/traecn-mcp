@@ -87,6 +87,21 @@ function publicReadme({ packageInfo, revision, template = fs.readFileSync(PUBLIC
   return rendered;
 }
 
+function parseNpmPackEntry(rawJson) {
+  const parsed = typeof rawJson === 'string' ? JSON.parse(rawJson) : rawJson;
+  if (Array.isArray(parsed)) {
+    return parsed[0] || null;
+  }
+  if (!parsed || typeof parsed !== 'object') {
+    return null;
+  }
+  if (typeof parsed.filename === 'string') {
+    return parsed;
+  }
+  const entries = Object.values(parsed).filter((entry) => entry && typeof entry === 'object');
+  return entries.find((entry) => typeof entry.filename === 'string') || entries[0] || null;
+}
+
 function buildNpmPackage({
   outDir,
   packageInfo = require('../package.json'),
@@ -101,9 +116,9 @@ function buildNpmPackage({
     fs.mkdirSync(stagingRoot, { recursive: true });
     fs.mkdirSync(outDir, { recursive: true });
 
-    const sourcePack = JSON.parse(run(npmCommand, [
+    const sourcePack = parseNpmPackEntry(run(npmCommand, [
       'pack', '--pack-destination', workRoot, '--json'
-    ]))[0];
+    ]));
     if (!sourcePack?.filename) throw new Error('npm pack did not report a source artifact');
     run('tar', ['-xzf', path.join(workRoot, sourcePack.filename), '-C', stagingRoot]);
 
@@ -126,9 +141,9 @@ function buildNpmPackage({
     rewriteStagedDocLinks(packageRoot, { channel: 'npm', revision });
     assertNoSecrets(packageRoot);
 
-    const publicPack = JSON.parse(run(npmCommand, [
+    const publicPack = parseNpmPackEntry(run(npmCommand, [
       'pack', '--pack-destination', workRoot, '--json'
-    ], { cwd: packageRoot }))[0];
+    ], { cwd: packageRoot }));
     if (!publicPack?.filename) throw new Error('npm pack did not report a public artifact');
 
     // Stage the complete artifact on the destination filesystem. A failed
@@ -177,6 +192,7 @@ module.exports = {
   PUBLIC_REPOSITORY,
   PUBLIC_SCRIPT_NAMES,
   buildNpmPackage,
+  parseNpmPackEntry,
   publicPackageJson,
   publicReadme,
   sha256File

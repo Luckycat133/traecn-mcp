@@ -36,7 +36,10 @@ const cliSource = fs.readFileSync(path.join(root, 'scripts/traecn-cli.js'), 'utf
 const longQueueProofSource = fs.readFileSync(path.join(root, 'scripts/long-queue-proof.js'), 'utf8');
 const gatewayTestSource = fs.readFileSync(path.join(root, 'src/http/gateway.test.js'), 'utf8');
 const domDriverSource = fs.readFileSync(path.join(root, 'src/cdp/dom-driver.js'), 'utf8');
-const soloChatHandlerSource = fs.readFileSync(path.join(root, 'src/cdp/dom-handlers/solo-chat.js'), 'utf8');
+const soloChatHandlerSource = [
+  fs.readFileSync(path.join(root, 'src/cdp/dom-handlers/solo-chat.js'), 'utf8'),
+  fs.readFileSync(path.join(root, 'src/cdp/dom-handlers/solo-chat-helpers.js'), 'utf8')
+].join('\n');
 const soloCleanupSource = `${domDriverSource}\n${soloChatHandlerSource}`;
 const domDriverTestSource = fs.readFileSync(path.join(root, 'src/cdp/dom-driver.test.js'), 'utf8');
 const mcpTestSource = fs.readFileSync(path.join(root, 'mcp-server.test.js'), 'utf8');
