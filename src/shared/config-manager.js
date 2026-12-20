@@ -68,6 +68,13 @@ class ConfigManager extends EventEmitter {
   }
 
   _deepClone(obj) {
+    if (typeof structuredClone === 'function') {
+      try {
+        return structuredClone(obj);
+      } catch {
+        // Fallback for non-cloneable test stubs.
+      }
+    }
     return JSON.parse(JSON.stringify(obj));
   }
 
