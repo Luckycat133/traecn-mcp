@@ -43,7 +43,7 @@ const gatewayLifecycle = require('./gateway-lifecycle');
 const backgroundTaskLifecycle = require('./background-task-lifecycle');
 const taskFinalizer = require('./task-finalizer');
 const backgroundPoller = require('./background-poller');
-const { DriverRouter } = require('./driver-router');
+const { DriverRouter: _DriverRouter } = require('./driver-router');
 
 const statusHandlers = require('./handlers/status');
 const tasksHandlers = require('./handlers/tasks');
