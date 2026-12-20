@@ -53,12 +53,16 @@ function buildMcpbManifest(
   { version, description, keywords, includeToolSummaries = true },
   published = publicPackageJson(require('../package.json'))
 ) {
+  const safeDescription =
+    typeof description === 'string' && description.trim()
+      ? description.trim()
+      : published.description || 'Local stdio MCP server for delegating and tracking work in TraeCN on macOS.';
   const manifest = {
     manifest_version: '0.3',
     name: 'traecn-mcp',
     display_name: published.displayName,
     version,
-    description,
+    description: safeDescription,
     author: { name: 'Luckycat133', url: 'https://github.com/Luckycat133' },
     repository: published.repository,
     homepage: published.homepage,
@@ -253,19 +257,37 @@ function buildMcpb({ outDir, revision, packageInfo, smitheryCompatible = false }
 
     const previous = path.join(candidateDir, 'previous.mcpb');
     let hadPrevious = true;
+    let previousCopied = false;
     try {
       fs.linkSync(outPath, previous);
     } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
-      hadPrevious = false;
+      if (error.code === 'ENOENT') {
+        hadPrevious = false;
+      } else if (error.code === 'EXDEV' || error.code === 'EPERM' || error.code === 'ENOTSUP') {
+        fs.copyFileSync(outPath, previous);
+        previousCopied = true;
+      } else {
+        throw error;
+      }
     }
     fs.renameSync(candidate, outPath);
     needsRecovery = true;
     try {
       fs.renameSync(candidateMeta, `${outPath}.meta.json`);
     } catch (error) {
-      if (hadPrevious) fs.renameSync(previous, outPath);
-      else fs.unlinkSync(outPath);
+      if (hadPrevious) {
+        try {
+          fs.renameSync(previous, outPath);
+        } catch (rollbackErr) {
+          if (previousCopied && (rollbackErr.code === 'EXDEV' || rollbackErr.code === 'EPERM' || rollbackErr.code === 'ENOTSUP')) {
+            fs.copyFileSync(previous, outPath);
+          } else {
+            throw rollbackErr;
+          }
+        }
+      } else {
+        try { fs.unlinkSync(outPath); } catch { /* best-effort cleanup */ }
+      }
       needsRecovery = false;
       throw error;
     }

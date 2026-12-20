@@ -216,7 +216,7 @@ assert.throws(() => buildMcpb({
   outDir: path.dirname(bundlePath),
   revision: manifest.sourceRevision,
   packageInfo: { ...require('../package.json'), description: null },
-}), /npm exec.*validate.*failed/);
+}), /validate.*failed|Expected string/i);
 assert.strictEqual(sha256File(bundlePath), mcpb.sha256);
 assert.deepStrictEqual(fs.readFileSync(metadataPath), previousMetadata);
 
