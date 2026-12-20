@@ -81,8 +81,19 @@ const FINAL_ASSISTANT_RESULT_MARKERS = [
 ];
 
 function findLastMarkerIndex(value, pattern) {
-  const flags = pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`;
-  const globalPattern = new RegExp(pattern.source, flags);
+  if (!pattern || typeof pattern.source !== 'string') return -1;
+  const sourceFlags = typeof pattern.flags === 'string' ? pattern.flags : '';
+  const flags = sourceFlags.includes('g') ? sourceFlags : `${sourceFlags}g`;
+  let globalPattern;
+  try {
+    globalPattern = new RegExp(pattern.source, flags);
+  } catch {
+    try {
+      globalPattern = new RegExp(pattern.source, sourceFlags.replace(/g/g, '') + 'g');
+    } catch {
+      return value.lastIndexOf(pattern.source);
+    }
+  }
   let lastIndex = -1;
   let match;
   while ((match = globalPattern.exec(value)) !== null) {

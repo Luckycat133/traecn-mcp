@@ -414,7 +414,11 @@ async function clickByTextEx(client, selectors, text, options = {}) {
       if (typeof haystack !== 'string') return false;
       const candidate = trim ? haystack.trim() : haystack;
       if (isRegex) {
-        return new RegExp(pattern).test(candidate);
+        try {
+          return new RegExp(pattern).test(candidate);
+        } catch {
+          return false;
+        }
       }
       if (exact) return candidate === pattern;
       return candidate.toLowerCase().includes(pattern.toLowerCase());

@@ -93,3 +93,19 @@ Run `npm run verify` for local, non-live validation, or run the focused MCP suit
 0.7.5 stops new polling and dialog approval after the configured wait deadline; it does not cancel the underlying task.
 
 0.7.4 maintenance updates the WebSocket runtime and locked subprocess dependencies; the 20-tool MCP contract is unchanged.
+
+## Repository layout
+
+Module layout is documented directly here (no standalone `STRUCTURE.md` file is tracked):
+
+- `src/config` — runtime configuration and schema validation
+- `src/cdp` — Chrome DevTools Protocol client, DOM drivers, and health watchers
+- `src/http` — local gateway, task lifecycle, and web console
+- `src/mcp` — stdio MCP server and frozen v5 20-tool contract
+- `src/client` — shared HTTP client helpers
+- `src/shared` — durable stores, config/task utilities, logging, and metrics
+- `src/skill` & `skills/traecn-mcp` — JavaScript compatibility API and public Agent Skill
+- `src/trae-adapters` & `integrations/openclaw-traecn-plugin` — versioned TraeCN adapters and OpenClaw integration
+- `docs/` & `scripts/` — guides, release tooling, and verification scripts
+
+Local runtime and build artifacts (`audit-logs/`, `logs/`, `dist/`, `.env`, `node_modules/`) are gitignored and should not be committed.
