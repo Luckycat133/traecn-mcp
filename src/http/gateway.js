@@ -590,7 +590,9 @@ async function startGateway(options = {}) {
     gateway._stopBackgroundPolling();
     gateway._clearAllTimers();
     if (gateway.client) {
-      gateway.client.close().catch(() => {});
+      gateway.client.close().catch((err) => {
+        console.warn('[Gateway] CDP client close failed:', err?.message || err);
+      });
     }
   });
 

@@ -83,8 +83,10 @@ const FINAL_ASSISTANT_RESULT_MARKERS = [
 const MARKER_REGEX_CACHE_MAX = 256;
 const _markerRegexCache = new Map();
 
+const MAX_REGEX_PATTERN_LENGTH = 512;
+
 function compileGuardedRegExp(pattern, flags = '', cache = null, cacheMax = 256) {
-  if (typeof pattern !== 'string' || pattern.length === 0) return null;
+  if (typeof pattern !== 'string' || pattern.length === 0 || pattern.length > MAX_REGEX_PATTERN_LENGTH) return null;
   const normalizedFlags = typeof flags === 'string' ? flags : '';
   const cacheKey = cache ? `${normalizedFlags}\0${pattern}` : null;
   if (cache && cache.has(cacheKey)) {

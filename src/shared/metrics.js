@@ -1,5 +1,6 @@
 'use strict';
 
+const crypto = require('crypto');
 const { getEnvWithFallback } = require('./utils');
 
 function getHistogramBuckets() {
@@ -422,7 +423,7 @@ const globalMetrics = new MetricsCollector({
 function createMetricsMiddleware(collector) {
   return function metricsMiddleware(req, res, next) {
     const startTime = Date.now();
-    const requestId = req.headers['x-request-id'] || `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const requestId = req.headers['x-request-id'] || `req_${crypto.randomUUID()}`;
     req.requestId = requestId;
 
     const originalEnd = res.end;

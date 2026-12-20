@@ -83,11 +83,13 @@ function inspectNativeCommandPanel(panel, excludedSelector = EXCLUDED_PANEL_CLOS
     highRiskWarningRe: defaultHighRiskWarningRe,
     actionLabelRe: defaultActionLabelRe
   };
+  const MAX_FALLBACK_PATTERN_LENGTH = 512;
   function resolvePattern(explicitRegex, source, flags, fallbackRegex) {
     if (explicitRegex instanceof RegExp) return explicitRegex;
-    if (typeof source !== 'string' || !source) return fallbackRegex;
+    if (typeof source !== 'string' || !source || source.length > MAX_FALLBACK_PATTERN_LENGTH) return fallbackRegex;
+    const safeFlags = typeof flags === 'string' ? flags.replace(/[^gimsuy]/g, '') : '';
     try {
-      return new RegExp(source, typeof flags === 'string' ? flags : '');
+      return new RegExp(source, safeFlags);
     } catch {
       return fallbackRegex;
     }

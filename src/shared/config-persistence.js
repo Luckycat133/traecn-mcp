@@ -78,10 +78,7 @@ function saveConfigFile(filePath, config, encryptionPassphrase) {
     ? secretVault.encryptObject(config, { passphrase: encryptionPassphrase })
     : config;
   const serialized = JSON.stringify(persisted, null, 2);
-  if (!writeFileAtomic0600(filePath, serialized, { encoding: 'utf8' })) {
-    fs.writeFileSync(filePath, serialized, 'utf8');
-  }
-  return true;
+  return writeFileAtomic0600(filePath, serialized, { encoding: 'utf8' });
 }
 
 module.exports = {

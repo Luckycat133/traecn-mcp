@@ -60,7 +60,9 @@ class BatchExecutor {
     const tasksToStart = pendingTasks.slice(0, availableSlots);
     for (const task of tasksToStart) task.status = 'executing';
     for (const task of tasksToStart) {
-      ctx._executeSingleBatchTask(batchId, task.taskId).catch(() => {});
+      ctx._executeSingleBatchTask(batchId, task.taskId).catch((err) => {
+        this.logger.warn('[Batch] Task dispatch failed:', err?.message || err);
+      });
     }
   }
 

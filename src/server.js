@@ -32,7 +32,8 @@ async function main() {
     const { server, gateway } = await startGateway({ host, port });
     gatewayInstance = gateway;
     const address = server.address();
-    const isCloud = host === '0.0.0.0' || (process.env.RENDER_EXTERNAL_HOSTNAME || process.env.RAILWAY_STATIC_URL);
+    const normalizedHost = String(host || '').trim().toLowerCase();
+    const isCloud = normalizedHost === '0.0.0.0' || normalizedHost === '::' || normalizedHost === '[::]' || (process.env.RENDER_EXTERNAL_HOSTNAME || process.env.RAILWAY_STATIC_URL);
     console.log(`[TraeCN MCP] Gateway started on ${address.address}:${address.port}`);
     console.log(`[TraeCN MCP] Mode: ${mockBridge ? 'mock-bridge' : 'live'}`);
     console.log(`[TraeCN MCP] Host: ${host}, Port: ${port}`);

@@ -438,20 +438,28 @@ async function clickByTextEx(client, selectors, text, options = {}) {
     const clickMode = arguments[6];
 
     const radixAvailable = (clickMode === 'radix') && (typeof window.__radixClick === 'function');
-    const regexCache = new Map();
+    const pageRegexCache = new Map();
+    const PAGE_REGEX_CACHE_MAX = 64;
 
     function matchOne(haystack) {
       if (typeof haystack !== 'string') return false;
       const candidate = trim ? haystack.trim() : haystack;
       if (isRegex) {
-        let re = regexCache.get(pattern);
+        let re = pageRegexCache.get(pattern);
         if (re === undefined) {
           try {
             re = new RegExp(pattern);
           } catch {
             re = null;
           }
-          regexCache.set(pattern, re);
+          if (pageRegexCache.size >= PAGE_REGEX_CACHE_MAX) {
+            const oldestKey = pageRegexCache.keys().next().value;
+            pageRegexCache.delete(oldestKey);
+          }
+          pageRegexCache.set(pattern, re);
+        } else {
+          pageRegexCache.delete(pattern);
+          pageRegexCache.set(pattern, re);
         }
         return re ? re.test(candidate) : false;
       }
