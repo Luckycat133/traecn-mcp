@@ -84,7 +84,7 @@ traecn-mcp quickstart --launch-trae
 
 In another terminal, run `traecn-mcp setup-mcp` to generate your host entry.
 
-Run `npm run verify` for local, non-live validation. See the
+Run `npm run verify` for local, non-live validation, or run the focused MCP suite directly via `node src/mcp/stdio-server.test.js` (paired with `src/mcp/lean-surface.test.js` and `src/mcp/protocol-conformance.test.js`). See the
 [compatibility matrix](docs/COMPATIBILITY.md),
 [distribution runbook](docs/DISTRIBUTION.md), and
 [channel ledger](docs/CHANNEL-LEDGER.md). For upgrades from 0.3.x, see the

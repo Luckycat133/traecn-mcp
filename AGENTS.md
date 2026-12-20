@@ -79,6 +79,7 @@ files are compatibility shims, not implementation owners.
 - `npm run test:trae-adapters`: replay sanitized TraeCN fixtures.
 - `npm run test:system`: run the real gateway against the mock bridge.
 - `npm run test:mcp-stdio-smoke`: spawn stdio MCP and verify discovery.
+- `node src/mcp/stdio-server.test.js`: focused stdio framing, task-pump, and frozen v5 contract checks.
 - `npm run verify`: repository-wide non-live gate.
 - `npm run test:release`: verified artifacts and clean-room mock task.
 - `npm run doctor`: diagnose local setup.

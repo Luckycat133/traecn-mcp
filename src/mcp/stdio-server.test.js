@@ -17,6 +17,11 @@ const {
   taskEventNotification,
   stableMcpClientId
 } = require('./stdio-server');
+const {
+  MCP_CONTRACT_VERSION,
+  MCP_TOOL_NAMES,
+  assertMcpContract
+} = require('./contract');
 const { createRunner } = require('../shared/test-runner');
 
 const runner = createRunner('stdio-server.test.js');
@@ -1056,6 +1061,32 @@ asyncTest('stdio permits legacy initialization after rejecting an unsupported mo
 
   assert.strictEqual(writes[0].error.code, -32022);
   assert.strictEqual(writes[1].result.protocolVersion, '2025-11-25');
+});
+
+test('frozen v5 MCP contract preserves exact 20-tool surface and order invariants', () => {
+  assert.strictEqual(MCP_CONTRACT_VERSION, 5);
+  assert.strictEqual(MCP_TOOL_NAMES.length, 20);
+  assert.ok(Object.isFrozen(MCP_TOOL_NAMES));
+
+  const tools = MCP_TOOL_NAMES.map(name => ({ name }));
+  assert.strictEqual(assertMcpContract(tools), tools);
+
+  const reordered = tools.slice().reverse();
+  assert.throws(() => assertMcpContract(reordered), /frozen order/);
+
+  const missingOne = tools.slice(0, -1);
+  assert.throws(() => assertMcpContract(missingOne), /exactly 20 tools/);
+});
+
+test('stdio decoder ignores blank lines and escapes regex metacharacters in error assertions', () => {
+  const decoder = new McpStdioDecoder();
+  const frames = decoder.push('\n\r\n{"id":7}\n');
+  assert.deepStrictEqual(frames, [{ framing: 'newline', message: { id: 7 } }]);
+
+  const escapeRegex = value => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const statusLabel = '503 [service-unavailable]';
+  const err = new Error(`Task event read failed with HTTP ${statusLabel}`);
+  assert.match(err.message, new RegExp(`HTTP ${escapeRegex(statusLabel)}`));
 });
 
 (async () => {

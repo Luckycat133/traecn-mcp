@@ -115,6 +115,14 @@ test('validateSchema: strings with pattern + length', () => {
   assert.equal(validateSchema('hello', { type: 'string', maxLength: 3 }).ok, false);
   assert.equal(validateSchema('req-123', { type: 'string', pattern: '^req-' }).ok, true);
   assert.equal(validateSchema('nope', { type: 'string', pattern: '^req-' }).ok, false);
+  const invalidPattern = validateSchema('abc', { type: 'string', pattern: '[unclosed' });
+  assert.equal(invalidPattern.ok, false);
+  assert.equal(invalidPattern.status, 400);
+  assert.match(invalidPattern.error, /Invalid schema pattern/);
+  const oversizedPattern = validateSchema('a', { type: 'string', pattern: 'a'.repeat(300) });
+  assert.equal(oversizedPattern.ok, false);
+  assert.equal(oversizedPattern.status, 400);
+  assert.match(oversizedPattern.error, /exceeds maximum length/);
 });
 
 test('validateSchema: numbers with min/max and integer flag', () => {

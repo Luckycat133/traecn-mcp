@@ -3,6 +3,21 @@
 const { StringDecoder } = require('string_decoder');
 
 const DEFAULT_MAX_BODY_BYTES = 1 * 1024 * 1024; // 1 MiB
+const MAX_PATTERN_LENGTH = 256;
+
+function compileSchemaPattern(pattern) {
+  if (typeof pattern !== 'string' || pattern.length === 0) {
+    return { ok: false, error: 'Invalid schema pattern' };
+  }
+  if (pattern.length > MAX_PATTERN_LENGTH) {
+    return { ok: false, error: `Schema pattern exceeds maximum length (${MAX_PATTERN_LENGTH})` };
+  }
+  try {
+    return { ok: true, regex: new RegExp(pattern) };
+  } catch (err) {
+    return { ok: false, error: `Invalid schema pattern: ${err.message}` };
+  }
+}
 
 /**
  * Read an incoming HTTP response stream into a UTF-8 string with a hard byte limit.
@@ -185,8 +200,14 @@ function validateSchema(value, schema) {
       if (schema.maxLength != null && value.length > schema.maxLength) {
         return { ok: false, status: 400, error: `String longer than ${schema.maxLength}` };
       }
-      if (schema.pattern && !(new RegExp(schema.pattern).test(value))) {
-        return { ok: false, status: 400, error: 'String does not match required pattern' };
+      if (schema.pattern != null) {
+        const compiled = compileSchemaPattern(schema.pattern);
+        if (!compiled.ok) {
+          return { ok: false, status: 400, error: compiled.error };
+        }
+        if (!compiled.regex.test(value)) {
+          return { ok: false, status: 400, error: 'String does not match required pattern' };
+        }
       }
       break;
     case 'number':

@@ -31,130 +31,18 @@ const DIALOG_BUTTON_SELECTOR = [
 
 const REVIEW_QUESTION_CARD_SELECTOR = '.ask-user-question-bottom-panel, .ask-user-question-card-container, [class*="ask-user-question-card"]';
 const NATIVE_REVIEW_OPTION_SELECTOR = '[class*="optionItem-"]:not([class*="optionItemOther-"])';
-const NATIVE_COMMAND_PANEL_SELECTOR = '.panel-Byyvlz';
+const {
+  NATIVE_COMMAND_PANEL_SELECTOR,
+  NOTIFICATION_SELECTOR,
+  EXCLUDED_PANEL_CLOSEST_SELECTOR,
+  nativeApprovalVisible,
+  inspectNativeCommandPanel,
+  isReviewScopeQuestionCard,
+  reviewQuestionButtonText,
+  _assessCommandApproval
+} = require('./dialog-assessment');
+
 const NATIVE_COMMAND_PANEL = Symbol('nativeCommandPanel');
-
-function nativeApprovalVisible(node, allowOffscreen = false) {
-  if (!node || node.offsetParent === null) return false;
-  const rect = node.getBoundingClientRect();
-  if (rect.width <= 0 || rect.height <= 0
-    || (!allowOffscreen && (rect.bottom < 0 || rect.top > window.innerHeight))) return false; // eslint-disable-line no-undef -- Serialized page-side helper.
-  for (let current = node; current; current = current.parentElement) {
-    const style = getComputedStyle(current); // eslint-disable-line no-undef -- Serialized page-side helper.
-    if (style.display === 'none' || style.visibility === 'hidden') return false;
-  }
-  return true;
-}
-
-function inspectNativeCommandPanel(panel) {
-  if (!nativeApprovalVisible(panel)
-    || panel.closest('.notifications-toasts, .notifications-list-container, .notification-toast, .notification-toast-container, .notification-list-item, pre, code, .markdown-renderer')) return null;
-  const title = panel.querySelector('.titleText-riH9wY');
-  const warning = panel.querySelector('.permissionDesc-r9VNEE');
-  const block = panel.querySelector('.commandBlock-FOjqqZ');
-  const commandNode = block?.querySelector('.commandText-rHrSgO');
-  if (!nativeApprovalVisible(title) || !nativeApprovalVisible(warning) || !nativeApprovalVisible(commandNode)) return null;
-  const question = String(title.textContent || '').trim();
-  const command = String(commandNode.textContent || '').trim();
-  if (!/^是否允许运行这个命令[？?]$/.test(question)
-    || !/检测到高风险命令/.test(warning.textContent || '') || !command) return null;
-  const actions = Array.from(panel.querySelectorAll('.confirmActionItem-R9PwIE')).flatMap(node => {
-    const labelNode = node.querySelector('.confirmActionLabel-FBOWQC');
-    const label = nativeApprovalVisible(labelNode) ? String(labelNode.textContent || '').trim() : '';
-    return nativeApprovalVisible(node) && /^(运行|跳过)$/.test(label) ? [{ node, label }] : [];
-  });
-  if (!actions.some(item => item.label === '运行') || !actions.some(item => item.label === '跳过')
-    || actions.some(item => item.node.getAttribute('aria-busy') === 'true')) return null;
-  const enabled = actions.filter(item => !item.node.disabled && item.node.getAttribute('disabled') === null
-    && item.node.getAttribute('aria-disabled') !== 'true' && item.node.getAttribute('data-disabled') !== 'true');
-  return enabled.length ? { question, command, actions: enabled } : null;
-}
-
-function isReviewScopeQuestionCard(card) {
-  if (card.matches('.ask-user-question-bottom-panel')) {
-    const title = card.querySelector('[class*="title-"]');
-    return /What would you like me to review\?|Review Scope/i.test(title?.textContent || '');
-  }
-  return /What would you like me to review\?|Review Scope|Latest commit changes|Uncommitted changes|Specific files or folder/i.test(card.textContent || '');
-}
-
-function reviewQuestionButtonText(node) {
-  function textWithoutKeyboardHint(current) {
-    if (!current || current.tagName === 'KBD') return '';
-    if (current.nodeType === 3) return current.textContent || '';
-    const children = Array.from(current.childNodes || []);
-    return children.length ? children.map(textWithoutKeyboardHint).join('') : (current.innerText || current.textContent || '');
-  }
-  return textWithoutKeyboardHint(node).replace(/\s+/g, ' ').trim();
-}
-
-function _assessCommandApproval(command) {
-  const value = String(command || '').replace(/\s+/g, ' ').trim();
-  if (!value) {
-    return { decision: 'agent_review', risk: 'unknown', reasonCodes: ['unknown_command'] };
-  }
-
-  const riskRules = [
-    {
-      pattern: /\bgit\s+(?:push|commit|reset|checkout|switch|clean|restore|rebase|merge|cherry-pick|tag)\b/i,
-      code: 'git_write_or_remote'
-    },
-    {
-      pattern: /\b(?:curl|wget|scp|sftp|ssh|nc|netcat|rsync)\b/i,
-      code: 'network_or_data_transfer'
-    },
-    {
-      pattern: /\b(?:rm|mv|cp|install|unlink|truncate|dd)\b|\b(?:npm|pnpm|yarn)\s+(?:install|add|remove|uninstall|publish)\b/i,
-      code: 'filesystem_or_package_write'
-    },
-    {
-      pattern: /\b(?:sudo|su|chmod|chown|launchctl|kill|pkill|killall)\b/i,
-      code: 'privilege_or_process_control'
-    },
-    {
-      pattern: /\bfind\b[^;&|]*(?:-delete|-exec(?:dir)?|-ok(?:dir)?|-fprint|-fprintf|-fls)\b/i,
-      code: 'filesystem_write_via_find'
-    },
-    {
-      pattern: /\bsed\b[^;&|]*(?:^|[;'"])[^;'"]*(?:w\s+\S+|e\s+\S+)/i,
-      code: 'filesystem_or_command_via_sed'
-    },
-    {
-      pattern: /\b(?:npm|pnpm|yarn)\s+(?:test|run)\b|\bnode\s+--test\b/i,
-      code: 'project_script_side_effects_unknown'
-    },
-    {
-      pattern: /\brg\b[^;&|]*--pre(?:-glob)?\b|\bgit\s+(?:diff|show|log)\b[^;&|]*(?:--ext-diff|--textconv)\b/i,
-      code: 'read_command_external_hook'
-    }
-  ];
-  for (const rule of riskRules) {
-    if (rule.pattern.test(value)) {
-      return { decision: 'agent_review', risk: 'high', reasonCodes: [rule.code] };
-    }
-  }
-
-  const withoutDevNull = value.replace(/\s*\d?>\s*\/dev\/null\b/g, '');
-  if (/(^|[^<])>{1,2}(?!\s*\/dev\/null)|<<|\x60|\$\(/.test(withoutDevNull)) {
-    return { decision: 'agent_review', risk: 'high', reasonCodes: ['shell_write_or_expansion'] };
-  }
-
-  const segments = withoutDevNull
-    .split(/\s*(?:&&|\|\||;|\|)\s*/)
-    .map(segment => segment.trim())
-    .filter(Boolean);
-  const readOnlySegmentPatterns = [
-    /^cd\s+\S+(?:\s+\S+)*$/i,
-    /^(?:pwd|ls|rg|grep|cat|head|tail|wc|stat)\b/i,
-    /^git\s+(?:status|diff|log|show|branch|rev-parse|ls-files)\b/i,
-    /^echo\b/i
-  ];
-  if (segments.length > 0 && segments.every(segment => readOnlySegmentPatterns.some(pattern => pattern.test(segment)))) {
-    return { decision: 'agent_review', risk: 'low', reasonCodes: ['explicit_command_review_required'] };
-  }
-
-  return { decision: 'agent_review', risk: 'unknown', reasonCodes: ['unknown_command'] };
-}
 
 async function checkForApprovalDialog(driver) {
   try {
@@ -163,7 +51,7 @@ async function checkForApprovalDialog(driver) {
         (function() {
           var reviewButtonText = ${reviewQuestionButtonText.toString()};
           var isReviewScopeQuestionCard = ${isReviewScopeQuestionCard.toString()};
-          var notificationSelector = '.notifications-toasts, .notifications-list-container, .notification-toast, .notification-toast-container, .notification-list-item';
+          var notificationSelector = ${safeJsValue(NOTIFICATION_SELECTOR)};
           var nativeApprovalVisible = ${nativeApprovalVisible.toString()};
           var inspectNativeCommandPanel = ${inspectNativeCommandPanel.toString()};
           var nativePanels = document.querySelectorAll(${safeJsValue(NATIVE_COMMAND_PANEL_SELECTOR)});
@@ -332,7 +220,7 @@ async function checkForApprovalDialog(driver) {
           }
 
           var bodyText = document.body.textContent || '';
-          var legacyExcludedSelector = notificationSelector + ', pre, code, .markdown-renderer, ' + ${safeJsValue(NATIVE_COMMAND_PANEL_SELECTOR)};
+          var legacyExcludedSelector = ${safeJsValue(EXCLUDED_PANEL_CLOSEST_SELECTOR)} + ', ' + ${safeJsValue(NATIVE_COMMAND_PANEL_SELECTOR)};
           if (document.querySelector(legacyExcludedSelector)) {
             // Known panels and quoted/notification content must not become a
             // pending approval through the legacy whole-page text fallback.
@@ -665,7 +553,7 @@ async function approveDialog(driver, action, options = {}) {
             return Array.from(document.querySelectorAll(${safeJsValue(NATIVE_COMMAND_PANEL_SELECTOR)})).some(function(panel) {
               var command = panel.querySelector('.commandText-rHrSgO');
               return nativeApprovalVisible(panel, true) && command
-                && !panel.closest('.notifications-toasts, .notifications-list-container, .notification-toast, .notification-toast-container, .notification-list-item, pre, code, .markdown-renderer')
+                && !panel.closest(${safeJsValue(EXCLUDED_PANEL_CLOSEST_SELECTOR)})
                 && String(command.textContent || '').trim() === ${safeJsValue(expectedCommand)};
             });
           })()`,
