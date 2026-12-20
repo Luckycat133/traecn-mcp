@@ -50,6 +50,59 @@ function commandEnumFromOpenClawManifest() {
   return commandTool?.parameters?.properties?.command?.enum || [];
 }
 
+function extractPackFiles(parsed) {
+  const entries = [];
+  const collectFromEntry = (entry) => {
+    if (!entry || typeof entry !== 'object' || !Array.isArray(entry.files)) return;
+    for (const file of entry.files) {
+      if (typeof file === 'string' && file.length > 0) {
+        entries.push(file);
+      } else if (file && typeof file.path === 'string' && file.path.length > 0) {
+        entries.push(file.path);
+      }
+    }
+  };
+
+  if (Array.isArray(parsed)) {
+    if (parsed.length > 0) {
+      collectFromEntry(parsed[0]);
+    }
+    return entries;
+  }
+  if (parsed && typeof parsed === 'object') {
+    collectFromEntry(parsed);
+  }
+  return entries;
+}
+
+function parseNpmPackJsonOutput(output) {
+  const trimmed = typeof output === 'string' ? output.trim() : '';
+  if (!trimmed) return [];
+
+  try {
+    const parsed = JSON.parse(trimmed);
+    const files = extractPackFiles(parsed);
+    if (files.length > 0 || Array.isArray(parsed) || (parsed && Array.isArray(parsed.files))) {
+      return files;
+    }
+  } catch {
+    // Fall back to NDJSON parsing below.
+  }
+
+  const files = [];
+  for (const line of trimmed.split(/\r?\n/)) {
+    const candidate = line.trim();
+    if (!candidate) continue;
+    try {
+      const parsedLine = JSON.parse(candidate);
+      files.push(...extractPackFiles(parsedLine));
+    } catch {
+      // Ignore non-JSON log lines.
+    }
+  }
+  return files;
+}
+
 function packedFiles() {
   const cachePath = fs.mkdtempSync(path.join(os.tmpdir(), 'traecnclaw-npm-cache-'));
   try {
@@ -58,7 +111,7 @@ function packedFiles() {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe']
     });
-    return JSON.parse(output)[0].files.map(file => file.path);
+    return parseNpmPackJsonOutput(output);
   } finally {
     fs.rmSync(cachePath, { recursive: true, force: true });
   }

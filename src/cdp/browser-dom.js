@@ -6,12 +6,16 @@ const _compiledRegexCache = new Map();
 
 function compileCachedRegExp(pattern, flags = '') {
   if (typeof pattern !== 'string' || pattern.length === 0) return null;
-  const cacheKey = `${flags}\0${pattern}`;
+  const normalizedFlags = typeof flags === 'string' ? flags : '';
+  const cacheKey = `${normalizedFlags}\0${pattern}`;
   if (_compiledRegexCache.has(cacheKey)) {
-    return _compiledRegexCache.get(cacheKey);
+    const cached = _compiledRegexCache.get(cacheKey);
+    _compiledRegexCache.delete(cacheKey);
+    _compiledRegexCache.set(cacheKey, cached);
+    return cached;
   }
   try {
-    const compiled = new RegExp(pattern, flags);
+    const compiled = new RegExp(pattern, normalizedFlags);
     if (_compiledRegexCache.size >= COMPILED_REGEX_CACHE_MAX) {
       const oldestKey = _compiledRegexCache.keys().next().value;
       _compiledRegexCache.delete(oldestKey);

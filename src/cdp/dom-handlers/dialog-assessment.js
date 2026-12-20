@@ -69,6 +69,9 @@ function nativeApprovalVisible(node, allowOffscreen = false) {
 }
 
 function inspectNativeCommandPanel(panel, excludedSelector = EXCLUDED_PANEL_CLOSEST_SELECTOR, selectors = null) {
+  const defaultQuestionTitleRe = /^是否允许运行这个命令[？?]$/;
+  const defaultHighRiskWarningRe = /检测到高风险命令/;
+  const defaultActionLabelRe = /^(运行|跳过)$/;
   const cfg = selectors || {
     title: '.titleText-riH9wY',
     warning: '.permissionDesc-r9VNEE',
@@ -76,13 +79,37 @@ function inspectNativeCommandPanel(panel, excludedSelector = EXCLUDED_PANEL_CLOS
     commandText: '.commandText-rHrSgO',
     actionItem: '.confirmActionItem-R9PwIE',
     actionLabel: '.confirmActionLabel-FBOWQC',
-    questionTitleRe: /^是否允许运行这个命令[？?]$/,
-    highRiskWarningRe: /检测到高风险命令/,
-    actionLabelRe: /^(运行|跳过)$/
+    questionTitleRe: defaultQuestionTitleRe,
+    highRiskWarningRe: defaultHighRiskWarningRe,
+    actionLabelRe: defaultActionLabelRe
   };
-  const questionTitleRe = cfg.questionTitleRe || new RegExp(cfg.questionTitleReSource, cfg.questionTitleReFlags || '');
-  const highRiskWarningRe = cfg.highRiskWarningRe || new RegExp(cfg.highRiskWarningReSource, cfg.highRiskWarningReFlags || '');
-  const actionLabelRe = cfg.actionLabelRe || new RegExp(cfg.actionLabelReSource, cfg.actionLabelReFlags || '');
+  function resolvePattern(explicitRegex, source, flags, fallbackRegex) {
+    if (explicitRegex instanceof RegExp) return explicitRegex;
+    if (typeof source !== 'string' || !source) return fallbackRegex;
+    try {
+      return new RegExp(source, typeof flags === 'string' ? flags : '');
+    } catch {
+      return fallbackRegex;
+    }
+  }
+  const questionTitleRe = resolvePattern(
+    cfg.questionTitleRe,
+    cfg.questionTitleReSource,
+    cfg.questionTitleReFlags,
+    defaultQuestionTitleRe
+  );
+  const highRiskWarningRe = resolvePattern(
+    cfg.highRiskWarningRe,
+    cfg.highRiskWarningReSource,
+    cfg.highRiskWarningReFlags,
+    defaultHighRiskWarningRe
+  );
+  const actionLabelRe = resolvePattern(
+    cfg.actionLabelRe,
+    cfg.actionLabelReSource,
+    cfg.actionLabelReFlags,
+    defaultActionLabelRe
+  );
   if (!nativeApprovalVisible(panel)
     || panel.closest(excludedSelector)) return null;
   const title = panel.querySelector(cfg.title);

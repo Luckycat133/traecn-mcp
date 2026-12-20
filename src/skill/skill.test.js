@@ -1245,6 +1245,85 @@ test('prompt layers compactJson produces compact (no pretty-print) output', () =
   expect(result.prompt.includes('"projectPath": "/p"')).toBe(false);
 });
 
+test('traecn-skill-helpers normalizes status, results, and error wrapping', async () => {
+  const helpers = require('./traecn-skill-helpers');
+  const { TraeCNSkillError } = require('./errors');
+
+  expect(helpers.unwrapResponse({ data: { ok: true } }).ok).toBe(true);
+  expect(helpers.unwrapResponse(null)).toBe(null);
+
+  const status = helpers.normalizeStatus({ data: { status: 'connected', version: '1.2.3', mockBridge: true } });
+  expect(status.connected).toBe(true);
+  expect(status.version).toBe('1.2.3');
+  expect(status.mock).toBe(true);
+
+  const failedRun = helpers.normalizeResult({ ok: false, error: 'CDP_DOWN', code: 'ECONNREFUSED' });
+  expect(failedRun.ok).toBe(false);
+  expect(failedRun.error).toBe('CDP_DOWN');
+  expect(failedRun.status).toBe('failed');
+
+  const queuedRun = helpers.normalizeResult({ status: 'queued', taskId: 't-1' });
+  expect(queuedRun.queued).toBe(true);
+  expect(queuedRun.taskId).toBe('t-1');
+
+  const pollErr = helpers.normalizePollResult({ status: 'error', error: 'BOOM' });
+  expect(pollErr.ok).toBe(false);
+  expect(pollErr.error).toBe('BOOM');
+
+  const vibeOpts = helpers.buildVibeQueueOptions({
+    task: 'ship',
+    steps: ['step-1', { task: 'step-2', autoContinue: false }],
+    reviewRequired: true
+  });
+  expect(vibeOpts.followupTasks.length).toBe(2);
+  expect(vibeOpts.followupTasks[0].reviewRequired).toBe(true);
+  expect(vibeOpts.followupTasks[1].autoContinue).toBe(false);
+
+  const customErr = TraeCNSkillError.taskIdMissing();
+  let rethrown = false;
+  try {
+    helpers.rethrowOrWrapTaskError(customErr, { task: 't' });
+  } catch (err) {
+    rethrown = err === customErr;
+  }
+  expect(rethrown).toBe(true);
+
+  let wrappedCode = null;
+  try {
+    helpers.rethrowOrWrapTaskError(new Error('raw'), { task: 't' });
+  } catch (err) {
+    wrappedCode = err.code;
+  }
+  expect(wrappedCode).toBe('TASK_FAILED');
+});
+
+test('TraeCNSkill delegateWithPoll handles queued completion and timeout', async () => {
+  const { TraeCNSkill, TraeCNSkillError } = require('./traecn-skill');
+  const skill = new TraeCNSkill();
+  skill._sleep = async () => {};
+
+  let polls = 0;
+  skill.client.delegate = async () => ({ status: 'queued', taskId: 'q-42' });
+  skill.client.getTaskStatus = async () => {
+    polls++;
+    if (polls === 1) return { status: 'queued' };
+    return { status: 'done', result: { text: 'finished', elapsedMs: 120 } };
+  };
+
+  const doneRes = await skill._delegateWithPoll('task', {}, { pollMaxAttempts: 3, pollIntervalMs: 1 });
+  expect(doneRes.text).toBe('finished');
+  expect(skill._lastTaskId).toBe('q-42');
+
+  skill.client.getTaskStatus = async () => ({ status: 'queued' });
+  let timedOut = false;
+  try {
+    await skill._delegateWithPoll('task', {}, { pollMaxAttempts: 2, pollIntervalMs: 1 });
+  } catch (err) {
+    timedOut = err instanceof TraeCNSkillError && err.code === 'QUEUE_TIMEOUT';
+  }
+  expect(timedOut).toBe(true);
+});
+
 async function runTests() {
   console.log(`[Skill Test] Found ${tests.length} tests`);
 

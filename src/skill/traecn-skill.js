@@ -4,39 +4,27 @@ const { TraeCNApiClient } = require('../client/traecnapi-client');
 const { TraeCNSkillError } = require('./errors');
 const { buildCodeReviewTask } = require('./review');
 const { KNOWN_MODELS } = require('../shared/models');
-
-/** _delegateWithPoll 的默认轮询参数 */
-const DEFAULT_POLL_MAX_ATTEMPTS = 40;
-const DEFAULT_POLL_INTERVAL_MS = 5000;
-
-/**
- * 解包网关响应，统一 `data.data || data` 取值模式。
- * @param {any} data - 原始响应
- * @returns {any} 解包后的负载
- * @private
- */
-function _unwrap(data) {
-  return (data && typeof data === 'object' && 'data' in data) ? data.data : data;
-}
-
-/** 设置区域的别名映射 */
-const SETTINGS_SECTIONS = {
-  general: '通用',
-  account: '账号',
-  accounts: '账号',
-  agents: '智能体',
-  mcp: 'MCP',
-  flow: '对话流',
-  dialog: '对话流',
-  cue: 'CUE',
-  model: '模型',
-  models: '模型',
-  context: '上下文',
-  rules: '规则和技能',
-  skills: '规则和技能',
-  beta: 'Beta',
-  about: '关于 TRAE'
-};
+const {
+  SETTINGS_SECTIONS,
+  rethrowOrWrapTaskError,
+  normalizeStatus,
+  normalizeResult,
+  normalizeQueueResult,
+  normalizePollResult,
+  normalizeCancelResult,
+  normalizeSettings,
+  normalizeSetResult,
+  normalizeApproveResult,
+  normalizeDialogStatus,
+  normalizeQueueStatus,
+  normalizeModel,
+  normalizeSection,
+  sleep,
+  buildDelegateOptions,
+  buildQueueOptions,
+  buildVibeQueueOptions,
+  delegateWithPoll
+} = require('./traecn-skill-helpers');
 
 /**
  * TraeCN Skill 主类
@@ -151,8 +139,7 @@ class TraeCNSkill {
 
       return this._normalizeResult(result);
     } catch (cause) {
-      if (cause instanceof TraeCNSkillError || (cause && cause.name === 'TraeCNSkillError')) throw cause;
-      throw TraeCNSkillError.taskFailed(cause, { task });
+      rethrowOrWrapTaskError(cause, { task });
     }
   }
 
@@ -177,8 +164,7 @@ class TraeCNSkill {
       this._lastTaskId = result.taskId || result.data?.taskId;
       return this._normalizeQueueResult(result);
     } catch (cause) {
-      if (cause instanceof TraeCNSkillError || (cause && cause.name === 'TraeCNSkillError')) throw cause;
-      throw TraeCNSkillError.taskFailed(cause, { task });
+      rethrowOrWrapTaskError(cause, { task });
     }
   }
 
@@ -198,8 +184,7 @@ class TraeCNSkill {
       const result = await this.client.getTaskStatus(id);
       return this._normalizePollResult(result);
     } catch (cause) {
-      if (cause instanceof TraeCNSkillError || (cause && cause.name === 'TraeCNSkillError')) throw cause;
-      throw TraeCNSkillError.taskFailed(cause, { taskId: id });
+      rethrowOrWrapTaskError(cause, { taskId: id });
     }
   }
 
@@ -222,8 +207,7 @@ class TraeCNSkill {
         ...result
       };
     } catch (cause) {
-      if (cause instanceof TraeCNSkillError || (cause && cause.name === 'TraeCNSkillError')) throw cause;
-      throw TraeCNSkillError.taskFailed(cause, { taskId: id });
+      rethrowOrWrapTaskError(cause, { taskId: id });
     }
   }
 
@@ -243,8 +227,7 @@ class TraeCNSkill {
       const result = await this.client.cancelTask(id);
       return this._normalizeCancelResult(result);
     } catch (cause) {
-      if (cause instanceof TraeCNSkillError || (cause && cause.name === 'TraeCNSkillError')) throw cause;
-      throw TraeCNSkillError.taskFailed(cause, { taskId: id, action: 'cancel' });
+      rethrowOrWrapTaskError(cause, { taskId: id, action: 'cancel' });
     }
   }
 
@@ -272,8 +255,7 @@ class TraeCNSkill {
       this._lastTaskId = result.taskId || result.data?.taskId;
       return this._normalizeQueueResult(result);
     } catch (cause) {
-      if (cause instanceof TraeCNSkillError || (cause && cause.name === 'TraeCNSkillError')) throw cause;
-      throw TraeCNSkillError.taskFailed(cause, { task });
+      rethrowOrWrapTaskError(cause, { task });
     }
   }
 
@@ -398,386 +380,34 @@ class TraeCNSkill {
     if (!input || typeof input.task !== 'string' || !input.task.trim()) {
       throw TraeCNSkillError.taskFailed(new Error('task is required'), { action: 'vibeWorkflow' });
     }
-    const steps = Array.isArray(input.steps)
-      ? input.steps
-      : (Array.isArray(input.followupTasks) ? input.followupTasks : []);
-    const autoContinue = input.autoContinue !== false;
-    const followupTasks = steps.map(step => {
-      if (typeof step === 'string') {
-        return { task: step, reviewRequired: input.reviewRequired === true, autoContinue };
-      }
-      return {
-        ...step,
-        reviewRequired: step.reviewRequired === true || input.reviewRequired === true,
-        autoContinue: typeof step.autoContinue === 'boolean' ? step.autoContinue : autoContinue
-      };
-    });
-    return this.queue(input.task, {
-      ...input,
-      background: input.background !== false,
-      forceBackground: input.forceBackground === true,
-      reviewRequired: input.reviewRequired === true,
-      autoContinue,
-      autoApproveDialog: input.autoApproveDialog === undefined ? 'auto' : input.autoApproveDialog,
-      followupTasks
-    });
+    return this.queue(input.task, buildVibeQueueOptions(input));
   }
 
-  /**
-   * 标准化状态数据
-   * @private
-   * @param {any} data - 原始数据
-   * @returns {object} 标准化的状态
-   */
-  _normalizeStatus(data) {
-    const d = _unwrap(data);
-    return {
-      ok: true,
-      status: d.status,
-      connected: d.status === 'connected',
-      version: d.version || null,
-      mock: d.mockBridge || false
-    };
-  }
+  _normalizeStatus(data) { return normalizeStatus(data); }
+  _normalizeResult(data) { return normalizeResult(data); }
+  _normalizeQueueResult(data) { return normalizeQueueResult(data); }
+  _normalizePollResult(data) { return normalizePollResult(data); }
+  _normalizeCancelResult(data) { return normalizeCancelResult(data); }
+  _normalizeSettings(data) { return normalizeSettings(data); }
+  _normalizeSetResult(data) { return normalizeSetResult(data); }
+  _normalizeApproveResult(data) { return normalizeApproveResult(data); }
+  _normalizeDialogStatus(data) { return normalizeDialogStatus(data); }
+  _normalizeQueueStatus(data) { return normalizeQueueStatus(data); }
+  _normalizeModel(model) { return normalizeModel(model); }
+  _normalizeSection(section) { return normalizeSection(section); }
+  _sleep(ms) { return sleep(ms); }
 
-  /**
-   * 标准化运行结果
-   * @private
-   * @param {any} data - 原始数据
-   * @returns {object} 标准化的结果
-   */
-  _normalizeResult(data) {
-    const d = _unwrap(data);
-
-    // Honest failure propagation: if the gateway (or any upstream) reported
-    // an explicit failure, surface it instead of rewriting it into a false
-    // success. This is what prevents `traecn_run_task` from returning
-    // ok:true when the TraeCN CDP endpoint is actually unreachable.
-    if (d.ok === false || d.error) {
-      return {
-        ok: false,
-        error: d.error || 'TASK_FAILED',
-        code: d.code || null,
-        message: d.message || null,
-        status: d.status || 'failed'
-      };
-    }
-
-    if (d.status === 'queued') {
-      return {
-        ok: true,
-        queued: true,
-        taskId: d.taskId,
-        status: 'queued'
-      };
-    }
-
-    return {
-      ok: true,
-      text: d.text || '',
-      status: d.stable ? 'stable' : 'unstable',
-      elapsed: d.elapsedMs || 0,
-      process: d.processText || null
-    };
-  }
-
-  /**
-   * 标准化队列结果
-   * @private
-   * @param {any} data - 原始数据
-   * @returns {object} 标准化的队列结果
-   */
-  _normalizeQueueResult(data) {
-    const d = _unwrap(data);
-    if (d.ok === false || d.error) {
-      return {
-        ok: false,
-        error: d.error || 'TASK_FAILED',
-        code: d.code || null,
-        message: d.message || null,
-        status: d.status || 'failed'
-      };
-    }
-    return {
-      ok: true,
-      queued: true,
-      taskId: d.taskId,
-      status: d.status,
-      queue: d.queueDetails || null
-    };
-  }
-
-  /**
-   * 标准化轮询结果
-   * @private
-   * @param {any} data - 原始数据
-   * @returns {object} 标准化的轮询结果
-   */
-  _normalizePollResult(data) {
-    const d = _unwrap(data);
-    const status = d.status || 'queued';
-
-    const result = { ok: true, status };
-
-    if (status === 'done' && d.result) {
-      result.text = d.result.text;
-      result.elapsed = d.result.elapsedMs;
-    }
-
-    if (d.elapsed) {
-      result.elapsed = d.elapsed;
-    }
-
-    if (d.error) {
-      result.error = d.error;
-      result.ok = false;
-    }
-
-    return result;
-  }
-
-  /**
-   * 标准化取消结果
-   * @private
-   * @param {any} data - 原始数据
-   * @returns {object} 标准化的取消结果
-   */
-  _normalizeCancelResult(_data) {
-    return { ok: true, cancelled: true };
-  }
-
-  /**
-   * 标准化设置结果
-   * @private
-   * @param {any} data - 原始数据
-   * @returns {object} 标准化的设置结果
-   */
-  _normalizeSettings(data) {
-    const d = _unwrap(data);
-    return { ok: true, section: d.section || null, content: d };
-  }
-
-  /**
-   * 标准化设置项结果
-   * @private
-   * @param {any} data - 原始数据
-   * @returns {object} 标准化的设置项结果
-   */
-  _normalizeSetResult(data) {
-    const d = _unwrap(data);
-    return { ok: true, label: d.label, value: d.value };
-  }
-
-  /**
-   * 标准化批准结果
-   * @private
-   * @param {any} data - 原始数据
-   * @returns {object} 标准化的批准结果
-   */
-  _normalizeApproveResult(data) {
-    const d = _unwrap(data);
-    return {
-      ok: true,
-      success: d.success,
-      action: d.action,
-      clicked: d.buttonClicked || null,
-      requiresAgentReview: d.requiresAgentReview === true,
-      risk: d.risk || null,
-      reasonCodes: d.reasonCodes || [],
-      command: d.command || null
-    };
-  }
-
-  /**
-   * 标准化对话框状态
-   * @private
-   * @param {any} data - 原始数据
-   * @returns {object} 标准化的对话框状态
-   */
-  _normalizeDialogStatus(data) {
-    const d = _unwrap(data);
-    return {
-      ok: true,
-      hasDialog: d.hasDialog || false,
-      type: d.dialogType || null,
-      question: d.question || null,
-      buttons: d.buttons || [],
-      canAutoApprove: d.canAutoApprove === true,
-      approvalDecision: d.approvalDecision || null,
-      risk: d.commandRisk || null,
-      reasonCodes: d.riskReasons || [],
-      command: d.command || null
-    };
-  }
-
-  /**
-   * 标准化队列状态
-   * @private
-   * @param {any} data - 原始数据
-   * @returns {object} 标准化的队列状态
-   */
-  _normalizeQueueStatus(data) {
-    const d = _unwrap(data);
-    return {
-      ok: true,
-      queued: d.queued || false,
-      position: d.position || null,
-      message: d.message || null
-    };
-  }
-
-  /**
-   * 标准化模型名称（支持模糊匹配）。
-   * 匹配优先级：精确（忽略大小写）> 前缀 > 子串；同层取首个匹配。
-   * 优先精确匹配可避免短输入被歧义子串结果抢先返回。
-   * @private
-   * @param {string} model - 模型名称
-   * @returns {string|null} 标准化的模型名称或 null
-   */
-  _normalizeModel(model) {
-    if (!model || typeof model !== 'string') return null;
-    const m = model.toLowerCase();
-
-    // 1. 精确匹配（忽略大小写）
-    for (const known of KNOWN_MODELS) {
-      if (known.toLowerCase() === m) return known;
-    }
-
-    // 2. 前缀匹配（请求是已知模型名的前缀）
-    for (const known of KNOWN_MODELS) {
-      if (known.toLowerCase().startsWith(m)) return known;
-    }
-
-    // 3. 子串匹配（请求是已知模型名的子串）
-    for (const known of KNOWN_MODELS) {
-      if (known.toLowerCase().includes(m)) return known;
-    }
-
-    return null;
-  }
-
-  /**
-   * 标准化设置区域
-   * @private
-   * @param {string|null} section - 区域名称
-   * @returns {string|null} 标准化的区域名称
-   */
-  _normalizeSection(section) {
-    if (!section) return null;
-    return SETTINGS_SECTIONS[section.toLowerCase()] || section;
-  }
-
-  /**
-   * 延时等待
-   * @private
-   * @param {number} ms - 毫秒数
-   * @returns {Promise<void>}
-   */
-  _sleep(ms) {
-    return new Promise(resolve => setTimeout(resolve, ms));
-  }
-
-  /**
-   * 委托任务并轮询完成
-   * @private
-   * @param {string} task - 任务描述
-   * @param {object} delegateOpts - 透传给 client.delegate 的选项
-   * @param {object} [pollOpts] - 轮询控制参数
-   * @param {number} [pollOpts.pollMaxAttempts] - 最大轮询次数
-   * @param {number} [pollOpts.pollIntervalMs] - 轮询间隔毫秒
-   * @returns {Promise<any>} 任务结果
-   */
   async _delegateWithPoll(task, delegateOpts, pollOpts = {}) {
-    const result = await this.client.delegate(task, delegateOpts);
-
-    const d = _unwrap(result);
-
-    if (d.status === 'queued') {
-      const taskId = d.taskId;
-      // 记住 taskId，使后续 poll()/cancel()/wait() 无需显式传参即可复用
-      if (taskId) this._lastTaskId = taskId;
-      const maxAttempts = pollOpts.pollMaxAttempts || DEFAULT_POLL_MAX_ATTEMPTS;
-      const interval = pollOpts.pollIntervalMs || DEFAULT_POLL_INTERVAL_MS;
-
-      for (let i = 0; i < maxAttempts; i++) {
-        await this._sleep(interval);
-        const poll = await this.client.getTaskStatus(taskId);
-        const pd = _unwrap(poll);
-        const status = pd.status;
-
-        if (status === 'done') {
-          return pd.result || pd;
-        }
-
-        if (status === 'error' || status === 'queue_timeout' || status === 'cancelled') {
-          return poll;
-        }
-      }
-
-      throw TraeCNSkillError.queueTimeout(taskId, maxAttempts);
-    }
-
-    return result;
+    return delegateWithPoll(this, task, delegateOpts, pollOpts);
   }
 
-  /**
-   * 从用户选项构建同步 delegate 调用的选项对象。
-   * 集中映射避免 run/queue 两处分别罗列导致漂移。
-   * @private
-   * @param {object} opts - 用户运行选项
-   * @param {object} [overrides] - 额外覆盖字段
-   * @returns {object} delegate 选项
-   */
   _buildDelegateOptions(opts, overrides = {}) {
-    return {
-      projectPath: opts.projectPath,
-      includeProcessText: opts.includeProcess,
-      reviewRequired: opts.reviewRequired,
-      autoContinue: opts.autoContinue,
-      followupTasks: opts.followupTasks,
-      completionChecks: opts.completionChecks,
-      notifyUrl: opts.notifyUrl,
-      fallbackModels: opts.fallbackModels,
-      autoModelFallback: opts.autoModelFallback,
-      modelProbeIntervalMs: opts.modelProbeIntervalMs,
-      ...overrides
-    };
+    return buildDelegateOptions(opts, overrides);
   }
 
-  /**
-   * 从用户选项构建异步 delegateAsync 调用的选项对象。
-   * @private
-   * @param {object} opts - 用户队列选项
-   * @param {object} [overrides] - 额外覆盖字段
-   * @returns {object} delegateAsync 选项
-   */
   _buildQueueOptions(opts, overrides = {}) {
-    return {
-      projectPath: opts.projectPath,
-      chatId: opts.chatId,
-      waitForQueue: opts.waitForQueue !== false,
-      background: opts.background,
-      forceBackground: opts.forceBackground,
-      reviewRequired: opts.reviewRequired,
-      autoContinue: opts.autoContinue,
-      followupTasks: opts.followupTasks,
-      completionChecks: opts.completionChecks,
-      autoApproveDialog: opts.autoApproveDialog,
-      notifyUrl: opts.notifyUrl,
-      fallbackModels: opts.fallbackModels,
-      autoModelFallback: opts.autoModelFallback,
-      modelProbeIntervalMs: opts.modelProbeIntervalMs,
-      maxQueueWaitMs: opts.maxQueueWaitMs,
-      queueMaxWaitMs: opts.queueMaxWaitMs,
-      soloChat: opts.soloChat,
-      soloChatIndex: opts.soloChatIndex,
-      soloChatTitleIncludes: opts.soloChatTitleIncludes,
-      soloChatTextIncludes: opts.soloChatTextIncludes,
-      newChat: opts.newChat,
-      ...overrides
-    };
+    return buildQueueOptions(opts, overrides);
   }
-
   // ── Shared singleton management ─────────────────────────────────────
   //
   // Both index.js and simple-api.js need a process-wide singleton so that

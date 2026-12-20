@@ -83,34 +83,49 @@ const FINAL_ASSISTANT_RESULT_MARKERS = [
 const MARKER_REGEX_CACHE_MAX = 256;
 const _markerRegexCache = new Map();
 
-function getNormalizedGlobalRegex(pattern) {
-  if (!pattern || typeof pattern.source !== 'string') return null;
-  const sourceFlags = typeof pattern.flags === 'string' ? pattern.flags : '';
-  const flags = sourceFlags.includes('g') ? sourceFlags : `${sourceFlags}g`;
-  const cacheKey = `${flags}\0${pattern.source}`;
-  if (_markerRegexCache.has(cacheKey)) {
-    const cached = _markerRegexCache.get(cacheKey);
-    cached.lastIndex = 0;
+function compileGuardedRegExp(pattern, flags = '', cache = null, cacheMax = 256) {
+  if (typeof pattern !== 'string' || pattern.length === 0) return null;
+  const normalizedFlags = typeof flags === 'string' ? flags : '';
+  const cacheKey = cache ? `${normalizedFlags}\0${pattern}` : null;
+  if (cache && cache.has(cacheKey)) {
+    const cached = cache.get(cacheKey);
+    cache.delete(cacheKey);
+    cache.set(cacheKey, cached);
     return cached;
   }
   let compiled;
   try {
-    compiled = new RegExp(pattern.source, flags);
+    compiled = new RegExp(pattern, normalizedFlags);
   } catch {
-    try {
-      compiled = new RegExp(pattern.source, sourceFlags.replace(/g/g, '') + 'g');
-    } catch {
+    if (normalizedFlags.includes('g')) {
+      const dedupedFlags = `${normalizedFlags.replace(/g/g, '')}g`;
+      try {
+        compiled = new RegExp(pattern, dedupedFlags);
+      } catch {
+        return null;
+      }
+    } else {
       return null;
     }
   }
-  if (compiled) {
-    if (_markerRegexCache.size >= MARKER_REGEX_CACHE_MAX) {
-      const oldestKey = _markerRegexCache.keys().next().value;
-      _markerRegexCache.delete(oldestKey);
+  if (!compiled) return null;
+  if (cache) {
+    if (cache.size >= cacheMax) {
+      const oldestKey = cache.keys().next().value;
+      cache.delete(oldestKey);
     }
-    _markerRegexCache.set(cacheKey, compiled);
-    compiled.lastIndex = 0;
+    cache.set(cacheKey, compiled);
   }
+  return compiled;
+}
+
+function getNormalizedGlobalRegex(pattern) {
+  if (!pattern || typeof pattern.source !== 'string') return null;
+  const sourceFlags = typeof pattern.flags === 'string' ? pattern.flags : '';
+  const flags = sourceFlags.includes('g') ? sourceFlags : `${sourceFlags}g`;
+  const compiled = compileGuardedRegExp(pattern.source, flags, _markerRegexCache, MARKER_REGEX_CACHE_MAX);
+  if (!compiled) return null;
+  compiled.lastIndex = 0;
   return compiled;
 }
 

@@ -4,6 +4,8 @@ const { StringDecoder } = require('string_decoder');
 
 const DEFAULT_MAX_BODY_BYTES = 1 * 1024 * 1024; // 1 MiB
 const MAX_PATTERN_LENGTH = 256;
+const MAX_COMPILED_PATTERN_CACHE = 256;
+const compiledPatternCache = new Map();
 
 function compileSchemaPattern(pattern) {
   if (typeof pattern !== 'string' || pattern.length === 0) {
@@ -12,11 +14,26 @@ function compileSchemaPattern(pattern) {
   if (pattern.length > MAX_PATTERN_LENGTH) {
     return { ok: false, error: `Schema pattern exceeds maximum length (${MAX_PATTERN_LENGTH})` };
   }
+  const cached = compiledPatternCache.get(pattern);
+  if (cached) {
+    compiledPatternCache.delete(pattern);
+    compiledPatternCache.set(pattern, cached);
+    return { ok: true, regex: cached };
+  }
+  let regex;
   try {
-    return { ok: true, regex: new RegExp(pattern) };
+    regex = new RegExp(pattern);
   } catch (err) {
     return { ok: false, error: `Invalid schema pattern: ${err.message}` };
   }
+  if (compiledPatternCache.size >= MAX_COMPILED_PATTERN_CACHE) {
+    const oldestKey = compiledPatternCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      compiledPatternCache.delete(oldestKey);
+    }
+  }
+  compiledPatternCache.set(pattern, regex);
+  return { ok: true, regex };
 }
 
 /**
