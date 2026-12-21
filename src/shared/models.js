@@ -1,3 +1,5 @@
+'use strict';
+
 // Shared model catalogue — single source of truth for model lists used across the codebase.
 // Last synced from live Trae CN instance on 2026-07-23.
 
