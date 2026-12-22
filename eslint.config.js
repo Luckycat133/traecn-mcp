@@ -53,7 +53,7 @@ const NODE_GLOBALS = {
 };
 
 const SHARED_RULES = {
-  'no-unused-vars': ['warn', { argsIgnorePattern: '^_', varsIgnorePattern: '^_' }],
+  'no-unused-vars': ['error', { argsIgnorePattern: '^_', varsIgnorePattern: '^_' }],
   'no-undef': 'error',
   'no-console': 'off',
   'prefer-const': 'warn',
