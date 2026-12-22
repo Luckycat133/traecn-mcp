@@ -2,7 +2,7 @@
 
 const assert = require('assert');
 const http = require('http');
-const mcpServer = require('./mcp-server');
+const mcpServer = require('../../mcp-server');
 const {
   MCP_CONTRACT_VERSION,
   MCP_TOOL_NAMES,
@@ -11,7 +11,7 @@ const {
   callTool,
   mcpAuth
 } = mcpServer;
-const { ApiKeyManager } = require('./src/shared/api-key-manager');
+const { ApiKeyManager } = require('../../src/shared/api-key-manager');
 
 process.env.TRAECN_API_KEYS_ENABLED = '1';
 
@@ -256,7 +256,7 @@ async function test(name, fn) {
 
   await test('tool metadata and results expose structured JSON', async () => {
     assert.ok(MCP_TOOLS.every(tool => tool.outputSchema));
-    const synthetic = require('./src/mcp/tools').asMcpContent({ ok: true, count: 1 });
+    const synthetic = require('../../src/mcp/tools').asMcpContent({ ok: true, count: 1 });
     assert.deepStrictEqual(synthetic.structuredContent, { ok: true, count: 1 });
     assert.strictEqual(synthetic.isError, false);
   });

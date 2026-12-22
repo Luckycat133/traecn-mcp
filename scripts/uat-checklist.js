@@ -42,7 +42,7 @@ const soloChatHandlerSource = [
 ].join('\n');
 const soloCleanupSource = `${domDriverSource}\n${soloChatHandlerSource}`;
 const domDriverTestSource = fs.readFileSync(path.join(root, 'src/cdp/dom-driver.test.js'), 'utf8');
-const mcpTestSource = fs.readFileSync(path.join(root, 'mcp-server.test.js'), 'utf8');
+const mcpTestSource = fs.readFileSync(path.join(root, 'src', 'mcp', 'mcp-server.test.js'), 'utf8');
 const skillTestSource = fs.readFileSync(path.join(root, 'src/skill/skill.test.js'), 'utf8');
 assert.ok(liveUatSource.includes('--require-ready'), 'scripts/live-uat.js must support --require-ready');
 assert.ok(liveUatSource.includes('nextSteps'), 'scripts/live-uat.js must emit readiness diagnostics');
