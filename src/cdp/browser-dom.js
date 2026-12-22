@@ -442,7 +442,9 @@ async function clickByTextEx(client, selectors, text, options = {}) {
     const regexFlags = arguments[7] || '';
 
     const radixAvailable = (clickMode === 'radix') && (typeof window.__radixClick === 'function');
-    const pageRegexCache = new Map();
+    const pageRegexCache = (window.__traecnPageRegexCache instanceof Map)
+      ? window.__traecnPageRegexCache
+      : (window.__traecnPageRegexCache = new Map());
     const PAGE_REGEX_CACHE_MAX = 64;
 
     function matchOne(haystack) {
