@@ -370,7 +370,11 @@ async function main() {
   const soloCleanupSource = `${domDriverSource}\n${soloChatHandlerSource}`;
   const domDriverTestSource = readFile('src/cdp/dom-driver.test.js');
   const liveUatSource = readFile('scripts/live-uat.js');
-  const longQueueProofSource = readFile('scripts/long-queue-proof.js');
+  const longQueueProofSource = [
+    readFile('scripts/long-queue-proof.js'),
+    readFile('scripts/long-queue-proof-report.js'),
+    readFile('scripts/long-queue-proof-runner.js')
+  ].join('\n');
   const cliSource = [
     readFile('scripts/traecn-cli.js'),
     readFile('scripts/traecn-cli-ops.js'),

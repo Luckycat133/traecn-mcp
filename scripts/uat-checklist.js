@@ -32,8 +32,17 @@ assert.ok(fs.existsSync(path.join(root, 'scripts/coverage-audit.js')), 'scripts/
 assert.ok(fs.existsSync(path.join(root, 'scripts/long-queue-proof.js')), 'scripts/long-queue-proof.js is missing');
 const liveUatSource = fs.readFileSync(path.join(root, 'scripts/live-uat.js'), 'utf8');
 const acceptanceAuditSource = fs.readFileSync(path.join(root, 'scripts/acceptance-audit.js'), 'utf8');
-const cliSource = fs.readFileSync(path.join(root, 'scripts/traecn-cli.js'), 'utf8');
-const longQueueProofSource = fs.readFileSync(path.join(root, 'scripts/long-queue-proof.js'), 'utf8');
+const cliSource = [
+  fs.readFileSync(path.join(root, 'scripts/traecn-cli.js'), 'utf8'),
+  fs.readFileSync(path.join(root, 'scripts/traecn-cli-ops.js'), 'utf8'),
+  fs.readFileSync(path.join(root, 'scripts/traecn-cli-wait.js'), 'utf8'),
+  fs.readFileSync(path.join(root, 'scripts/traecn-cli-cleanup.js'), 'utf8')
+].join('\n');
+const longQueueProofSource = [
+  fs.readFileSync(path.join(root, 'scripts/long-queue-proof.js'), 'utf8'),
+  fs.readFileSync(path.join(root, 'scripts/long-queue-proof-report.js'), 'utf8'),
+  fs.readFileSync(path.join(root, 'scripts/long-queue-proof-runner.js'), 'utf8')
+].join('\n');
 const gatewayTestSource = fs.readFileSync(path.join(root, 'src/http/gateway.test.js'), 'utf8');
 const domDriverSource = fs.readFileSync(path.join(root, 'src/cdp/dom-driver.js'), 'utf8');
 const soloChatHandlerSource = [
@@ -217,6 +226,8 @@ for (const requiredFile of [
   'scripts/acceptance-audit.js',
   'scripts/coverage-audit.js',
   'scripts/long-queue-proof.js',
+  'scripts/long-queue-proof-report.js',
+  'scripts/long-queue-proof-runner.js',
   'scripts/live-uat.js',
   'src/shared/operation-confirmation.js',
   'src/skill/review.js',
