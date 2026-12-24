@@ -1,6 +1,6 @@
 # TraeCN MCP Channel Ledger
 
-Last checked: 2026-12-04 (Asia/Shanghai). Latest verified public GitHub Release & canonical Homebrew/Glama pin: `v0.7.1`. Current refactor mainline source version: `0.7.5` (unpublished source snapshot).
+Last checked: 2026-12-23 (Asia/Shanghai). Latest verified public GitHub Release & canonical Homebrew/Glama pin: `v0.7.1`. Current refactor mainline source version: `0.7.5` (unpublished source snapshot on `refactor/audit-20261220`).
 
 Status meanings:
 
@@ -23,8 +23,8 @@ verified listing, and a directory scan is not a runtime test.
 
 | Channel | Current public / source state | Evidence / boundary | Status |
 | --- | --- | --- | --- |
-| Public repository `main` | [`Luckycat133/traecn-mcp`](https://github.com/Luckycat133/traecn-mcp) `main` is at `05872cba29984e97bb434580cbe007c158274468` | Consolidates GitHub Releases, canonical Homebrew tap formula, and Glama inspection recipe in one public repository | verified |
-| Refactor mainline (`0.7.5`) | `package.json` version `0.7.5` on `chore/refactor-traecn-main-20261129` | Source-only refactor branch; no `v0.7.2`–`v0.7.5` GitHub Release tags, npm uploads, or formula bumps have been published | ready |
+| Public repository `main` | [`Luckycat133/traecn-mcp`](https://github.com/Luckycat133/traecn-mcp) `main` is at `0b022370b288a9e0324d2e2bee0faea1441d7353` | Consolidates GitHub Releases, canonical Homebrew tap formula, and Glama inspection recipe in one public repository | verified |
+| Refactor mainline (`0.7.5`) | `package.json` version `0.7.5` on `refactor/audit-20261220` | Source-only refactor branch incorporating decomposed gateway/web-console modules, iterator-backed `src/http/task-lookup.js` short-circuit queue scans, and complete 4-file CLI packaging (`scripts/traecn-cli.js`, `traecn-cli-cleanup.js`, `traecn-cli-ops.js`, `traecn-cli-wait.js`) verified across npm tarball and MCPB bundle; no `v0.7.2`–`v0.7.5` GitHub Release tags, npm uploads, or formula bumps have been published | ready |
 | Public GitHub Release (`v0.7.1`) | [`v0.7.1`](https://github.com/Luckycat133/traecn-mcp/releases/tag/v0.7.1) from source `42aa3c53daa9d4d4756e7ab4d5c3229d669c8067` ([release run 44979815913](https://github.com/Luckycat133/traecn-mcp/actions/runs/44979815913)) | Six public release assets verified against `distribution/homebrew/public-release.json`; server tarball SHA-256 is `c98e0e251487872604dc143464b3b647d94a44af5c30f4c5af0f5023650f7db8` | verified |
 | Canonical in-repo Homebrew formula | [`Formula/traecnclaw.rb`](../Formula/traecnclaw.rb) updated in `fd3a497731d98f689d731873013703a2edd8894f` | Pins the verified `v0.7.1` GitHub Release tarball and exercises `brew test` 20-tool stdio discovery on macOS | verified |
 | Glama inspection `Dockerfile` | [`Dockerfile`](../Dockerfile) aligned in `05872cba29984e97bb434580cbe007c158274468` | Pins the verified `v0.7.1` GitHub Release tarball and SHA-256 for Linux schema inspection only | ready |
