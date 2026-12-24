@@ -32,16 +32,28 @@ test('writes new file atomically with 0600 mode and creates parent directory', (
   }
 });
 
-test('overwrites existing regular file and coerces non-string content', () => {
+test('overwrites existing regular file, coerces primitives, and preserves binary Buffer bytes', () => {
   const dir = makeTempDir();
   try {
     const target = path.join(dir, 'counter.txt');
     assert.strictEqual(writeFileAtomic0600(target, 'first'), true);
     assert.strictEqual(writeFileAtomic0600(target, 42), true);
     assert.strictEqual(fs.readFileSync(target, 'utf8'), '42');
+
+    const binTarget = path.join(dir, 'payload.bin');
+    const rawBytes = Buffer.from([0x00, 0xff, 0xfe, 0x80, 0x42]);
+    assert.strictEqual(writeFileAtomic0600(binTarget, rawBytes), true);
+    assert.strictEqual(Buffer.compare(fs.readFileSync(binTarget), rawBytes), 0);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('rejects invalid non-string, blank, or NUL-byte file paths immediately', () => {
+  assert.strictEqual(writeFileAtomic0600(null, 'x'), false);
+  assert.strictEqual(writeFileAtomic0600('', 'x'), false);
+  assert.strictEqual(writeFileAtomic0600('   ', 'x'), false);
+  assert.strictEqual(writeFileAtomic0600('/tmp/bad\0path.json', 'x'), false);
 });
 
 test('refuses to overwrite a symlink and leaves target intact', () => {

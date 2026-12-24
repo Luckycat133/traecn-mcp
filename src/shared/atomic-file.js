@@ -28,15 +28,19 @@ function cleanupStaleTempFiles(dir, baseName, maxAgeMs = 60 * 60 * 1000) {
 }
 
 function writeFileAtomic0600(filePath, content, options = {}) {
+  if (typeof filePath !== 'string' || !filePath.trim() || filePath.includes('\0')) {
+    return false;
+  }
   const encoding = options.encoding || 'utf8';
   const dirMode = options.dirMode ?? 0o700;
   const fileMode = options.fileMode ?? 0o600;
   const staleMaxAgeMs = options.staleTempMaxAgeMs ?? 60 * 60 * 1000;
   let tmpPath = null;
+  let fd = null;
   try {
     try {
       const existingStat = fs.lstatSync(filePath);
-      if (existingStat.isSymbolicLink()) {
+      if (existingStat.isSymbolicLink() || !existingStat.isFile()) {
         return false;
       }
     } catch (statErr) {
@@ -50,13 +54,39 @@ function writeFileAtomic0600(filePath, content, options = {}) {
     cleanupStaleTempFiles(dir, path.basename(filePath), staleMaxAgeMs);
     const suffix = `${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
     tmpPath = path.join(dir, `.${path.basename(filePath)}.${suffix}.tmp`);
-    const payload = typeof content === 'string' ? content : String(content);
-    fs.writeFileSync(tmpPath, payload, { encoding, mode: fileMode, flag: 'wx' });
-    fs.chmodSync(tmpPath, fileMode);
+    const isBinary = Buffer.isBuffer(content) || content instanceof Uint8Array;
+    const payload = isBinary ? content : typeof content === 'string' ? content : String(content);
+
+    const openFlags =
+      (fs.constants?.O_CREAT ?? 0) |
+      (fs.constants?.O_EXCL ?? 0) |
+      (fs.constants?.O_WRONLY ?? 0);
+    fd = openFlags
+      ? fs.openSync(tmpPath, openFlags, fileMode)
+      : fs.openSync(tmpPath, 'wx', fileMode);
+    if (process.platform !== 'win32') {
+      fs.fchmodSync(fd, fileMode);
+    }
+    if (isBinary) {
+      fs.writeFileSync(fd, payload);
+    } else {
+      fs.writeFileSync(fd, payload, { encoding });
+    }
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+
     fs.renameSync(tmpPath, filePath);
     tmpPath = null;
     return true;
   } catch {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
     if (tmpPath) {
       try {
         fs.unlinkSync(tmpPath);
@@ -69,5 +99,5 @@ function writeFileAtomic0600(filePath, content, options = {}) {
 }
 
 module.exports = {
-  writeFileAtomic0600
+  writeFileAtomic0600,
 };
