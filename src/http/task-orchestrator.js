@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const completionChecksPolicy = require('./completion-checks');
 const { isGenericQueueProbeTask, withoutTaskTrace } = require('../shared/utils');
 const { TraeCNAutomationError } = require('../cdp/errors');
+const { findTask } = require('./task-lookup');
 const { resolveQueueWaitDeadlines } = require('./queue-wait-policy');
 
 /**
@@ -296,8 +297,7 @@ class TaskOrchestrator {
     const legacyFingerprint = request && typeof request === 'object'
       ? this.fingerprintTaskRequest(request, 1)
       : null;
-    const ownedTask = Array.from(this.taskQueue.values())
-      .find(task => task && task.idempotencyKey === idempotencyKey);
+    const ownedTask = findTask(this.taskQueue.values(), task => task && task.idempotencyKey === idempotencyKey);
     if (ownedTask) {
       const legacy = ownedTask.idempotencyFingerprintVersion === undefined
         || ownedTask.idempotencyFingerprintVersion === 1;
