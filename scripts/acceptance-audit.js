@@ -381,7 +381,7 @@ async function main() {
     readFile('scripts/traecn-cli-wait.js'),
     readFile('scripts/traecn-cli-cleanup.js')
   ].join('\n');
-  const mcpTestSource = readFile('mcp-server.test.js');
+  const mcpTestSource = readFile('src/mcp/mcp-server.test.js');
   const skillSource = [readFile('src/skill/traecn-skill.js'), readFile('src/skill/traecn-skill-helpers.js')].join('\n');
   const skillTestSource = readFile('src/skill/skill.test.js');
   const commandSetSource = readFile('src/client/command-set.js');

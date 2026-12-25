@@ -29,3 +29,4 @@ inspect-report.json
 .gemini/.prompts.json.lock
 # Local browser automation snapshots
 .playwright-cli/
+.agent-context-migration/

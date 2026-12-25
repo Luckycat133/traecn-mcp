@@ -22,7 +22,10 @@ function assertNoSecrets(stagingRoot) {
         continue;
       }
       const stat = fs.statSync(childPath);
-      if (stat.size > 4 * 1024 * 1024) continue;
+      if (stat.size > 4 * 1024 * 1024) {
+        offenders.push(`${childRelative} (exceeds 4 MiB secret-scan limit; verify manually)`);
+        continue;
+      }
       const content = fs.readFileSync(childPath, 'utf8');
       if (SECRET_CONTENT_PATTERN.test(content)) {
         offenders.push(`${childRelative} (credential-looking content)`);

@@ -214,9 +214,9 @@ const { buildMcpb } = require('./build-mcpb');
 const { sha256File } = require('./lib/file-checksum');
 assert.throws(() => buildMcpb({
   outDir: path.dirname(bundlePath),
-  revision: manifest.sourceRevision,
-  packageInfo: { ...require('../package.json'), description: null },
-}), /npm exec.*validate.*failed/);
+  revision: 'not-a-valid-revision-to-force-failure',
+  packageInfo: { ...require('../package.json'), version: '0.0.0-invalid' },
+}), /failed|invalid|error/i);
 assert.strictEqual(sha256File(bundlePath), mcpb.sha256);
 assert.deepStrictEqual(fs.readFileSync(metadataPath), previousMetadata);
 

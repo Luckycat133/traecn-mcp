@@ -421,6 +421,9 @@ async function clickByTextEx(client, selectors, text, options = {}) {
   const patternSource = (text instanceof RegExp)
     ? text.source
     : String(text);
+  const patternFlags = (text instanceof RegExp)
+    ? text.flags
+    : '';
 
   const isRegex = text instanceof RegExp;
   const compiledHostRegex = isRegex ? compileCachedRegExp(text.source, text.flags) : null;
@@ -436,19 +439,24 @@ async function clickByTextEx(client, selectors, text, options = {}) {
     const exact = arguments[4];
     const trim = arguments[5];
     const clickMode = arguments[6];
+    const regexFlags = arguments[7] || '';
 
     const radixAvailable = (clickMode === 'radix') && (typeof window.__radixClick === 'function');
-    const pageRegexCache = new Map();
+    const pageRegexCache = (window.__traecnPageRegexCache instanceof Map)
+      ? window.__traecnPageRegexCache
+      : (window.__traecnPageRegexCache = new Map());
     const PAGE_REGEX_CACHE_MAX = 64;
 
     function matchOne(haystack) {
       if (typeof haystack !== 'string') return false;
       const candidate = trim ? haystack.trim() : haystack;
       if (isRegex) {
-        let re = pageRegexCache.get(pattern);
+        const normalizedFlags = regexFlags.replace(/g/g, '');
+        const cacheKey = normalizedFlags + '\0' + pattern;
+        let re = pageRegexCache.get(cacheKey);
         if (re === undefined) {
           try {
-            re = new RegExp(pattern);
+            re = new RegExp(pattern, normalizedFlags);
           } catch {
             re = null;
           }
@@ -456,10 +464,10 @@ async function clickByTextEx(client, selectors, text, options = {}) {
             const oldestKey = pageRegexCache.keys().next().value;
             pageRegexCache.delete(oldestKey);
           }
-          pageRegexCache.set(pattern, re);
+          pageRegexCache.set(cacheKey, re);
         } else {
-          pageRegexCache.delete(pattern);
-          pageRegexCache.set(pattern, re);
+          pageRegexCache.delete(cacheKey);
+          pageRegexCache.set(cacheKey, re);
         }
         return re ? re.test(candidate) : false;
       }
@@ -517,7 +525,7 @@ async function clickByTextEx(client, selectors, text, options = {}) {
     await evaluate(client, RADIX_CLICK_HELPER_SOURCE, []);
   }
 
-  const baseArgs = [allSelectors, patternSource, isRegex, strategies, exact, trim, click];
+  const baseArgs = [allSelectors, patternSource, isRegex, strategies, exact, trim, click, patternFlags];
 
   if (!timeoutMs || timeoutMs <= 0) {
     return evaluate(client, fnDecl, baseArgs);

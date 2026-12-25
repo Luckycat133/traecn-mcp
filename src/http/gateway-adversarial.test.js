@@ -32,10 +32,10 @@ const { _setDropdown, _listDropdownOptions } = require('../cdp/settings-handlers
 const { makeReqRes } = require('../shared/test-helpers');
 const { createRunner } = require('../shared/test-runner');
 
-const runner = createRunner('gateway-round2-adversarial.test.js');
+const runner = createRunner('gateway-adversarial.test.js');
 const { test, asyncTest, pendingAsyncTests, summary } = runner;
 
-console.log('\n[gateway-round2-adversarial.test.js] Running Round 2 adversarial regression tests...\n');
+console.log('\n[gateway-adversarial.test.js] Running Round 2 adversarial regression tests...\n');
 
 function createIsolatedGateway() {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'traecn-r2-adv-'));
