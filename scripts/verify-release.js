@@ -18,8 +18,15 @@ function gitRevision(repoRoot) {
 }
 
 function isInside(rootPath, candidatePath) {
-  const root = `${path.resolve(rootPath)}${path.sep}`;
-  return path.resolve(candidatePath).startsWith(root);
+  const resolveReal = (target) => {
+    try {
+      return fs.realpathSync(target);
+    } catch {
+      return path.resolve(target);
+    }
+  };
+  const root = `${resolveReal(rootPath)}${path.sep}`;
+  return resolveReal(candidatePath).startsWith(root);
 }
 
 function checkArtifact(repoRoot, entry, label) {

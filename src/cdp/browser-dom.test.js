@@ -257,7 +257,7 @@ asyncTest('clickByTextEx: exact:true rejects substring matches', async () => {
         // The exact flag is the 5th positional argument. Match a non-greedy
         // form so we don't run into greedy backtracking across the literal
         // arrays in the body.
-        observedExact = /,\s*true,\s*true,\s*"radix"\)/.test(expr);
+        observedExact = /,\s*true,\s*true,\s*"radix",\s*""\)/.test(expr);
         // Simulate the page evaluating the predicate and finding nothing
         // because exact matching rejected the substring-only candidate.
         return {

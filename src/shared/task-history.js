@@ -96,8 +96,8 @@ class TaskHistoryStore extends SnapshotStore {
 
     const temp = this._loadCandidate(tempPath, 'temp');
     if (temp) {
+      this._recoveryTempPath = tempPath;
       this._applyDocument(temp.document);
-      this._removeIfExists(tempPath);
       this._removeIfExists(`${backupPath}.tmp`);
       this._rewriteRecoveredSnapshot('temp');
       return;
@@ -333,7 +333,7 @@ class TaskHistoryStore extends SnapshotStore {
       createdAtMs,
       sortKey: options.sortKey || String(createdAtMs),
       completedAt: options.completedAt || null,
-      elapsedMs: options.elapsedMs || null,
+      elapsedMs: options.elapsedMs ?? null,
       steps: Array.isArray(options.steps) ? options.steps : [],
       metadata: options.metadata || {}
     };
@@ -444,13 +444,17 @@ class TaskHistoryStore extends SnapshotStore {
 
     if (keyword) {
       const kw = keyword.toLowerCase();
+      const escapedKeyword = JSON.stringify(kw).slice(1, -1) !== kw;
       results = results.filter(t => {
         // Check the task string first (cheap); only serialize the result
         // object (expensive) if the task string didn't match.
         if (t.task && t.task.toLowerCase().includes(kw)) return true;
         if (t.result) {
           try {
-            return JSON.stringify(t.result).toLowerCase().includes(kw);
+            if (JSON.stringify(t.result).toLowerCase().includes(kw)) return true;
+            // Copying visible text should not require JSON-escaping quotes, paths or line breaks.
+            return escapedKeyword && typeof t.result.text === 'string'
+              && t.result.text.toLowerCase().includes(kw);
           } catch {
             return false;
           }

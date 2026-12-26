@@ -261,11 +261,44 @@ async function stop(child) {
   }
 }
 
+// CI uses shallow checkouts. Keep the pinned upgrade source separate from
+// the candidate checkout and never fall back to a branch tip or a different tag.
+function previousSourceRepository(root, env) {
+  const present = spawnSync('git', ['cat-file', '-e', `${previousRevision}^{commit}`], { cwd: repoRoot, env });
+  if (present.status === 0) return repoRoot;
+  const shallow = run('git', ['rev-parse', '--is-shallow-repository'], { env }).stdout.trim();
+  if (shallow !== 'true' || process.env.GITHUB_ACTIONS !== 'true' || env.NPM_CONFIG_OFFLINE === 'true') {
+    throw new Error(`Upgrade test requires the v0.7.0 commit ${previousRevision} in local history`);
+  }
+
+  const cwd = path.join(root, 'upgrade-history.git');
+  run('git', ['init', '--bare', cwd], { env });
+  run('git', [
+    'fetch', '--no-tags', '--depth=1', 'https://github.com/Luckycat133/traecn-mcp.git', previousRevision
+  ], { cwd, env: { ...env, GIT_TERMINAL_PROMPT: '0' } });
+  return cwd;
+}
+
+async function waitForCompletedHistory(file, taskId) {
+  // v0.7.0 emits completion before its debounced history write. Do not stop
+  // that gateway until the old artifact itself has persisted the task.
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(file)) {
+      const history = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (history.tasks.some(task => task.taskId === taskId && task.status === 'completed')) return;
+    }
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  throw new Error('the old gateway did not persist completed task history');
+}
+
 function buildPreviousArtifact(root, env) {
   const source = path.join(root, 'previous-source');
   const archive = path.join(root, 'previous-source.tar');
   fs.mkdirSync(source);
-  run('git', ['archive', '--format=tar', '--output', archive, previousRevision], { env });
+  const cwd = previousSourceRepository(root, env);
+  run('git', ['archive', '--format=tar', '--output', archive, previousRevision], { cwd, env });
   run('tar', ['-xf', archive, '-C', source], { env });
   const result = run(process.execPath, ['-e', `
     const builder = require(process.argv[1]);
@@ -405,6 +438,7 @@ async function verifyArtifactUpgrade({ root, manifest, artifact, cdpPort }) {
       body: JSON.stringify({ clientId: cursorClient, eventId: stream.cursor })
     });
     assert.strictEqual(cursor, stream.cursor);
+    await waitForCompletedHistory(env.TRAE_TASK_HISTORY_PERSISTENCE_PATH, finished.taskId);
     return { taskId: finished.taskId, createdAt: finished.createdAt, outcome: terminalOutcome(finished.result), cursor, events: stream.events };
   });
 

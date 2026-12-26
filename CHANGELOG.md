@@ -37,6 +37,22 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
   follow-up handoffs.
 - Prevented secondary settings restoration or dropdown/blur cleanup failures in
   `finally` blocks from masking primary CDP or validation errors.
+- Restored `package-doc-links.js` fixture staging in `scripts/release-launch-v071.test.js`
+  and switched `src/cdp/discovery.js` HTTP probes to bounded 4 MiB `Buffer.concat`
+  UTF-8 decoding so split multi-byte characters never corrupt.
+
+### Security
+
+- Hardened CLI configuration persistence (`scripts/traecn-cli.js`) with
+  atomic mode-`0600` temp-file replacement using `crypto.randomBytes` and
+  exclusive `wx` writes, symlink rejection on `CONFIG_FILE`,
+  prototype-pollution key filtering, strict `1..65535` gateway port validation,
+  and `{ cause: err }` error chaining for ESLint `preserve-caught-error`
+  compliance.
+- Hardened `ConfigManager` deep-nesting sanitization so objects exceeding the
+  depth limit truncate to `{}` instead of returning unsanitized values.
+- Hardened `McpStdioDecoder` multi-chunk oversized frame draining and
+  `traecnapi-client` exact byte-cap accounting.
 
 ## [0.7.5] - 2026-12-02
 

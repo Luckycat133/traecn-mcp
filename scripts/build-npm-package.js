@@ -12,10 +12,10 @@ const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const { assertNoSecrets } = require('./package-security');
+const { PUBLIC_REPOSITORY, rewriteStagedDocLinks } = require('./package-doc-links');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
 const PUBLIC_PACKAGE_NAME = '@luckycat133/traecnclaw';
-const PUBLIC_REPOSITORY = 'https://github.com/Luckycat133/traecn-mcp';
 const PUBLIC_README_TEMPLATE = path.join(
   REPO_ROOT,
   'distribution',
@@ -87,6 +87,21 @@ function publicReadme({ packageInfo, revision, template = fs.readFileSync(PUBLIC
   return rendered;
 }
 
+function parseNpmPackEntry(rawJson) {
+  const parsed = typeof rawJson === 'string' ? JSON.parse(rawJson) : rawJson;
+  if (Array.isArray(parsed)) {
+    return parsed[0] || null;
+  }
+  if (!parsed || typeof parsed !== 'object') {
+    return null;
+  }
+  if (typeof parsed.filename === 'string') {
+    return parsed;
+  }
+  const entries = Object.values(parsed).filter((entry) => entry && typeof entry === 'object');
+  return entries.find((entry) => typeof entry.filename === 'string') || entries[0] || null;
+}
+
 function buildNpmPackage({
   outDir,
   packageInfo = require('../package.json'),
@@ -101,9 +116,9 @@ function buildNpmPackage({
     fs.mkdirSync(stagingRoot, { recursive: true });
     fs.mkdirSync(outDir, { recursive: true });
 
-    const sourcePack = JSON.parse(run(npmCommand, [
+    const sourcePack = parseNpmPackEntry(run(npmCommand, [
       'pack', '--pack-destination', workRoot, '--json'
-    ]))[0];
+    ]));
     if (!sourcePack?.filename) throw new Error('npm pack did not report a source artifact');
     run('tar', ['-xzf', path.join(workRoot, sourcePack.filename), '-C', stagingRoot]);
 
@@ -123,15 +138,28 @@ function buildNpmPackage({
       path.join(REPO_ROOT, 'distribution', 'public-mirror', 'LICENSE'),
       path.join(packageRoot, 'LICENSE')
     );
+    rewriteStagedDocLinks(packageRoot, { channel: 'npm', revision });
     assertNoSecrets(packageRoot);
 
-    const publicPack = JSON.parse(run(npmCommand, [
+    const publicPack = parseNpmPackEntry(run(npmCommand, [
       'pack', '--pack-destination', workRoot, '--json'
-    ], { cwd: packageRoot }))[0];
+    ], { cwd: packageRoot }));
     if (!publicPack?.filename) throw new Error('npm pack did not report a public artifact');
 
-    fs.rmSync(outPath, { force: true });
-    fs.copyFileSync(path.join(workRoot, publicPack.filename), outPath);
+    // Stage the complete artifact on the destination filesystem. A failed
+    // copy must neither truncate nor remove a previously usable release file.
+    const pending = fs.mkdtempSync(path.join(outDir, '.traecn-npm-package-'));
+    const candidate = path.join(pending, path.basename(outPath));
+    let bytes;
+    let sha256;
+    try {
+      fs.copyFileSync(path.join(workRoot, publicPack.filename), candidate);
+      bytes = fs.statSync(candidate).size;
+      sha256 = sha256File(candidate);
+      fs.renameSync(candidate, outPath);
+    } finally {
+      fs.rmSync(pending, { recursive: true, force: true });
+    }
     return {
       outPath,
       package: {
@@ -142,8 +170,8 @@ function buildNpmPackage({
         public: true,
         os: ['darwin']
       },
-      bytes: fs.statSync(outPath).size,
-      sha256: sha256File(outPath)
+      bytes,
+      sha256
     };
   } finally {
     fs.rmSync(workRoot, { recursive: true, force: true });
@@ -164,6 +192,7 @@ module.exports = {
   PUBLIC_REPOSITORY,
   PUBLIC_SCRIPT_NAMES,
   buildNpmPackage,
+  parseNpmPackEntry,
   publicPackageJson,
   publicReadme,
   sha256File

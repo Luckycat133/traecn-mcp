@@ -18,6 +18,7 @@ const { MCP_CONTRACT_VERSION, MCP_TOOL_NAMES } = require('../src/mcp/contract');
 const { MCP_TOOLS } = require('../src/mcp/tool-metadata');
 const { publicPackageJson, publicReadme } = require('./build-npm-package');
 const { assertNoSecrets } = require('./package-security');
+const { rewriteStagedDocLinks } = require('./package-doc-links');
 
 const FIXED_MTIME = new Date('2026-01-01T00:00:00Z');
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -52,12 +53,16 @@ function buildMcpbManifest(
   { version, description, keywords, includeToolSummaries = true },
   published = publicPackageJson(require('../package.json'))
 ) {
+  const safeDescription =
+    typeof description === 'string' && description.trim()
+      ? description.trim()
+      : published.description || 'Local stdio MCP server for delegating and tracking work in TraeCN on macOS.';
   const manifest = {
     manifest_version: '0.3',
     name: 'traecn-mcp',
     display_name: published.displayName,
     version,
-    description,
+    description: safeDescription,
     author: { name: 'Luckycat133', url: 'https://github.com/Luckycat133' },
     repository: published.repository,
     homepage: published.homepage,
@@ -166,6 +171,8 @@ function buildMcpb({ outDir, revision, packageInfo, smitheryCompatible = false }
 
     run('npm', ['ci', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: stagingRoot });
     const published = publicPackageJson(packageInfo);
+    // MCPB is a host runtime bundle; the TypeScript declarations ship via npm.
+    delete published.types;
     fs.writeFileSync(
       path.join(stagingRoot, 'package.json'),
       `${JSON.stringify(published, null, 2)}\n`,
@@ -188,16 +195,39 @@ function buildMcpb({ outDir, revision, packageInfo, smitheryCompatible = false }
       includeToolSummaries: !smitheryCompatible
     }, published);
     fs.writeFileSync(path.join(stagingRoot, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+    rewriteStagedDocLinks(stagingRoot, { channel: 'mcpb', revision });
     assertNoSecrets(stagingRoot);
 
     // Pin timestamps on directories as well as files so the official packer
     // produces byte-identical bundles from the same staged tree.
     function pinMtimes(currentPath) {
-      fs.utimesSync(currentPath, FIXED_MTIME, FIXED_MTIME);
-      for (const entry of fs.readdirSync(currentPath, { withFileTypes: true })) {
+      let stat;
+      try {
+        stat = fs.lstatSync(currentPath);
+      } catch (error) {
+        if (error && (error.code === 'ENOENT' || error.code === 'EACCES')) return;
+        throw error;
+      }
+      if (stat.isSymbolicLink()) return;
+      try {
+        fs.utimesSync(currentPath, FIXED_MTIME, FIXED_MTIME);
+      } catch (error) {
+        if (error && (error.code === 'ENOENT' || error.code === 'EACCES')) return;
+        throw error;
+      }
+      if (!stat.isDirectory()) return;
+      let entries;
+      try {
+        entries = fs.readdirSync(currentPath, { withFileTypes: true });
+      } catch (error) {
+        if (error && (error.code === 'ENOENT' || error.code === 'EACCES')) return;
+        throw error;
+      }
+      for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue;
         const childPath = path.join(currentPath, entry.name);
         if (entry.isDirectory()) pinMtimes(childPath);
-        else if (entry.isFile()) fs.utimesSync(childPath, FIXED_MTIME, FIXED_MTIME);
+        else if (entry.isFile()) pinMtimes(childPath);
       }
     }
     pinMtimes(stagingRoot);
@@ -225,7 +255,8 @@ function buildMcpb({ outDir, revision, packageInfo, smitheryCompatible = false }
     pinMtimes(normalizedRoot);
     // One writer per output pair. The staging directory shares its filesystem
     // with the destination, so each final rename replaces one complete file.
-    const pendingDir = path.resolve(outDir, `.${path.basename(outPath)}.pending`);
+    const buildNonce = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const pendingDir = path.resolve(outDir, `.${path.basename(outPath)}.pending.${buildNonce}`);
     fs.mkdirSync(pendingDir);
     candidateDir = pendingDir;
     const candidate = path.join(candidateDir, path.basename(outPath));
@@ -247,22 +278,43 @@ function buildMcpb({ outDir, revision, packageInfo, smitheryCompatible = false }
     const candidateMeta = `${candidate}.meta.json`;
     fs.writeFileSync(candidateMeta, `${JSON.stringify(meta, null, 2)}\n`, 'utf8');
 
-    const previous = path.join(candidateDir, 'previous.mcpb');
+    const previous = path.join(candidateDir, `previous.${buildNonce}.mcpb`);
     let hadPrevious = true;
+    let previousCopied = false;
     try {
       fs.linkSync(outPath, previous);
     } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
-      hadPrevious = false;
+      if (error.code === 'ENOENT') {
+        hadPrevious = false;
+      } else if (error.code === 'EXDEV' || error.code === 'EPERM' || error.code === 'ENOTSUP') {
+        fs.copyFileSync(outPath, previous);
+        previousCopied = true;
+      } else {
+        throw error;
+      }
     }
     fs.renameSync(candidate, outPath);
     needsRecovery = true;
     try {
       fs.renameSync(candidateMeta, `${outPath}.meta.json`);
     } catch (error) {
-      if (hadPrevious) fs.renameSync(previous, outPath);
-      else fs.unlinkSync(outPath);
-      needsRecovery = false;
+      let restored = !hadPrevious;
+      if (hadPrevious) {
+        try {
+          fs.renameSync(previous, outPath);
+          restored = fs.existsSync(outPath);
+        } catch (rollbackErr) {
+          if (previousCopied && (rollbackErr.code === 'EXDEV' || rollbackErr.code === 'EPERM' || rollbackErr.code === 'ENOTSUP')) {
+            fs.copyFileSync(previous, outPath);
+            restored = fs.existsSync(outPath);
+          } else {
+            throw rollbackErr;
+          }
+        }
+      } else {
+        try { fs.unlinkSync(outPath); } catch { /* best-effort cleanup */ }
+      }
+      needsRecovery = !restored;
       throw error;
     }
     needsRecovery = false;

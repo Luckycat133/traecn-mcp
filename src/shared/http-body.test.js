@@ -1,9 +1,25 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const { test } = require('node:test');
 const { Readable } = require('node:stream');
-const { readBodyWithLimit, readJsonBody, validateSchema, DEFAULT_MAX_BODY_BYTES } = require('./http-body');
+const {
+  readBodyWithLimit,
+  readJsonBody,
+  readStreamWithLimit,
+  validateSchema,
+  DEFAULT_MAX_BODY_BYTES
+} = require('./http-body');
+const {
+  FORBIDDEN_KEYS,
+  isSafeObjectKey,
+  sanitizeUntrustedObject,
+  mergeSafeObject
+} = require('./safe-object');
+const { writeFileAtomic0600 } = require('./atomic-file');
 
 function mockReq(headers, chunks) {
   const r = new Readable({ read() {} });
@@ -99,6 +115,14 @@ test('validateSchema: strings with pattern + length', () => {
   assert.equal(validateSchema('hello', { type: 'string', maxLength: 3 }).ok, false);
   assert.equal(validateSchema('req-123', { type: 'string', pattern: '^req-' }).ok, true);
   assert.equal(validateSchema('nope', { type: 'string', pattern: '^req-' }).ok, false);
+  const invalidPattern = validateSchema('abc', { type: 'string', pattern: '[unclosed' });
+  assert.equal(invalidPattern.ok, false);
+  assert.equal(invalidPattern.status, 400);
+  assert.match(invalidPattern.error, /Invalid schema pattern/);
+  const oversizedPattern = validateSchema('a', { type: 'string', pattern: 'a'.repeat(300) });
+  assert.equal(oversizedPattern.ok, false);
+  assert.equal(oversizedPattern.status, 400);
+  assert.match(oversizedPattern.error, /exceeds maximum length/);
 });
 
 test('validateSchema: numbers with min/max and integer flag', () => {
@@ -139,4 +163,59 @@ test('validateSchema: nested objects with required', () => {
 
 test('DEFAULT_MAX_BODY_BYTES defaults to 1 MiB', () => {
   assert.equal(DEFAULT_MAX_BODY_BYTES, 1024 * 1024);
+});
+
+test('readStreamWithLimit reads chunks, supports StringDecoder, and handles overflow', async () => {
+  const streamOk = mockReq({}, [Buffer.from('hello '), Buffer.from('world')]);
+  const resOk = await readStreamWithLimit(streamOk, { maxBytes: 64, useDecoder: true });
+  assert.equal(resOk.ok, true);
+  assert.equal(resOk.text, 'hello world');
+  assert.equal(resOk.bytes, 11);
+
+  let overflowBytes = 0;
+  let rejectedErr = null;
+  const streamOverflow = mockReq({}, [Buffer.alloc(10, 'a'), Buffer.alloc(10, 'b')]);
+  await readStreamWithLimit(streamOverflow, { maxBytes: 12, overflowMessage: 'too big', onOverflow: (total) => { overflowBytes = total; }, onReject: (err) => { rejectedErr = err; } });
+  assert.equal(overflowBytes, 20);
+  assert.equal(rejectedErr?.message, 'too big');
+});
+
+test('safe-object helpers block prototype pollution keys', () => {
+  assert.equal(FORBIDDEN_KEYS.has('__proto__'), true);
+  assert.equal(isSafeObjectKey('host'), true);
+  assert.equal(isSafeObjectKey('__proto__'), false);
+  assert.equal(isSafeObjectKey('constructor'), false);
+  assert.equal(isSafeObjectKey('prototype'), false);
+
+  const merged = mergeSafeObject(
+    { host: '127.0.0.1', port: 8788 },
+    JSON.parse('{"port":9000,"__proto__":{"polluted":true},"constructor":{"bad":1}}')
+  );
+  assert.equal(merged.port, 9000);
+  assert.equal(({}).polluted, undefined);
+
+  const sanitized = sanitizeUntrustedObject(
+    JSON.parse('{"ok":"yes","nested":{"prototype":{"x":1},"arr":[{"constructor":1,"v":2}]}}')
+  );
+  assert.deepEqual(sanitized, { ok: 'yes', nested: { arr: [{ v: 2 }] } });
+});
+
+test('writeFileAtomic0600 writes 0600 file atomically and refuses symlinks', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'traecn-atomic-'));
+  try {
+    const filePath = path.join(dir, 'config.json');
+    assert.equal(writeFileAtomic0600(filePath, '{"ok":true}'), true);
+    assert.equal(fs.readFileSync(filePath, 'utf8'), '{"ok":true}');
+    const mode = fs.statSync(filePath).mode & 0o777;
+    assert.equal(mode, 0o600);
+
+    const targetPath = path.join(dir, 'real.json');
+    fs.writeFileSync(targetPath, 'original', 'utf8');
+    const linkPath = path.join(dir, 'link.json');
+    fs.symlinkSync(targetPath, linkPath);
+    assert.equal(writeFileAtomic0600(linkPath, 'tampered'), false);
+    assert.equal(fs.readFileSync(targetPath, 'utf8'), 'original');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -1,0 +1,170 @@
+'use strict';
+
+const {
+  authedOp,
+  descResponses,
+  jsonObjectBody,
+  jsonObjectResponse,
+  objectSchema,
+  pathParam,
+  queryParam,
+} = require('./builders');
+
+function buildHistoryAndBatchPaths() {
+  return {
+    '/api/tasks/history': {
+      get: authedOp('Search task history', 'getTasksHistory', {
+        parameters: [
+          queryParam('page', { type: 'integer' }),
+          queryParam('limit', { type: 'integer' }),
+          queryParam('status'),
+          queryParam('keyword'),
+          queryParam('sessionId'),
+        ],
+        responses: descResponses({ '200': 'Paginated task history' }),
+      }),
+      delete: {
+        summary: 'Clear task history',
+        description:
+          'Delete records matching all provided filters. Omitting every filter clears all history.',
+        operationId: 'clearTasksHistory',
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          queryParam(
+            'olderThanHours',
+            {
+              type: 'integer',
+              minimum: 0,
+              maximum: Math.floor(Number.MAX_SAFE_INTEGER / 3600000),
+            },
+            {
+              description:
+                'Non-negative age in hours; zero includes records created up to the current time.',
+            }
+          ),
+          queryParam('status'),
+          queryParam('beforeDate'),
+        ],
+        responses: descResponses({
+          '200': 'Clear result',
+          '400': 'Invalid age, empty status, or invalid date filter; no records are deleted',
+        }),
+      },
+    },
+    '/api/tasks/{taskId}': {
+      get: authedOp('Get a task history entry', 'getHistoryTask', {
+        parameters: [pathParam('taskId')],
+        responses: descResponses({
+          '200': 'Task history entry',
+          '404': 'Task not found',
+        }),
+      }),
+    },
+    '/api/tasks/{taskId}/replay': {
+      get: authedOp('Get replay information for a task history entry', 'getTaskReplay', {
+        parameters: [pathParam('taskId')],
+        responses: descResponses({
+          '200': 'Task replay data',
+          '404': 'Task not found',
+        }),
+      }),
+    },
+    '/api/tasks/batch': {
+      post: {
+        summary: 'Submit a batch of tasks',
+        description:
+          'Schedules existing gateway-managed tasks using the batch strategy. Batch groups remain in memory; created gatewayTaskId identities use the normal durable task lifecycle. Every item starts a new conversation when dispatched. Parallel and priority strategies cap outstanding tasks while all UI actions use the shared gateway lock.',
+        operationId: 'submitTaskBatch',
+        security: [{ bearerAuth: [] }],
+        requestBody: jsonObjectBody(
+          {
+            tasks: {
+              type: 'array',
+              items: objectSchema(
+                {
+                  task: { type: 'string' },
+                  priority: {
+                    type: 'number',
+                    description: 'Finite priority value; zero is retained. Defaults to 5.',
+                  },
+                },
+                ['task']
+              ),
+            },
+            strategy: { type: 'string', enum: ['parallel', 'sequential', 'priority'] },
+            maxConcurrency: {
+              type: 'integer',
+              description:
+                'Finite integer, clamped to 1–20 (default 5). Maximum outstanding items, including tasks awaiting an interaction. Sequential batches dispatch one item at a time.',
+            },
+            onComplete: {
+              type: 'string',
+              description:
+                'Optional HTTP callback after every item reaches a confirmed terminal state; failed items are included without being counted as successful completions.',
+            },
+          },
+          { requiredFields: ['tasks'], requiredBody: true }
+        ),
+        responses: descResponses({
+          '202': 'Batch accepted',
+          '400': 'Invalid batch request',
+        }),
+      },
+    },
+    '/api/tasks/batch/{batchId}': {
+      get: {
+        summary: 'Get batch task status',
+        description:
+          'Original batch item IDs remain stable. Dispatched items expose gatewayTaskId for /api/task/{taskId} status, interaction and cancellation. Pending items have not been created in the durable queue. Approvals and incomplete results remain outstanding; captured partial results are retained. The group is unavailable after gateway restart, while previously created task IDs follow normal task recovery/history rules.',
+        operationId: 'getBatchStatus',
+        security: [{ bearerAuth: [] }],
+        parameters: [pathParam('batchId')],
+        responses: descResponses({
+          '200': jsonObjectResponse(
+            'Batch status; completedCount counts only confirmed done items, failedCount counts error, queue_timeout and review_rejected items, and cancelledCount counts confirmed cancellations or skipped undispatched items.',
+            {
+              batchId: { type: 'string' },
+              status: { type: 'string', enum: ['running', 'completed', 'cancelled'] },
+              completedCount: { type: 'integer' },
+              failedCount: { type: 'integer' },
+              cancelledCount: { type: 'integer' },
+              pendingCount: { type: 'integer' },
+              executingCount: { type: 'integer', description: 'Outstanding dispatched items, including approval and review checkpoints.' },
+              tasks: {
+                type: 'array',
+                items: objectSchema({
+                  taskId: { type: 'string', description: 'Original batch item ID' },
+                  gatewayTaskId: { type: 'string', description: 'Durable gateway task ID; absent until dispatched' },
+                  gatewayStatus: { type: 'string', description: 'Gateway state; queued items occupy a batch slot with status executing. While persistence is pending this retains the previous state.' },
+                  status: { type: 'string', enum: ['pending', 'executing', 'approval_required', 'awaiting_review', 'done', 'error', 'queue_timeout', 'review_rejected', 'cancelled'] },
+                  result: { type: 'object', nullable: true, additionalProperties: true },
+                  error: { type: 'string', nullable: true },
+                  interactionRequestId: { type: 'string', description: 'Use the existing task interaction endpoint with gatewayTaskId; absent while state persistence is unconfirmed.' },
+                  statePersistencePending: { type: 'boolean', description: 'True while state or completion-event persistence is unconfirmed. The item remains executing until storage recovers.' },
+                  cancelPersistencePending: { type: 'boolean', description: 'True while cancellation persistence is unconfirmed; retry DELETE for the same batch after storage recovers.' },
+                }),
+              },
+            }
+          ),
+          '404': 'Batch not found',
+        }),
+      },
+      delete: {
+        summary: 'Cancel a running batch',
+        description:
+          'Cancels created tasks through the normal durable gateway finalizer and skips undispatched items. The group is removed only after all cancellations are confirmed. A storage failure retains the original group and task IDs for retry; a late model result cannot overwrite confirmed cancellation.',
+        operationId: 'cancelBatch',
+        security: [{ bearerAuth: [] }],
+        parameters: [pathParam('batchId')],
+        responses: descResponses({
+          '200': 'Batch cancelled',
+          '400': 'Batch cannot be cancelled',
+          '404': 'Batch not found',
+          '503': 'Task or event storage is unavailable; retry cancellation with the same batchId after storage recovers.',
+        }),
+      },
+    },
+  };
+}
+
+module.exports = { buildHistoryAndBatchPaths };

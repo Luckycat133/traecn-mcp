@@ -8,9 +8,9 @@
  * The route-table.js resolves `_handleDriverAction:<driverName>` to
  * `gateway._handleDriverAction(req, res, driverName)` so this single
  * handler covers all 9 driver endpoints.
- *
- * Moved verbatim from gateway.js. Behavior preserved 1:1.
  */
+
+const { parseBody, HttpError } = require('../request-gate');
 
 const ROUTES = [
   { method: 'POST', path: '/api/editor', handler: '_handleDriverAction:editor', requiresAuth: true, requiresRateLimit: true, requiresBody: true },
@@ -40,24 +40,13 @@ async function handleDriverAction(req, res, ctx, driverName) {
   }
   let body;
   try {
-    body = await new Promise((resolve, reject) => {
-      let buf = '';
-      let size = 0;
-      const max = 1024 * 1024;
-      req.on('data', chunk => {
-        size += chunk.length;
-        if (size > max) { reject(new Error('body too large')); req.destroy(); return; }
-        buf += chunk;
-      });
-      req.on('end', () => {
-        if (!buf) return resolve({});
-        try { resolve(JSON.parse(buf)); }
-        catch { reject(new Error('Invalid JSON body')); }
-      });
-      req.on('error', reject);
-    });
+    body = await parseBody(req);
   } catch (err) {
-    return ctx._json(req, res, { error: err.message || 'Invalid JSON body' }, 400);
+    // Driver endpoints historically use 400 and a shorter message here.
+    const error = err instanceof HttpError && err.code === 'REQUEST_BODY_TOO_LARGE'
+      ? 'body too large'
+      : err.message || 'Invalid JSON body';
+    return ctx._json(req, res, { error }, 400);
   }
   if (!body || typeof body !== 'object') {
     return ctx._json(req, res, { error: 'JSON object body required' }, 400);

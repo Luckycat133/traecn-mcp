@@ -27,12 +27,19 @@
 
       openTaskDetail(task, trigger) {
         this.lastFocus = trigger || this.document.activeElement;
-        this.renderTaskDetail(task);
+        // Reopening even the same task creates a different owner for pending reads.
+        const view = { replaySection: null, replayRequest: 0 };
+        this.taskDetailView = view;
+        this.renderTaskDetail(task, view);
         if (!this.refs['task-detail-dialog'].open) this.refs['task-detail-dialog'].showModal();
-        this.refreshTaskDetail(task);
+        this.refreshTaskDetail(task, view);
       },
 
-      renderTaskDetail(task) {
+      isCurrentTaskDetail(view) {
+        return this.taskDetailView === view && this.refs['task-detail-dialog'].open;
+      },
+
+      renderTaskDetail(task, view) {
         this.refs['task-detail-state'].textContent = taskStatusLabel(task);
         this.refs['task-detail-title'].textContent = `任务 ${task.taskId}`;
         const body = this.refs['task-detail-body'];
@@ -66,11 +73,12 @@
           );
           body.append(resultSection);
         }
+        if (view.replaySection) body.append(view.replaySection);
         const actions = this.refs['task-detail-actions'];
         actions.replaceChildren();
         if (this.state.history.items.some((item) => item.taskId === task.taskId)) {
           const replay = this.button('查看回放', 'button button-quiet', () =>
-            this.loadReplay(task)
+            this.loadReplay(task, view)
           );
           actions.append(replay);
         }
@@ -79,11 +87,10 @@
         );
       },
 
-      async refreshTaskDetail(task) {
+      async refreshTaskDetail(task, view) {
         try {
           const payload = await this.request(`/api/task/${encodeURIComponent(task.taskId)}`);
-          if (!this.refs['task-detail-dialog'].open) return;
-          if (this.refs['task-detail-title'].textContent !== `任务 ${task.taskId}`) return;
+          if (!this.isCurrentTaskDetail(view)) return;
           const exact = State.normalizeTask(
             {
               ...payload,
@@ -92,9 +99,9 @@
             },
             task
           );
-          if (exact) this.renderTaskDetail(exact);
+          if (exact) this.renderTaskDetail(exact, view);
         } catch (error) {
-          if (error instanceof SessionChangedError) return;
+          if (error instanceof SessionChangedError || !this.isCurrentTaskDetail(view)) return;
           this.dispatch({
             type: 'DIAGNOSTIC',
             code: 'task_detail_refresh_failed',
@@ -103,19 +110,24 @@
         }
       },
 
-      async loadReplay(task) {
+      async loadReplay(task, view) {
+        if (!this.isCurrentTaskDetail(view)) return;
+        const request = ++view.replayRequest;
+        const current = () => this.isCurrentTaskDetail(view) && request === view.replayRequest;
         try {
-          const replay = await this.request(
-            `/api/tasks/${encodeURIComponent(task.taskId)}/replay`
-          );
-          const section = this.element('section', 'detail-section');
-          section.append(
+          const replay = await this.request(`/api/tasks/${encodeURIComponent(task.taskId)}/replay`);
+          if (!current()) return;
+          const section = view.replaySection || this.element('section', 'detail-section');
+          section.replaceChildren(
             this.element('h3', '', '持久化回放'),
             this.element('div', 'result-block', JSON.stringify(replay, null, 2))
           );
-          this.refs['task-detail-body'].append(section);
+          if (!view.replaySection) {
+            view.replaySection = section;
+            this.refs['task-detail-body'].append(section);
+          }
         } catch (error) {
-          if (error instanceof SessionChangedError) return;
+          if (error instanceof SessionChangedError || !current()) return;
           this.notice(`replay-${task.taskId}`, 'warning', '回放不可用', safeErrorMessage(error));
         }
       },

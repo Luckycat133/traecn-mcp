@@ -43,11 +43,20 @@ function renderRegistryMetadata({
 
 function option(argv, name) {
   const index = argv.indexOf(name);
-  return index === -1 ? null : argv[index + 1] || null;
+  if (index === -1) return null;
+  const value = argv[index + 1];
+  if (!value?.trim() || value.startsWith('--')) {
+    throw new Error(`${name} requires a file path (use ./ for names beginning with --)`);
+  }
+  return value;
 }
 
 function main(argv = process.argv.slice(2)) {
-  const outputPath = path.resolve(option(argv, '--out') || path.join(REPO_ROOT, 'dist', 'server.json'));
+  const requestedOutput = option(argv, '--out');
+  if (argv.length !== 0 && (argv.length !== 2 || argv[0] !== '--out')) {
+    throw new Error('expected no arguments or a single --out <file path>');
+  }
+  const outputPath = path.resolve( requestedOutput || path.join(REPO_ROOT, 'dist', 'server.json'));
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
   fs.writeFileSync(outputPath, renderRegistryMetadata(), 'utf8');
   console.log(`[render-registry-metadata] Wrote ${outputPath}`);

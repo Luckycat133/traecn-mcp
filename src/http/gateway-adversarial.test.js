@@ -7,6 +7,8 @@
  *   3. Multi-step workflow `sessionId` preservation across `continueReviewedTask`
  *   4. Route table direct handler resolution across every registered route
  *   5. Surface routes serving HTML shell, assembled console app.js, and OpenAPI JSON
+ *   6. HTTP guard hardening (bounded idempotency cache, protocol-checked origin, callback-first res.end)
+ *   7. Fault-isolated `gracefulShutdownGateway` teardown when queue persistence throws
  */
 
 const assert = require('assert');
@@ -14,6 +16,15 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { Gateway } = require('./gateway');
+const {
+  MAX_IDEMPOTENCY_ENTRIES,
+  authenticate,
+  isSameGatewayOrigin,
+  storeIdempotency,
+  checkIdempotency,
+  instrumentResponseForMetrics,
+} = require('./gateway-http-guards');
+const { gracefulShutdownGateway } = require('./gateway-lifecycle');
 const { TraeCNApiClient } = require('../client/traecnapi-client');
 const { ROUTES, resolveHandler } = require('./route-table');
 const { withSettingsUiLock } = require('./handlers/helpers');
@@ -21,10 +32,10 @@ const { _setDropdown, _listDropdownOptions } = require('../cdp/settings-handlers
 const { makeReqRes } = require('../shared/test-helpers');
 const { createRunner } = require('../shared/test-runner');
 
-const runner = createRunner('gateway-round2-adversarial.test.js');
+const runner = createRunner('gateway-adversarial.test.js');
 const { test, asyncTest, pendingAsyncTests, summary } = runner;
 
-console.log('\n[gateway-round2-adversarial.test.js] Running Round 2 adversarial regression tests...\n');
+console.log('\n[gateway-adversarial.test.js] Running Round 2 adversarial regression tests...\n');
 
 function createIsolatedGateway() {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'traecn-r2-adv-'));
@@ -61,6 +72,103 @@ test('route-table resolves every registered route on a Gateway instance without 
     cleanup();
   }
 });
+
+test('gateway-http-guards enforce HTTP(S) origin schemes, RFC case-insensitive Bearer auth, bounded idempotency cache, and callback-only res.end', () => {
+  const reqHost = { headers: { host: '127.0.0.1:3847' } };
+  assert.strictEqual(isSameGatewayOrigin(reqHost, 'http://127.0.0.1:3847'), true);
+  assert.strictEqual(isSameGatewayOrigin(reqHost, 'ftp://127.0.0.1:3847'), false);
+  assert.strictEqual(isSameGatewayOrigin(reqHost, 'ws://127.0.0.1:3847'), false);
+
+  const authCtx = { token: 'topsecret123', authHeader: 'Authorization' };
+  assert.strictEqual(
+    authenticate(authCtx, { headers: { authorization: 'bearer topsecret123' } }),
+    true
+  );
+  assert.strictEqual(
+    authenticate(authCtx, { headers: { 'x-traecn-token': ['topsecret123', 'dup'] } }),
+    false
+  );
+
+  const idemCtx = {
+    idempotencyKeys: new Map(),
+    _setTimeout: () => null,
+    _resolveTaskIdempotency: () => null,
+  };
+  storeIdempotency(idemCtx, 'bad key with spaces', { statusCode: 200 });
+  storeIdempotency(idemCtx, 'x'.repeat(300), { statusCode: 200 });
+  assert.strictEqual(idemCtx.idempotencyKeys.size, 0);
+
+  for (let i = 0; i < MAX_IDEMPOTENCY_ENTRIES + 5; i++) {
+    storeIdempotency(idemCtx, `idem-${i}`, { seq: i });
+  }
+  assert.strictEqual(idemCtx.idempotencyKeys.size, MAX_IDEMPOTENCY_ENTRIES);
+  assert.strictEqual(
+    checkIdempotency(idemCtx, { headers: { 'idempotency-key': 'idem-0' } }),
+    null
+  );
+  assert.deepStrictEqual(
+    checkIdempotency(idemCtx, {
+      headers: { 'idempotency-key': `idem-${MAX_IDEMPOTENCY_ENTRIES + 4}` },
+    }),
+    { seq: MAX_IDEMPOTENCY_ENTRIES + 4 }
+  );
+
+  let endedWithCallback = false;
+  const fakeRes = {
+    statusCode: 204,
+    end(chunk) {
+      if (typeof chunk === 'function') chunk();
+    },
+  };
+  instrumentResponseForMetrics({ method: 'DELETE', url: '/api/tasks/1', headers: {} }, fakeRes);
+  fakeRes.end(() => {
+    endedWithCallback = true;
+  });
+  assert.strictEqual(endedWithCallback, true);
+});
+
+asyncTest(
+  'gracefulShutdownGateway isolates persistence failures and still closes healthWatcher, wsHandler, CDP client, and unstarted server',
+  async () => {
+    const events = [];
+    const fakeGateway = {
+      _stopBackgroundPolling: () => events.push('stopPolling'),
+      _clearAllTimers: () => events.push('clearTimers'),
+      _persistActiveQueue: () => {
+        events.push('persist');
+        throw new Error('disk full on shutdown');
+      },
+      taskQueueService: {
+        close: () => events.push('queueClose'),
+        clearLocks: () => events.push('clearLocks'),
+      },
+      taskQueue: new Map([['t1', {}]]),
+      batchTasks: new Map([['b1', {}]]),
+      taskHistoryStore: { shutdown: () => events.push('historyShutdown') },
+      healthWatcher: { stop: () => events.push('healthStop') },
+      wsHandler: { close: () => events.push('wsClose') },
+      client: { close: async () => events.push('cdpClose') },
+      driver: {},
+      server: { listening: false },
+    };
+    await gracefulShutdownGateway(fakeGateway, 50);
+    assert.deepStrictEqual(events, [
+      'stopPolling',
+      'clearTimers',
+      'persist',
+      'queueClose',
+      'clearLocks',
+      'historyShutdown',
+      'healthStop',
+      'wsClose',
+      'cdpClose',
+    ]);
+    assert.strictEqual(fakeGateway.client, null);
+    assert.strictEqual(fakeGateway.driver, null);
+    assert.strictEqual(fakeGateway.wsHandler, null);
+    assert.strictEqual(fakeGateway.server, null);
+  }
+);
 
 asyncTest(
   'delegate sync-timeout fallback preserves sessionId, completionChecks, explicit maxQueueWaitMs:0, and releases task lock after settlement even if capture throws',

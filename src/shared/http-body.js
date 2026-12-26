@@ -1,6 +1,103 @@
 'use strict';
 
+const { StringDecoder } = require('string_decoder');
+
 const DEFAULT_MAX_BODY_BYTES = 1 * 1024 * 1024; // 1 MiB
+const MAX_PATTERN_LENGTH = 256;
+const MAX_COMPILED_PATTERN_CACHE = 256;
+const compiledPatternCache = new Map();
+
+function compileSchemaPattern(pattern) {
+  if (typeof pattern !== 'string' || pattern.length === 0) {
+    return { ok: false, error: 'Invalid schema pattern' };
+  }
+  if (pattern.length > MAX_PATTERN_LENGTH) {
+    return { ok: false, error: `Schema pattern exceeds maximum length (${MAX_PATTERN_LENGTH})` };
+  }
+  const cached = compiledPatternCache.get(pattern);
+  if (cached) {
+    compiledPatternCache.delete(pattern);
+    compiledPatternCache.set(pattern, cached);
+    return { ok: true, regex: cached };
+  }
+  let regex;
+  try {
+    regex = new RegExp(pattern);
+  } catch (err) {
+    return { ok: false, error: `Invalid schema pattern: ${err.message}` };
+  }
+  if (compiledPatternCache.size >= MAX_COMPILED_PATTERN_CACHE) {
+    const oldestKey = compiledPatternCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      compiledPatternCache.delete(oldestKey);
+    }
+  }
+  compiledPatternCache.set(pattern, regex);
+  return { ok: true, regex };
+}
+
+/**
+ * Read an incoming HTTP response stream into a UTF-8 string with a hard byte limit.
+ */
+function readStreamWithLimit(stream, options = {}) {
+  const maxBytes = options.maxBytes ?? DEFAULT_MAX_BODY_BYTES;
+  const onOverflow = options.onOverflow;
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let totalBytes = 0;
+    let aborted = false;
+    let decoder = null;
+    let text = '';
+    const useDecoder = options.useDecoder === true;
+    if (useDecoder) decoder = new StringDecoder('utf8');
+
+    stream.on('data', (chunk) => {
+      if (aborted) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+      totalBytes += buf.length;
+      if (totalBytes > maxBytes) {
+        aborted = true;
+        if (typeof onOverflow === 'function') {
+          onOverflow(totalBytes, maxBytes);
+        }
+        const err = new Error(options.overflowMessage || `Response body too large (> ${maxBytes} bytes)`);
+        if (typeof options.onReject === 'function') {
+          options.onReject(err);
+          resolve({ ok: false, bytes: totalBytes, error: err.message });
+        } else {
+          reject(err);
+        }
+        return;
+      }
+      if (useDecoder) {
+        text += decoder.write(buf);
+      } else {
+        chunks.push(buf);
+      }
+    });
+
+    stream.on('end', () => {
+      if (aborted) return;
+      if (useDecoder) {
+        text += decoder.end();
+        resolve({ ok: true, text, bytes: totalBytes });
+      } else {
+        resolve({ ok: true, text: Buffer.concat(chunks).toString('utf8'), bytes: totalBytes });
+      }
+    });
+
+    stream.on('error', (err) => {
+      if (aborted) return;
+      aborted = true;
+      if (typeof options.onError === 'function') {
+        options.onError(err);
+        resolve({ ok: false, bytes: totalBytes, error: err.message });
+      } else {
+        reject(err);
+      }
+    });
+  });
+}
 
 /**
  * Read the request body as a UTF-8 string with a hard size limit.
@@ -120,8 +217,14 @@ function validateSchema(value, schema) {
       if (schema.maxLength != null && value.length > schema.maxLength) {
         return { ok: false, status: 400, error: `String longer than ${schema.maxLength}` };
       }
-      if (schema.pattern && !(new RegExp(schema.pattern).test(value))) {
-        return { ok: false, status: 400, error: 'String does not match required pattern' };
+      if (schema.pattern != null) {
+        const compiled = compileSchemaPattern(schema.pattern);
+        if (!compiled.ok) {
+          return { ok: false, status: 400, error: compiled.error };
+        }
+        if (!compiled.regex.test(value)) {
+          return { ok: false, status: 400, error: 'String does not match required pattern' };
+        }
       }
       break;
     case 'number':
@@ -191,6 +294,7 @@ function validateSchema(value, schema) {
 module.exports = {
   readBodyWithLimit,
   readJsonBody,
+  readStreamWithLimit,
   validateSchema,
   DEFAULT_MAX_BODY_BYTES,
 };

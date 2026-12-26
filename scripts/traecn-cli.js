@@ -55,26 +55,55 @@ function readStringOption(args, name, fallback = null) {
   return value && !value.startsWith('-') ? value : fallback;
 }
 
-function loadConfig() {
-  if (config) return config;
+const { mergeSafeObject: mergeSafeConfig } = require('../src/shared/safe-object');
+const { writeFileAtomic0600 } = require('../src/shared/atomic-file');
+
+function parseGatewayPort(raw) {
+  if (raw === undefined || raw === null) return null;
+  const trimmed = String(raw).trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsedPort = Number(trimmed);
+  if (Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535) {
+    return parsedPort;
+  }
+  return null;
+}
+
+function loadConfig(options = {}) {
+  const forUpdate = options?.forUpdate === true;
+  if (config && !forUpdate) return config;
 
   const defaults = {
     host: DEFAULT_HOST,
     port: DEFAULT_PORT,
-    token: resolveGatewayToken()
+    token: forUpdate ? '' : resolveGatewayToken()
   };
 
+  let loaded;
   try {
-    if (fs.existsSync(CONFIG_FILE)) {
-      const content = fs.readFileSync(CONFIG_FILE, 'utf8');
+    if (forUpdate || fs.existsSync(CONFIG_FILE)) {
+      const content = forUpdate
+        ? new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(fs.readFileSync(CONFIG_FILE))
+        : fs.readFileSync(CONFIG_FILE, 'utf8');
       const parsed = JSON.parse(content);
-      config = { ...defaults, ...parsed };
+      if (forUpdate && (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))) {
+        throw new TypeError('Expected a configuration object');
+      }
+      loaded = mergeSafeConfig(defaults, parsed);
     } else {
-      config = defaults;
+      loaded = defaults;
     }
-  } catch {
-    config = defaults;
+  } catch (err) {
+    // A read-only fallback must never turn an unreadable file into a new config.
+    if (forUpdate && err?.code !== 'ENOENT') {
+      throw new Error('Cannot read existing configuration; no changes saved.', { cause: err });
+    }
+    loaded = defaults;
   }
+
+  // Runtime overrides affect reads and requests, not other fields in a config set.
+  if (forUpdate) return loaded;
+  config = loaded;
 
   if (Object.prototype.hasOwnProperty.call(process.env, 'TRAECN_GATEWAY_HOST')) {
     config.host = process.env.TRAECN_GATEWAY_HOST;
@@ -82,9 +111,11 @@ function loadConfig() {
     config.host = process.env.TRAECN_HOST;
   }
   if (Object.prototype.hasOwnProperty.call(process.env, 'TRAECN_GATEWAY_PORT')) {
-    config.port = parseInt(process.env.TRAECN_GATEWAY_PORT, 10);
+    const validPort = parseGatewayPort(process.env.TRAECN_GATEWAY_PORT);
+    if (validPort !== null) config.port = validPort;
   } else if (Object.prototype.hasOwnProperty.call(process.env, 'TRAECN_PORT')) {
-    config.port = parseInt(process.env.TRAECN_PORT, 10);
+    const validPort = parseGatewayPort(process.env.TRAECN_PORT);
+    if (validPort !== null) config.port = validPort;
   }
   if (Object.prototype.hasOwnProperty.call(process.env, 'TRAECN_GATEWAY_TOKEN')) config.token = process.env.TRAECN_GATEWAY_TOKEN;
 
@@ -92,12 +123,7 @@ function loadConfig() {
 }
 
 function saveConfig(newConfig) {
-  try {
-    fs.writeFileSync(CONFIG_FILE, JSON.stringify(newConfig, null, 2));
-    return true;
-  } catch {
-    return false;
-  }
+  return writeFileAtomic0600(CONFIG_FILE, JSON.stringify(newConfig, null, 2));
 }
 
 // Thin compatibility shim. The TraeCNApiClient (openclaw integration lib)
@@ -141,7 +167,7 @@ ${color('bold', 'SETUP AND OPERATIONS:')}
   ${color('green', 'service')} start|stop|status Manage the macOS LaunchAgent gateway service
   ${color('green', 'check-in')} [--claim]        Read or claim today's TraeCN check-in
   ${color('green', 'status')}                    Show gateway status
-  ${color('green', 'logs')} [lines]              View recent logs
+  ${color('green', 'logs')} [lines]              View active queue entries only (not completed history)
   ${color('green', 'config')} get|set <key>       Read or update host, port, or token
 
 ${color('bold', 'ADVANCED / SCRIPTING:')}

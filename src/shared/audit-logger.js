@@ -1,5 +1,6 @@
 'use strict';
 
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { getEnvWithFallback, SENSITIVE_LOG_KEYS } = require('./utils');
@@ -133,7 +134,7 @@ class AuditLogger {
 
     const entry = {
       timestamp: options.timestamp || new Date().toISOString(),
-      id: options.id || 'log_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8),
+      id: options.id || `log_${crypto.randomUUID()}`,
       action: options.action,
       resource: options.resource || null,
       user: options.user || this._extractUser(options.req || {}, options.keyId),

@@ -93,8 +93,9 @@ class RecoveryHelper {
     if (!task || !task.taskId || !this.taskHistoryStore || typeof this.taskHistoryStore.ensureTask !== 'function') {
       return;
     }
-    const existingMetadata = typeof this.taskHistoryStore.getTask === 'function'
-      ? this.taskHistoryStore.getTask(task.taskId)?.metadata : null;
+    const existing = typeof this.taskHistoryStore.getTask === 'function'
+      ? this.taskHistoryStore.getTask(task.taskId) : null;
+    const existingMetadata = existing?.metadata;
     const historyStatusMap = {
       queued: 'queued',
       executing: 'executing',
@@ -111,7 +112,15 @@ class RecoveryHelper {
     const status = historyStatusMap[effectiveStatus] || effectiveStatus || 'running';
     const isTerminal = ['completed', 'failed', 'cancelled'].includes(status);
     const completedAt = isTerminal ? (task.completedAt || new Date().toISOString()) : null;
-    const elapsedMs = task.createdAt ? Math.max(0, Date.now() - task.createdAt) : null;
+    const measured = task.result?.elapsedMs;
+    const finishedMs = Date.parse(task.completedAt);
+    const priorElapsed = existing?.status === status ? existing.elapsedMs : null;
+    const elapsedMs = isTerminal
+      ? (Number.isFinite(measured) && measured >= 0 ? measured
+        : Number.isFinite(finishedMs) && Number.isFinite(task.createdAt) && finishedMs >= task.createdAt
+          ? finishedMs - task.createdAt
+          : Number.isFinite(priorElapsed) && priorElapsed >= 0 ? priorElapsed : null)
+      : (task.createdAt ? Math.max(0, Date.now() - task.createdAt) : null);
     this.taskHistoryStore.ensureTask(task.taskId, task.task, {
       updateExisting: true,
       status,

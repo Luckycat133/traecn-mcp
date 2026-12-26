@@ -1,6 +1,31 @@
 'use strict';
 
 const DOM_DOC_CACHE_TTL = 2000;
+const COMPILED_REGEX_CACHE_MAX = 512;
+const _compiledRegexCache = new Map();
+
+function compileCachedRegExp(pattern, flags = '') {
+  if (typeof pattern !== 'string' || pattern.length === 0) return null;
+  const normalizedFlags = typeof flags === 'string' ? flags : '';
+  const cacheKey = `${normalizedFlags}\0${pattern}`;
+  if (_compiledRegexCache.has(cacheKey)) {
+    const cached = _compiledRegexCache.get(cacheKey);
+    _compiledRegexCache.delete(cacheKey);
+    _compiledRegexCache.set(cacheKey, cached);
+    return cached;
+  }
+  try {
+    const compiled = new RegExp(pattern, normalizedFlags);
+    if (_compiledRegexCache.size >= COMPILED_REGEX_CACHE_MAX) {
+      const oldestKey = _compiledRegexCache.keys().next().value;
+      _compiledRegexCache.delete(oldestKey);
+    }
+    _compiledRegexCache.set(cacheKey, compiled);
+    return compiled;
+  } catch {
+    return null;
+  }
+}
 
 class DomCache {
   constructor() {
@@ -396,8 +421,15 @@ async function clickByTextEx(client, selectors, text, options = {}) {
   const patternSource = (text instanceof RegExp)
     ? text.source
     : String(text);
+  const patternFlags = (text instanceof RegExp)
+    ? text.flags
+    : '';
 
   const isRegex = text instanceof RegExp;
+  const compiledHostRegex = isRegex ? compileCachedRegExp(text.source, text.flags) : null;
+  if (isRegex && !compiledHostRegex) {
+    return { ok: false, reason: 'invalid_regex' };
+  }
 
   const fnDecl = `function() {
     const selectors = arguments[0];
@@ -407,14 +439,37 @@ async function clickByTextEx(client, selectors, text, options = {}) {
     const exact = arguments[4];
     const trim = arguments[5];
     const clickMode = arguments[6];
+    const regexFlags = arguments[7] || '';
 
     const radixAvailable = (clickMode === 'radix') && (typeof window.__radixClick === 'function');
+    const pageRegexCache = (window.__traecnPageRegexCache instanceof Map)
+      ? window.__traecnPageRegexCache
+      : (window.__traecnPageRegexCache = new Map());
+    const PAGE_REGEX_CACHE_MAX = 64;
 
     function matchOne(haystack) {
       if (typeof haystack !== 'string') return false;
       const candidate = trim ? haystack.trim() : haystack;
       if (isRegex) {
-        return new RegExp(pattern).test(candidate);
+        const normalizedFlags = regexFlags.replace(/g/g, '');
+        const cacheKey = normalizedFlags + '\0' + pattern;
+        let re = pageRegexCache.get(cacheKey);
+        if (re === undefined) {
+          try {
+            re = new RegExp(pattern, normalizedFlags);
+          } catch {
+            re = null;
+          }
+          if (pageRegexCache.size >= PAGE_REGEX_CACHE_MAX) {
+            const oldestKey = pageRegexCache.keys().next().value;
+            pageRegexCache.delete(oldestKey);
+          }
+          pageRegexCache.set(cacheKey, re);
+        } else {
+          pageRegexCache.delete(cacheKey);
+          pageRegexCache.set(cacheKey, re);
+        }
+        return re ? re.test(candidate) : false;
       }
       if (exact) return candidate === pattern;
       return candidate.toLowerCase().includes(pattern.toLowerCase());
@@ -470,7 +525,7 @@ async function clickByTextEx(client, selectors, text, options = {}) {
     await evaluate(client, RADIX_CLICK_HELPER_SOURCE, []);
   }
 
-  const baseArgs = [allSelectors, patternSource, isRegex, strategies, exact, trim, click];
+  const baseArgs = [allSelectors, patternSource, isRegex, strategies, exact, trim, click, patternFlags];
 
   if (!timeoutMs || timeoutMs <= 0) {
     return evaluate(client, fnDecl, baseArgs);

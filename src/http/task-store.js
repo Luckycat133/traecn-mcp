@@ -221,6 +221,7 @@ class TaskStore extends SnapshotStore {
 
     const temp = this._loadCandidate(tempPath, 'temp');
     if (temp) {
+      this._recoveryTempPath = tempPath;
       return { ...temp, needsRewrite: true };
     }
 

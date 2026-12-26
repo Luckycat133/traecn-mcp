@@ -3,8 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
-const { DEFAULT_TASK_POLL_MS, isTerminalTaskStatus } = require('../src/client/command-set');
-const { TraeCNApiClient } = require('../src/client/traecnapi-client');
+const { TraeCNApiClient, DEFAULT_TASK_POLL_MS, isTerminalTaskStatus } = require('../src/client/traecnapi-client');
 
 function createTraecnCliWait(deps) {
   const { color, loadConfig, apiRequest, hasCompletionChecks } = deps;
@@ -139,7 +138,7 @@ function buildDetachedWaitCommand(options, cwd = process.cwd()) {
   const stderrFile = path.resolve(options.stderrFile || defaultWaitOutputPath(logFile, 'wait.stderr') || `wait-${safeTaskName}.stderr`);
   const args = [
     process.execPath,
-    __filename,
+    path.join(__dirname, 'traecn-cli.js'),
     'wait',
     options.taskId,
     '--poll-ms',
@@ -416,6 +415,16 @@ async function cmdWait(args) {
     }
 
     if (result.wait && result.wait.timedOut) process.exit(2);
+    // Cancelled history only means rejected with both markers on its last step.
+    if (result.taskId === options.taskId
+      && result.fromHistory === true
+      && result.historyStatus === 'cancelled'
+      && result.status === 'cancelled'
+      && result.lastStep?.action === 'review_rejected'
+      && result.lastStep?.details?.reviewDecision === 'reject') {
+      process.exitCode = 1;
+      return;
+    }
     if (['error', 'queue_timeout', 'review_rejected', 'not_found'].includes(String(result.status || '').toLowerCase())) {
       process.exit(1);
     }

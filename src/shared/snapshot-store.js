@@ -7,6 +7,7 @@ const path = require('path');
 class SnapshotStore {
   constructor({ label, logger, onWritePhase, ignoreNonDirectoryParent = false }) {
     this._snapshotLabel = label;
+    this._recoveryTempPath = null;
     this._ignoreNonDirectoryParent = ignoreNonDirectoryParent;
     this.logger = logger;
     this.onWritePhase = typeof onWritePhase === 'function' ? onWritePhase : null;
@@ -17,6 +18,14 @@ class SnapshotStore {
     const backupPath = `${primaryPath}.bak`;
     const backupTempPath = `${backupPath}.tmp`;
     const dirPath = path.dirname(primaryPath);
+
+    // Only promote a temp file that load() validated and selected for
+    // recovery. Other temporary files can be incomplete or rolled back.
+    if (this._recoveryTempPath === tempPath) {
+      fs.renameSync(tempPath, backupPath);
+      this._recoveryTempPath = null;
+      this._fsyncDirectory(dirPath);
+    }
 
     this._removeIfExists(tempPath);
     this._removeIfExists(backupTempPath);

@@ -80,9 +80,63 @@ const FINAL_ASSISTANT_RESULT_MARKERS = [
   /\bLikely\s+bug\s*[:：]/i
 ];
 
+const MARKER_REGEX_CACHE_MAX = 256;
+const _markerRegexCache = new Map();
+
+const MAX_REGEX_PATTERN_LENGTH = 512;
+
+function compileGuardedRegExp(pattern, flags = '', cache = null, cacheMax = 256) {
+  if (typeof pattern !== 'string' || pattern.length === 0 || pattern.length > MAX_REGEX_PATTERN_LENGTH) return null;
+  const normalizedFlags = typeof flags === 'string' ? flags : '';
+  const cacheKey = cache ? `${normalizedFlags}\0${pattern}` : null;
+  if (cache && cache.has(cacheKey)) {
+    const cached = cache.get(cacheKey);
+    cache.delete(cacheKey);
+    cache.set(cacheKey, cached);
+    return cached;
+  }
+  let compiled;
+  try {
+    compiled = new RegExp(pattern, normalizedFlags);
+  } catch {
+    if (normalizedFlags.includes('g')) {
+      const dedupedFlags = `${normalizedFlags.replace(/g/g, '')}g`;
+      try {
+        compiled = new RegExp(pattern, dedupedFlags);
+      } catch {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+  if (!compiled) return null;
+  if (cache) {
+    if (cache.size >= cacheMax) {
+      const oldestKey = cache.keys().next().value;
+      cache.delete(oldestKey);
+    }
+    cache.set(cacheKey, compiled);
+  }
+  return compiled;
+}
+
+function getNormalizedGlobalRegex(pattern) {
+  if (!pattern || typeof pattern.source !== 'string') return null;
+  const sourceFlags = typeof pattern.flags === 'string' ? pattern.flags : '';
+  const flags = sourceFlags.includes('g') ? sourceFlags : `${sourceFlags}g`;
+  const compiled = compileGuardedRegExp(pattern.source, flags, _markerRegexCache, MARKER_REGEX_CACHE_MAX);
+  if (!compiled) return null;
+  compiled.lastIndex = 0;
+  return compiled;
+}
+
 function findLastMarkerIndex(value, pattern) {
-  const flags = pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`;
-  const globalPattern = new RegExp(pattern.source, flags);
+  if (!pattern || typeof pattern.source !== 'string') return -1;
+  const globalPattern = getNormalizedGlobalRegex(pattern);
+  if (!globalPattern) {
+    return value.lastIndexOf(pattern.source);
+  }
   let lastIndex = -1;
   let match;
   while ((match = globalPattern.exec(value)) !== null) {

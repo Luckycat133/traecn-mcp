@@ -134,6 +134,30 @@ test('TraeCNApiClient constructor accepts custom options', () => {
     }
   });
 
+  await asyncTest('HTTP response byte accounting uses UTF-8 byte length for string chunks', async () => {
+    const { EventEmitter } = require('events');
+    const origRequest = http.request;
+    http.request = (_opts, onRes) => {
+      const req = new EventEmitter();
+      req.write = () => {};
+      req.destroy = (err) => { if (err) req.emit('error', err); };
+      req.end = () => {
+        const res = new EventEmitter();
+        res.statusCode = 200;
+        onRes(res);
+        // 400k CJK chars has .length < 1 MiB, but 1.2 MB UTF-8 bytes > 1 MiB cap.
+        res.emit('data', JSON.stringify({ text: '中'.repeat(400000) }));
+      };
+      return req;
+    };
+    try {
+      const client = new TraeCNApiClient({ port: 8788, timeout: 1000 });
+      await assert.rejects(client.getStatus(), /Response body too large/);
+    } finally {
+      http.request = origRequest;
+    }
+  });
+
   await asyncTest('HTTP responses reject a premature connection close', async () => {
     const port = await createMockServer((_req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': 100 });
@@ -831,10 +855,47 @@ test('TraeCNApiClient constructor accepts custom options', () => {
     server.close();
   });
 
+  await asyncTest('getTaskStatus and getBatchStatus encode traversal segments', async () => {
+    const port = await createMockServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, url: req.url }));
+    });
+    const client = new TraeCNApiClient({ port, timeout: 3000 });
+    await client.getTaskStatus('../config');
+    assert.strictEqual(lastRequest.url, '/api/task/..%2Fconfig');
+    await client.getBatchStatus('../admin');
+    assert.strictEqual(lastRequest.url, '/api/tasks/batch/..%2Fadmin');
+    server.close();
+  });
+
   await asyncTest('healthCheck returns false for connection error', async () => {
     const client = new TraeCNApiClient({ port: 1, timeout: 500 });
     const result = await client.healthCheck();
     assert.strictEqual(result, false);
+  });
+
+  await asyncTest('executeCommand forwards BATCH_SUBMIT tasks and options to submitBatch', async () => {
+    const { executeCommand, COMMANDS } = require('./command-set');
+    let receivedArgs = null;
+    const mockClient = {
+      async submitBatch(tasks, options) {
+        receivedArgs = { tasks, options };
+        return { status: 202, data: { batchId: 'batch_cmd_1' } };
+      }
+    };
+    const result = await executeCommand(mockClient, COMMANDS.BATCH_SUBMIT, {
+      tasks: [{ task: 'alpha' }],
+      strategy: 'parallel',
+      maxConcurrency: 2,
+      onComplete: 'notify'
+    });
+    assert.strictEqual(result.data.batchId, 'batch_cmd_1');
+    assert.deepStrictEqual(receivedArgs.tasks, [{ task: 'alpha' }]);
+    assert.deepStrictEqual(receivedArgs.options, {
+      strategy: 'parallel',
+      maxConcurrency: 2,
+      onComplete: 'notify'
+    });
   });
 
   console.log(`\n[traecnapi-client.test.js] Results: ${passed} passed, ${failed} failed\n`);

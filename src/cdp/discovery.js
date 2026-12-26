@@ -11,10 +11,12 @@ const { TraeCNAutomationError } = require('./errors');
 const { CDPClient } = require('./client');
 const { getEnvWithFallback, safeClose } = require('../shared/utils');
 const { runtimeDefault } = require('../config/runtime-schema');
+const { readStreamWithLimit } = require('../shared/http-body');
 
 const DEFAULT_DISCOVERY_PORTS = ['9222', '9223', '9224', '9225', '9226', '9230', '9333', '9334'];
 
 const CDP_REQUEST_TIMEOUT_MS = 5000;
+const MAX_CDP_RESPONSE_BYTES = 4 * 1024 * 1024;
 
 function classifyWorkspaceTarget(target = {}) {
   const url = String(target.url || '').split(/[?#]/, 1)[0].toLowerCase();
@@ -137,21 +139,26 @@ async function fetchCDPTargets(host, port, wsPath) {
 async function fetchCDPTargetsHTTP(host, port) {
   return new Promise((resolve, reject) => {
     const url = `http://${host}:${port}/json/list`;
-    const req = http.get(url, (res) => {
+    const req = http.get(url, async (res) => {
       if (res.statusCode !== 200) {
         res.resume(); // drain to free the socket
         reject(new Error(`CDP /json/list returned HTTP ${res.statusCode}`));
         return;
       }
-      let data = '';
-      res.on('data', chunk => data += chunk);
-      res.on('end', () => {
-        try {
-          resolve(JSON.parse(data));
-        } catch (err) {
-          reject(new Error(`Failed to parse CDP targets: ${err.message}`));
-        }
-      });
+      try {
+        const result = await readStreamWithLimit(res, {
+          maxBytes: MAX_CDP_RESPONSE_BYTES,
+          overflowMessage: 'CDP /json/list response exceeds maximum size',
+          onOverflow: () => {
+            req.destroy(new Error('CDP /json/list response exceeds maximum size'));
+          },
+          onReject: reject,
+          onError: reject
+        });
+        resolve(JSON.parse(result.text));
+      } catch (err) {
+        reject(new Error(`Failed to parse CDP targets: ${err.message}`));
+      }
     });
     req.on('error', reject);
     req.setTimeout(CDP_REQUEST_TIMEOUT_MS, () => {
@@ -207,21 +214,26 @@ async function fetchCDPVersion(host, port, wsPath) {
 async function fetchCDPVersionHTTP(host, port) {
   return new Promise((resolve, reject) => {
     const url = `http://${host}:${port}/json/version`;
-    const req = http.get(url, (res) => {
+    const req = http.get(url, async (res) => {
       if (res.statusCode !== 200) {
         res.resume();
         reject(new Error(`CDP /json/version returned HTTP ${res.statusCode}`));
         return;
       }
-      let data = '';
-      res.on('data', chunk => data += chunk);
-      res.on('end', () => {
-        try {
-          resolve(JSON.parse(data));
-        } catch (err) {
-          reject(new Error(`Failed to parse CDP version: ${err.message}`));
-        }
-      });
+      try {
+        const result = await readStreamWithLimit(res, {
+          maxBytes: MAX_CDP_RESPONSE_BYTES,
+          overflowMessage: 'CDP /json/version response exceeds maximum size',
+          onOverflow: () => {
+            req.destroy(new Error('CDP /json/version response exceeds maximum size'));
+          },
+          onReject: reject,
+          onError: reject
+        });
+        resolve(JSON.parse(result.text));
+      } catch (err) {
+        reject(new Error(`Failed to parse CDP version: ${err.message}`));
+      }
     });
     req.on('error', reject);
     req.setTimeout(CDP_REQUEST_TIMEOUT_MS, () => {

@@ -84,6 +84,13 @@ async function cmdPlan(args) {
 async function cmdStatus() {
   try {
     const result = await apiRequest('GET', '/api/status');
+    if (result?.status !== 200) {
+      const status = Number.isInteger(result?.status) ? ` (HTTP ${result.status})` : '';
+      throw new Error(`Status request failed${status}`);
+    }
+    if (!['connected', 'disconnected'].includes(result.data?.status)) {
+      throw new Error('Invalid gateway status response');
+    }
     const cfg = loadConfig();
 
     console.log(`\n${color('bold', '═══ TraeCN Gateway Status ═══')}\n`);
@@ -109,29 +116,45 @@ async function cmdModels() {
   try {
     const settings = await apiRequest('GET', '/api/settings/read?section=model');
     const readiness = await apiRequest('GET', '/api/readiness');
+    for (const [source, response] of [['settings', settings], ['readiness', readiness]]) {
+      if (response?.status !== 200) {
+        const status = Number.isInteger(response?.status) ? ` (HTTP ${response.status})` : '';
+        throw new Error(`Model ${source} request failed${status}`);
+      }
+      if (!response.data || typeof response.data !== 'object' || Array.isArray(response.data)) {
+        throw new Error(`Invalid model ${source} response`);
+      }
+    }
 
-    console.log(`\n${color('bold', '═══ Available Models ═══')}\n`);
+    const { options, items, data } = settings.data;
+    const currentModel = typeof readiness.data.currentModel === 'string'
+      ? readiness.data.currentModel.trim() : '';
+    const entries = (Array.isArray(options) ? options : [options]).flatMap(model => {
+      if (typeof model === 'string' && model.trim()) return [{ id: model.trim(), name: model.trim() }];
+      if (!model || typeof model !== 'object' || Array.isArray(model)) return [];
+      const id = typeof model.id === 'string' ? model.id.trim() : '';
+      const name = typeof model.name === 'string' ? model.name.trim() : '';
+      return id || name ? [{ id, name }] : [];
+    });
 
-    if (settings.data.options) {
-      const models = Array.isArray(settings.data.options)
-        ? settings.data.options
-        : [settings.data.options];
-
-      models.forEach((model, _index) => {
-        const isActive = readiness.data.currentModel === model ||
-                        (typeof model === 'object' && readiness.data.currentModel === model.id);
-        const marker = isActive ? color('green', ' ● ') : '   ';
-        const name = typeof model === 'string' ? model : model.name || model.id || JSON.stringify(model);
-        console.log(`  ${marker} ${name}`);
-      });
-    } else if (settings.data.data) {
+    const heading = entries.length ? 'Available Models' : 'TraeCN Model Status';
+    console.log(`\n${color('bold', '═══ ' + heading + ' ═══')}\n`);
+    if (entries.length) {
+      for (const { id, name } of entries) {
+        const marker = currentModel && (currentModel === id || currentModel === name)
+          ? color('green', ' ● ') : '   ';
+        console.log(`  ${marker} ${name || id}`);
+      }
+    } else if ((Array.isArray(items) && items.length) || data) {
+      // The current endpoint returns a settings snapshot (items/raw), not a
+      // catalog. Do not claim settings labels or control values are models.
       console.log(color('dim', '  Model settings available, check UI for options'));
     } else {
       console.log(color('dim', '  No model information available'));
     }
 
-    if (readiness.data.currentModel) {
-      console.log(`\n  ${color('cyan', 'Current Model:')} ${color('white', readiness.data.currentModel)}`);
+    if (currentModel) {
+      console.log(`\n  ${color('cyan', 'Current Model:')} ${color('white', currentModel)}`);
     }
 
     console.log('');
@@ -142,7 +165,7 @@ async function cmdModels() {
 }
 
 async function cmdConfig(args) {
-  const cfg = loadConfig();
+  const cfg = args[0] === 'set' ? null : loadConfig();
 
   if (args.length === 0) {
     console.log(`\n${color('bold', '═══ TraeCN Configuration ═══')}\n`);
@@ -189,19 +212,21 @@ async function cmdConfig(args) {
       process.exit(1);
     }
 
-    const newConfig = { ...cfg };
+    const newConfig = { ...loadConfig({ forUpdate: true }) };
     if (key === 'port') {
-      newConfig.port = parseInt(value, 10);
-      if (isNaN(newConfig.port)) {
-        console.error(color('red', 'Error: Port must be a number'));
+      const port = Number(value);
+      if (!/^[0-9]+$/.test(value) || !Number.isInteger(port) || port < 1 || port > 65535) {
+        console.error(color('red', 'Error: Port must be an integer from 1 to 65535'));
         process.exit(1);
       }
+      newConfig.port = port;
     } else {
       newConfig[key] = value;
     }
 
     if (saveConfig(newConfig)) {
-      console.log(color('green', `✓ ${key} set to "${value}"`));
+      const confirmation = key === 'token' ? `token: ${value ? '[set]' : '[not set]'}` : `${key} set to "${value}"`;
+      console.log(color('green', `✓ ${confirmation}`));
     } else {
       console.error(color('red', `Error: Failed to save config`));
       process.exit(1);
@@ -212,6 +237,28 @@ async function cmdConfig(args) {
   console.error(color('red', `Error: Unknown config command "${action}"`));
   console.error(color('gray', 'Usage: traecn-mcp config [get <key> | set <key> <value>]'));
   process.exit(1);
+}
+
+async function readBatchStatus(batchId) {
+  const response = await apiRequest('GET', `/api/tasks/batch/${encodeURIComponent(batchId)}`);
+  const batch = response.data;
+  if (response.status === 404) {
+    throw new Error(`Batch ${batchId} not found`);
+  }
+  if (response.status !== 200) {
+    throw new Error(batch?.error || `Reading batch status failed (HTTP ${response.status})`);
+  }
+  if (batch?.batchId !== batchId) {
+    throw new Error(`Status not confirmed for batch ${batchId}`);
+  }
+  const counts = [batch.totalCount, batch.completedCount, batch.failedCount];
+  if (!['running', 'completed', 'cancelled'].includes(batch.status) ||
+      !counts.every(count => Number.isSafeInteger(count) && count >= 0) ||
+      batch.completedCount + batch.failedCount > batch.totalCount ||
+      !Array.isArray(batch.tasks)) {
+    throw new Error(`Invalid batch status for ${batchId}`);
+  }
+  return batch;
 }
 
 async function cmdBatch(args) {
@@ -288,13 +335,26 @@ async function cmdBatch(args) {
 
         while (true) {
           await new Promise(r => setTimeout(r, 1000));
-          const status = await apiRequest('GET', `/api/tasks/batch/${result.data.batchId}`);
-          completed = status.data.completedCount + status.data.failedCount;
+          const status = await readBatchStatus(result.data.batchId);
+          if (status.totalCount !== total) {
+            throw new Error(`Batch task count mismatch: submitted ${total}, received ${status.totalCount}`);
+          }
+          completed = status.completedCount + status.failedCount;
           showProgress(completed, total, 'Progress');
 
-          if (status.data.status === 'completed' || status.data.status === 'cancelled') {
-            console.log(color('green', `\n✓ Batch ${status.data.status}`));
-            console.log(color('dim', `Completed: ${status.data.completedCount}, Failed: ${status.data.failedCount}`));
+          if (status.status === 'completed' || status.status === 'cancelled') {
+            // "completed" means all tasks settled, not that all of them succeeded.
+            if (status.status === 'cancelled' || status.failedCount > 0 || (status.cancelledCount ?? 0) > 0) {
+              console.error(color('red', `Batch ${status.batchId} ${status.status}: ${status.completedCount}/${total} completed, ${status.failedCount} failed, ${status.cancelledCount ?? 0} cancelled`));
+              process.exitCode = 1;
+              return;
+            }
+            if (status.completedCount !== total || status.tasks.length !== total ||
+                status.tasks.some(task => task?.status !== 'done')) {
+              throw new Error(`Batch ${status.batchId} terminal receipt mismatch; not all ${total} tasks are confirmed done`);
+            }
+            console.log(color('green', '\n✓ Batch completed'));
+            console.log(color('dim', `Completed: ${status.completedCount}, Failed: ${status.failedCount}`));
             break;
           }
         }
@@ -318,14 +378,7 @@ async function cmdBatch(args) {
     }
 
     try {
-      const result = await apiRequest('GET', `/api/tasks/batch/${batchId}`);
-
-      if (result.status === 404) {
-        console.error(color('red', `Error: Batch ${batchId} not found`));
-        process.exit(1);
-      }
-
-      const batch = result.data;
+      const batch = await readBatchStatus(batchId);
       console.log(`\n${color('bold', `═══ Batch ${batch.batchId} ═══`)}\n`);
       console.log(`  ${color('cyan', 'Status:')}     ${batch.status === 'completed' ? color('green', '● Completed') : batch.status === 'cancelled' ? color('red', '● Cancelled') : color('yellow', '● ' + batch.status)}`);
       console.log(`  ${color('cyan', 'Strategy:')}   ${batch.strategy}`);
@@ -372,8 +425,15 @@ async function cmdBatch(args) {
       }
 
       if (result.status === 400) {
-        console.error(color('yellow', `Warning: ${result.data.error}`));
+        console.error(color('yellow', `Warning: ${result.data?.error || 'Batch cannot be cancelled'}`));
         process.exit(1);
+      }
+
+      if (result.status !== 200) {
+        throw new Error(result.data?.error || `Batch cancellation failed (HTTP ${result.status})`);
+      }
+      if (result.data?.batchId !== batchId || result.data?.status !== 'cancelled') {
+        throw new Error(`Cancellation not confirmed for batch ${batchId}`);
       }
 
       console.log(color('green', `✓ Batch ${batchId} cancelled`));
@@ -390,10 +450,23 @@ async function cmdBatch(args) {
 }
 
 async function cmdLogs(args) {
-  const lines = parseInt(args[0], 10) || 50;
+  const raw = args[0];
+  const lines = raw === undefined ? 50 : Number(raw);
+  if ((raw !== undefined && !/^\d+$/.test(raw)) || !Number.isSafeInteger(lines) || lines <= 0) {
+    console.error(color('red', 'Error: logs line count must be a positive safe integer'));
+    process.exit(1);
+    return;
+  }
 
   try {
     const result = await apiRequest('GET', '/api/queue/status');
+    if (result?.status !== 200) {
+      const status = Number.isInteger(result?.status) ? ` (HTTP ${result.status})` : '';
+      throw new Error(`Queue request failed${status}`);
+    }
+    if (!Array.isArray(result.data?.tasks)) {
+      throw new Error('Invalid queue response: expected a tasks array');
+    }
 
     console.log(`\n${color('bold', `═══ Recent Activity (${lines} entries) ═══`)}\n`);
 

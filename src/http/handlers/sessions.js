@@ -1,5 +1,6 @@
 'use strict';
 
+const crypto = require('crypto');
 const { parseBody } = require('../request-gate');
 const { isGenericQueueProbeTask } = require('../../shared/utils');
 const { rejectBadRequest, hasDriverCapability } = require('./helpers');
@@ -59,7 +60,7 @@ const ROUTES = [
 
 async function handleCreateSession(req, res, ctx) {
   const body = await parseBody(req);
-  const sessionId = `session_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const sessionId = `session_${crypto.randomUUID()}`;
 
   await ctx._ensureConnection();
   await ctx._assertProjectWorkspace(body.projectPath);

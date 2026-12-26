@@ -42,6 +42,14 @@ function ensureDir(dirPath) {
   fs.mkdirSync(dirPath, { recursive: true });
 }
 
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function isValidPlistKey(key) {
+  return typeof key === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(key);
+}
+
 function readExistingLaunchdEnv() {
   if (!fs.existsSync(PLIST_PATH)) return {};
   const content = fs.readFileSync(PLIST_PATH, 'utf8');
@@ -58,7 +66,9 @@ function readExistingLaunchdEnv() {
     'HOST',
     'PORT'
   ]) {
-    const pattern = new RegExp(`<key>${key}</key>\\s*<string>([^<]+)</string>`);
+    if (!isValidPlistKey(key)) continue;
+    const escapedKey = escapeRegExp(key);
+    const pattern = new RegExp(`<key>${escapedKey}</key>\\s*<string>([^<]+)</string>`);
     const match = content.match(pattern);
     if (match && match[1]) {
       env[key] = match[1]

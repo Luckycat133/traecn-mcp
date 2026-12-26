@@ -1,5 +1,6 @@
 'use strict';
 
+const crypto = require('crypto');
 const { parseBody } = require('../request-gate');
 const { isGenericQueueProbeTask, withoutTaskTrace } = require('../../shared/utils');
 const { rejectBadRequest } = require('./helpers');
@@ -85,7 +86,7 @@ async function handleBatchSubmit(req, res, ctx) {
   const maxConcurrency = Math.min(Math.max(body.maxConcurrency ?? 5, 1), 20);
   const onComplete = body.onComplete || null;
 
-  const batchId = 'batch_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+  const batchId = `batch_${crypto.randomUUID()}`;
   const tasks = body.tasks.map((item, index) => ({
     taskId: `${batchId}_${index}`,
     task: item.task,

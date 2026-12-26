@@ -4,7 +4,7 @@ const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const { spawnSync } = require('child_process');
+const { execFile, spawnSync } = require('child_process');
 
 const TEST_CONFIG_FILE = path.join(os.tmpdir(), `traecn-cli-test-${process.pid}.json`);
 process.env.TRAECN_CONFIG_FILE = TEST_CONFIG_FILE;
@@ -102,6 +102,90 @@ test('loadConfig uses environment variable for token when set', () => {
   delete process.env.TRAECN_GATEWAY_TOKEN;
 });
 
+test('config set preserves stored fields instead of committing environment overrides', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'traecn-cli-config-'));
+  try {
+    const file = path.join(dir, 'settings.json');
+    const stored = { host: '127.0.0.1', port: 3004, token: 'stored-placeholder', userSetting: 'keep' };
+    fs.writeFileSync(file, JSON.stringify(stored));
+    const clean = { ...process.env, TRAECN_CONFIG_FILE: file };
+    for (const key of ['TRAECN_GATEWAY_HOST', 'TRAECN_HOST', 'TRAECN_GATEWAY_PORT', 'TRAECN_PORT', 'TRAECN_GATEWAY_TOKEN']) {
+      delete clean[key];
+    }
+    const run = (env, ...args) => {
+      const result = spawnSync(process.execPath, [path.join(__dirname, 'traecn-cli.js'), 'config', ...args],
+        { env, encoding: 'utf8', timeout: 10000 });
+      assert.strictEqual(result.status, 0, result.stderr);
+      return result.stdout.trim();
+    };
+    const temporary = { ...clean, TRAECN_GATEWAY_HOST: '127.0.0.12', TRAECN_GATEWAY_PORT: '3999',
+      TRAECN_GATEWAY_TOKEN: 'temporary-placeholder' };
+    assert.strictEqual(run(temporary, 'get', 'port'), '3999');
+    run(temporary, 'set', 'port', '3011');
+    assert.deepStrictEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { ...stored, port: 3011 });
+    assert.strictEqual(run(clean, 'get', 'port'), '3011');
+    assert.strictEqual(run(temporary, 'get', 'port'), '3999');
+
+    const newFile = path.join(dir, 'new-settings.json');
+    run({ ...temporary, TRAECN_CONFIG_FILE: newFile }, 'set', 'host', '127.0.0.2');
+    const initialized = JSON.parse(fs.readFileSync(newFile, 'utf8'));
+    assert.strictEqual(initialized.host, '127.0.0.2');
+    assert.strictEqual(initialized.token, '');
+    assert.strictEqual(initialized.port, require('./lib/cli-config').DEFAULT_PORT);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('config set reports token state without echoing its value', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'traecn-cli-token-'));
+  try {
+    const file = path.join(dir, 'settings.json');
+    const run = (key, value) => {
+      const result = spawnSync(process.execPath, [path.join(__dirname, 'traecn-cli.js'), 'config', 'set', key, value],
+        { env: { ...process.env, TRAECN_CONFIG_FILE: file }, encoding: 'utf8', timeout: 10000 });
+      assert.strictEqual(result.status, 0, result.stderr);
+      return result.stdout + result.stderr;
+    };
+    const fixture = 'dummy-cli-token-for-test';
+    const confirmation = run('token', fixture);
+    assert.ok(!confirmation.includes(fixture), 'token was exposed in confirmation');
+    assert.ok(confirmation.includes('[set]'));
+    assert.strictEqual(JSON.parse(fs.readFileSync(file, 'utf8')).token, fixture);
+    assert.ok(run('token', '').includes('[not set]'));
+    assert.strictEqual(JSON.parse(fs.readFileSync(file, 'utf8')).token, '');
+    assert.ok(run('port', '3011').includes('port set to "3011"'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('config set port rejects malformed input without rewriting stored settings', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'traecn-cli-port-'));
+  try {
+    const file = path.join(dir, 'settings.json');
+    const original = Buffer.from('{ "host":"127.0.0.1","port":3004,"userSetting":"keep" }\n');
+    fs.writeFileSync(file, original);
+    const run = (port) => spawnSync(process.execPath, [path.join(__dirname, 'traecn-cli.js'), 'config', 'set', 'port', port],
+      { env: { ...process.env, TRAECN_CONFIG_FILE: file }, encoding: 'utf8', timeout: 10000 });
+    const invalid = ['3011junk', '3011.25', '0', '65536'];
+    const observed = invalid.map(port => {
+      const result = run(port);
+      const untouched = fs.readFileSync(file).equals(original);
+      fs.writeFileSync(file, original);
+      return [port, result.status, untouched];
+    });
+    assert.deepStrictEqual(observed, invalid.map(port => [port, 1, true]));
+    for (const port of ['3011', '65535']) {
+      const result = run(port);
+      assert.strictEqual(result.status, 0, result.stderr);
+      assert.strictEqual(JSON.parse(fs.readFileSync(file)).port, Number(port));
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('apiRequest applies the CLI 60 second timeout to the HTTP client', () => {
   const { TraeCNApiClient } = require('../src/client/traecnapi-client');
   const originalRequest = TraeCNApiClient.prototype._request;
@@ -174,6 +258,89 @@ test('saveConfig returns boolean result', () => {
   const testConfig = { host: 'localhost', port: 8888, token: 'test' };
   const result = saveConfig(testConfig);
   assert.strictEqual(typeof result, 'boolean');
+});
+
+test('saveConfig writes mode 0600 atomically and rejects symlink targets', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'traecn-cli-atomic-'));
+  try {
+    const configPath = path.join(dir, 'config.json');
+    const targetPath = path.join(dir, 'outside-target.json');
+    fs.writeFileSync(targetPath, '{"token":"untouched"}', 'utf8');
+
+    const writeResult = spawnSync(process.execPath, ['-e', `
+      const assert = require('assert');
+      const fs = require('fs');
+      const { saveConfig } = require('./scripts/traecn-cli');
+      const ok = saveConfig({ host: '127.0.0.1', port: 8788, token: 'secret-token' });
+      assert.strictEqual(ok, true);
+      const stat = fs.statSync(process.env.TRAECN_CONFIG_FILE);
+      assert.strictEqual(stat.mode & 0o777, 0o600);
+      assert.strictEqual(JSON.parse(fs.readFileSync(process.env.TRAECN_CONFIG_FILE, 'utf8')).token, 'secret-token');
+    `], {
+      cwd: path.resolve(__dirname, '..'),
+      encoding: 'utf8',
+      env: { ...process.env, TRAECN_CONFIG_FILE: configPath }
+    });
+    assert.strictEqual(writeResult.status, 0, writeResult.stderr || writeResult.stdout);
+
+    fs.unlinkSync(configPath);
+    fs.symlinkSync(targetPath, configPath);
+
+    const symlinkResult = spawnSync(process.execPath, ['-e', `
+      const assert = require('assert');
+      const { saveConfig } = require('./scripts/traecn-cli');
+      assert.strictEqual(saveConfig({ host: '127.0.0.1', port: 8788, token: 'overwrite' }), false);
+    `], {
+      cwd: path.resolve(__dirname, '..'),
+      encoding: 'utf8',
+      env: { ...process.env, TRAECN_CONFIG_FILE: configPath }
+    });
+    assert.strictEqual(symlinkResult.status, 0, symlinkResult.stderr || symlinkResult.stdout);
+    assert.strictEqual(JSON.parse(fs.readFileSync(targetPath, 'utf8')).token, 'untouched');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('loadConfig ignores invalid ports, strips prototype keys, and preserves cause on forUpdate failure', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'traecn-cli-hardening-'));
+  try {
+    const configPath = path.join(dir, 'config.json');
+    fs.writeFileSync(configPath, '{"host":"127.0.0.1","port":8788,"__proto__":{"polluted":true},"constructor":{"bad":1},"prototype":{"bad":2}}', 'utf8');
+
+    const checkResult = spawnSync(process.execPath, ['-e', `
+      const assert = require('assert');
+      const fs = require('fs');
+      const { loadConfig } = require('./scripts/traecn-cli');
+      const cfg = loadConfig();
+      assert.strictEqual(cfg.port, 8788);
+      assert.strictEqual(({}).polluted, undefined);
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(cfg, '__proto__'), false);
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(cfg, 'constructor'), false);
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(cfg, 'prototype'), false);
+
+      fs.writeFileSync(process.env.TRAECN_CONFIG_FILE, '{not-valid-json', 'utf8');
+      let caught = null;
+      try {
+        loadConfig({ forUpdate: true });
+      } catch (err) {
+        caught = err;
+      }
+      assert.ok(caught instanceof Error);
+      assert.ok(caught.cause instanceof SyntaxError);
+    `], {
+      cwd: path.resolve(__dirname, '..'),
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        TRAECN_CONFIG_FILE: configPath,
+        TRAECN_GATEWAY_PORT: 'not-a-port'
+      }
+    });
+    assert.strictEqual(checkResult.status, 0, checkResult.stderr || checkResult.stdout);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('batch tasks JSON format validation - array format', () => {
@@ -470,6 +637,47 @@ test('buildDetachedWaitCommand creates non-recursive screen command', () => {
   assert.ok(!shellCommand.includes('--detach'));
 });
 
+asyncTest('detached wait runs the public CLI and writes real final and log records', async () => {
+  const { buildDetachedWaitCommand, parseWaitArgs } = require('./traecn-cli');
+  const { once } = require('node:events');
+  const run = require('node:util').promisify(execFile);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "traecn wait's "));
+  const taskId = 'fixture-detached-wait';
+  const seen = [];
+  const server = require('node:http').createServer((req, res) => {
+    seen.push([req.method, req.url]);
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ taskId, status: 'awaiting_review' }));
+  });
+  try {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const env = { ...process.env, TRAECN_GATEWAY_HOST: '127.0.0.1',
+      TRAECN_GATEWAY_PORT: String(server.address().port), TRAECN_GATEWAY_TOKEN: 'fixture' };
+    const options = parseWaitArgs([taskId, '--detach', '--log', path.join(dir, 'evidence.jsonl')]);
+    const command = buildDetachedWaitCommand(options, dir);
+    // Exercise the worker that screen would start, without starting a background session.
+    await run('/bin/sh', ['-c', command.screenArgs[4]], { env, timeout: 4000 });
+    assert.deepStrictEqual(seen, [['GET', '/api/task/' + taskId]]);
+    const final = JSON.parse(fs.readFileSync(command.finalFile, 'utf8'));
+    assert.strictEqual(final.taskId, taskId);
+    assert.strictEqual(final.status, 'awaiting_review');
+    assert.strictEqual(final.wait.pollMs, options.pollMs);
+    assert.strictEqual(final.wait.pollMs, require('../src/client/traecnapi-client').DEFAULT_TASK_POLL_MS);
+    const event = JSON.parse(fs.readFileSync(command.logFile, 'utf8'));
+    assert.strictEqual(event.taskId, taskId);
+    assert.strictEqual(event.status, final.status);
+    assert.strictEqual(fs.readFileSync(command.stderrFile, 'utf8'), '');
+
+    const foreground = await run(process.execPath, [path.join(__dirname, 'traecn-cli.js'), 'wait', taskId], { env, timeout: 4000 });
+    assert.ok(foreground.stdout.includes('ended at status: awaiting_review'));
+    assert.deepStrictEqual(seen, Array(2).fill(['GET', '/api/task/' + taskId]));
+  } finally {
+    if (server.listening) await new Promise(resolve => server.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('acquireCleanupWatchLock creates and releases a cleanup watcher lock', () => {
   clearModuleCache();
   const { acquireCleanupWatchLock, readCleanupWatchLock } = require('./traecn-cli');
@@ -626,5 +834,139 @@ test('taskId format includes batchId prefix', () => {
   assert.ok(taskId.endsWith('_0'));
 });
 
-summary();
-process.exit(r.failed > 0 ? 1 : 0);
+asyncTest('batch cancel reports success only for a confirmed cancellation', async () => {
+  const http = require('node:http');
+  const { once } = require('node:events');
+  const batchId = 'batch_123456_abc';
+  let response;
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    requests.push([req.method, req.url]);
+    res.writeHead(response.code, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(response.body));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const run = () => new Promise(resolve => {
+    execFile(process.execPath, [path.join(__dirname, 'traecn-cli.js'), 'batch', 'cancel', batchId], {
+      env: { ...process.env, TRAECN_GATEWAY_HOST: '127.0.0.1', TRAECN_GATEWAY_PORT: String(server.address().port),
+        TRAECN_GATEWAY_TOKEN: 'fixture-token' },
+      timeout: 5000,
+    }, (error, stdout, stderr) => resolve({ code: error ? error.code : 0, stdout, stderr }));
+  });
+  try {
+    const cases = [
+      { code: 503, body: { error: 'Task storage unavailable' } },
+      { code: 429, body: { error: 'Rate limited' } },
+      { code: 200, body: { batchId, status: 'running' } },
+      { code: 200, body: { batchId: 'another-batch', status: 'cancelled' } },
+    ];
+    for (response of cases) {
+      const result = await run();
+      assert.strictEqual(result.code, 1, JSON.stringify(result));
+      assert.doesNotMatch(result.stdout, /cancelled/);
+      assert.match(result.stderr, response.code === 200 ? /not confirmed/ : new RegExp(response.body.error));
+    }
+    response = { code: 200, body: { batchId, status: 'cancelled' } };
+    const result = await run();
+    assert.strictEqual(result.code, 0, result.stderr);
+    assert.match(result.stdout, new RegExp(`Batch ${batchId} cancelled`));
+    assert.deepStrictEqual(requests, Array(5).fill(['DELETE', `/api/tasks/batch/${batchId}`]));
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+asyncTest('batch status and submit follow verify gateway status and receipt identity', async () => {
+  const http = require('node:http');
+  const { once } = require('node:events');
+  const batchId = 'batch_123456_abc';
+  const receipt = { batchId, status: 'completed', strategy: 'parallel', totalCount: 1,
+    completedCount: 1, failedCount: 0, tasks: [{ taskId: 'task-fixture', status: 'done' }] };
+  let response;
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    requests.push([req.method, req.url]);
+    req.resume();
+    const reply = req.method === 'POST'
+      ? { code: 202, body: { batchId, status: 'running' } }
+      : response;
+    res.writeHead(reply.code, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(reply.body));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'traecn-batch-fixture-'));
+  const input = path.join(dir, 'tasks.json');
+  fs.writeFileSync(input, JSON.stringify(['fixture only; never dispatched']));
+  const run = (...args) => new Promise(resolve => {
+    execFile(process.execPath, [path.join(__dirname, 'traecn-cli.js'), 'batch', ...args], {
+      env: { ...process.env, TRAECN_GATEWAY_HOST: '127.0.0.1', TRAECN_GATEWAY_PORT: String(server.address().port),
+        TRAECN_GATEWAY_TOKEN: 'fixture-token' },
+      timeout: 4000,
+    }, (error, stdout, stderr) => resolve({ code: error ? error.code : 0, stdout, stderr }));
+  });
+  try {
+    for (const [code, body, diagnostic] of [
+      [503, { ...receipt, error: 'Storage temporarily unavailable' }, /Storage temporarily unavailable/],
+      [404, { error: 'not found' }, /not found/],
+      [200, { ...receipt, batchId: 'other-batch' }, /not confirmed/],
+      [200, { ...receipt, completedCount: -1 }, /Invalid batch status/],
+    ]) {
+      response = { code, body };
+      const result = await run('status', batchId);
+      assert.strictEqual(result.code, 1, JSON.stringify(result));
+      assert.doesNotMatch(result.stdout, /Completed|other-batch/);
+      assert.match(result.stderr, diagnostic);
+    }
+    response = { code: 200, body: receipt };
+    const status = await run('status', batchId);
+    assert.strictEqual(status.code, 0, status.stderr);
+    assert.match(status.stdout, /Completed/);
+
+    response = { code: 503, body: { ...receipt, error: 'Storage temporarily unavailable' } };
+    const follow = await run('submit', input);
+    assert.strictEqual(follow.code, 1, JSON.stringify(follow));
+    assert.match(follow.stdout, new RegExp(batchId)); // durable ID for subsequent status check
+    assert.doesNotMatch(follow.stdout, /Batch completed/);
+    assert.match(follow.stderr, /Storage temporarily unavailable/);
+    assert.deepStrictEqual(requests, [
+      ...Array(5).fill(['GET', `/api/tasks/batch/${batchId}`]),
+      ['POST', '/api/tasks/batch'],
+      ['GET', `/api/tasks/batch/${batchId}`],
+    ]);
+
+    // Transport acceptance is not successful execution of this submitted batch.
+    for (const [terminal, code] of [
+      [{ ...receipt, completedCount: 0, failedCount: 1, tasks: [{ taskId: 'task-fixture', status: 'error' }] }, 1],
+      [{ ...receipt, status: 'cancelled', completedCount: 0, cancelledCount: 1, tasks: [{ taskId: 'task-fixture', status: 'cancelled' }] }, 1],
+      [{ ...receipt, completedCount: 0, cancelledCount: 1, tasks: [{ taskId: 'task-fixture', status: 'cancelled' }] }, 1],
+      [{ ...receipt, totalCount: 0, completedCount: 0, tasks: [] }, 1],
+      [{ ...receipt, tasks: [{ taskId: 'task-fixture', status: 'error' }] }, 1],
+      [{ ...receipt, totalCount: 2, completedCount: 1, failedCount: 1, tasks: [
+        ...receipt.tasks, { taskId: 'second', status: 'queue_timeout' },
+      ] }, 1],
+      [receipt, 0],
+    ]) {
+      response = { code: 200, body: terminal };
+      fs.writeFileSync(input, JSON.stringify(terminal.totalCount === 2 ? ['one', 'two'] : ['one']));
+      const submit = await run('submit', input);
+      assert.strictEqual(submit.code, code, JSON.stringify(submit));
+      assert.match(submit.stdout, new RegExp(batchId));
+      if (code) {
+        assert.doesNotMatch(submit.stdout, /✓ Batch (?:completed|cancelled)/);
+        assert.match(submit.stderr, /cancelled|failed|mismatch/i);
+      } else {
+        assert.match(submit.stdout, /✓ Batch completed/);
+      }
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+r.pendingAsyncTests().then(() => {
+  summary();
+  process.exitCode = r.failed > 0 ? 1 : 0;
+});

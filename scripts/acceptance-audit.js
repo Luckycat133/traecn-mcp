@@ -40,6 +40,19 @@ function readJsonIfExists(filePath, fallback) {
   }
 }
 
+function readActiveQueueTasks(filePath) {
+  try {
+    const queue = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (!Array.isArray(queue?.tasks) || queue.tasks.some(task => !task || typeof task !== 'object' || Array.isArray(task))) {
+      return null;
+    }
+    return queue.tasks;
+  } catch (err) {
+    // A fresh install can have no snapshot. A present but unreadable file is not empty.
+    return err.code === 'ENOENT' ? [] : null;
+  }
+}
+
 function readFile(relativePath) {
   return fs.readFileSync(path.join(root, relativePath), 'utf8');
 }
@@ -350,19 +363,26 @@ async function main() {
   ].join('\n');
   const gatewayTestSource = readFile('src/http/gateway.test.js');
   const domDriverSource = readFile('src/cdp/dom-driver.js');
-  const soloChatHandlerSource = readFile('src/cdp/dom-handlers/solo-chat.js');
+  const soloChatHandlerSource = [
+    readFile('src/cdp/dom-handlers/solo-chat.js'),
+    readFile('src/cdp/dom-handlers/solo-chat-helpers.js')
+  ].join('\n');
   const soloCleanupSource = `${domDriverSource}\n${soloChatHandlerSource}`;
   const domDriverTestSource = readFile('src/cdp/dom-driver.test.js');
   const liveUatSource = readFile('scripts/live-uat.js');
-  const longQueueProofSource = readFile('scripts/long-queue-proof.js');
+  const longQueueProofSource = [
+    readFile('scripts/long-queue-proof.js'),
+    readFile('scripts/long-queue-proof-report.js'),
+    readFile('scripts/long-queue-proof-runner.js')
+  ].join('\n');
   const cliSource = [
     readFile('scripts/traecn-cli.js'),
     readFile('scripts/traecn-cli-ops.js'),
     readFile('scripts/traecn-cli-wait.js'),
     readFile('scripts/traecn-cli-cleanup.js')
   ].join('\n');
-  const mcpTestSource = readFile('mcp-server.test.js');
-  const skillSource = readFile('src/skill/traecn-skill.js');
+  const mcpTestSource = readFile('src/mcp/mcp-server.test.js');
+  const skillSource = [readFile('src/skill/traecn-skill.js'), readFile('src/skill/traecn-skill-helpers.js')].join('\n');
   const skillTestSource = readFile('src/skill/skill.test.js');
   const commandSetSource = readFile('src/client/command-set.js');
 
@@ -562,12 +582,16 @@ async function main() {
   });
 
   const activeQueuePath = configuredPath('TRAECN_ACTIVE_QUEUE_PERSISTENCE_PATH', 'TRAE_ACTIVE_QUEUE_PERSISTENCE_PATH', 'active-queue.json');
-  const activeQueue = readJsonIfExists(activeQueuePath, { tasks: [] });
-  const activeTasks = Array.isArray(activeQueue.tasks) ? activeQueue.tasks : [];
-  add(results, 'active_queue_clean', activeTasks.length === 0 ? 'passed' : 'partial', 'Local persisted active queue should be empty before claiming current readiness.', {
+  const activeTasks = readActiveQueueTasks(activeQueuePath);
+  const queueReadable = activeTasks !== null;
+  add(results, 'active_queue_clean', activeTasks?.length === 0 ? 'passed' : 'partial',
+    queueReadable
+      ? 'Local persisted active queue should be empty before claiming current readiness.'
+      : 'The persisted active queue is unreadable; emptiness could not be verified.', {
     path: activeQueuePath,
-    taskCount: activeTasks.length,
-    taskIds: activeTasks.map(task => task.taskId).filter(Boolean)
+    taskCount: activeTasks?.length ?? null,
+    taskIds: activeTasks?.map(task => task.taskId).filter(Boolean) ?? [],
+    ...(!queueReadable ? { error: 'ACTIVE_QUEUE_UNREADABLE' } : {})
   });
 
   const cleanupLockPath = resolveAppSupportPath('cleanup-watch.lock');

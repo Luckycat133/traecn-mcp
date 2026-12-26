@@ -6,6 +6,7 @@ node_modules/
 .DS_Store
 .claude/worktrees/
 audit-logs/
+logs/
 demo-output/
 dist/
 # Local skill evaluation runs and generated review artifacts
@@ -28,3 +29,4 @@ inspect-report.json
 .gemini/.prompts.json.lock
 # Local browser automation snapshots
 .playwright-cli/
+.agent-context-migration/

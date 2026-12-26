@@ -31,129 +31,65 @@ const DIALOG_BUTTON_SELECTOR = [
 
 const REVIEW_QUESTION_CARD_SELECTOR = '.ask-user-question-bottom-panel, .ask-user-question-card-container, [class*="ask-user-question-card"]';
 const NATIVE_REVIEW_OPTION_SELECTOR = '[class*="optionItem-"]:not([class*="optionItemOther-"])';
-const NATIVE_COMMAND_PANEL_SELECTOR = '.panel-Byyvlz';
+const {
+  NATIVE_COMMAND_PANEL_SELECTOR,
+  NOTIFICATION_SELECTOR,
+  EXCLUDED_PANEL_CLOSEST_SELECTOR,
+  nativeApprovalVisible,
+  inspectNativeCommandPanel,
+  isReviewScopeQuestionCard,
+  reviewQuestionButtonText,
+  _assessCommandApproval
+} = require('./dialog-assessment');
+
 const NATIVE_COMMAND_PANEL = Symbol('nativeCommandPanel');
 
-function nativeApprovalVisible(node, allowOffscreen = false) {
-  if (!node || node.offsetParent === null) return false;
-  const rect = node.getBoundingClientRect();
-  if (rect.width <= 0 || rect.height <= 0
-    || (!allowOffscreen && (rect.bottom < 0 || rect.top > window.innerHeight))) return false; // eslint-disable-line no-undef -- Serialized page-side helper.
-  for (let current = node; current; current = current.parentElement) {
-    const style = getComputedStyle(current); // eslint-disable-line no-undef -- Serialized page-side helper.
-    if (style.display === 'none' || style.visibility === 'hidden') return false;
-  }
-  return true;
+function _buildApprovalSnapshot(dialog) {
+  const commandAssessment = dialog.isCommandExec
+    ? _assessCommandApproval(dialog.command)
+    : null;
+  const snapshot = {
+    needsApproval: true,
+    question: dialog.title || 'Trae需要您确认',
+    dialogType: dialog.type || 'approval',
+    buttons: dialog.buttons || [],
+    options: dialog.options || [],
+    isCommandExec: dialog.isCommandExec || false,
+    canAutoApprove: dialog.isCommandExec ? false : dialog.canAutoApprove === true,
+    command: dialog.command ? (dialog.nativePanel ? String(dialog.command) : String(dialog.command).slice(0, 1200)) : null,
+    approvalDecision: commandAssessment?.decision || null,
+    commandRisk: commandAssessment?.risk || null,
+    riskReasons: commandAssessment?.reasonCodes || [],
+  };
+  // Keep the observed DOM kind private; clients retain command_execution.
+  if (dialog.nativePanel) Object.defineProperty(snapshot, NATIVE_COMMAND_PANEL, { value: true });
+  return snapshot;
 }
 
-function inspectNativeCommandPanel(panel) {
-  if (!nativeApprovalVisible(panel)
-    || panel.closest('.notifications-toasts, .notifications-list-container, .notification-toast, .notification-toast-container, .notification-list-item, pre, code, .markdown-renderer')) return null;
-  const title = panel.querySelector('.titleText-riH9wY');
-  const warning = panel.querySelector('.permissionDesc-r9VNEE');
-  const block = panel.querySelector('.commandBlock-FOjqqZ');
-  const commandNode = block?.querySelector('.commandText-rHrSgO');
-  if (!nativeApprovalVisible(title) || !nativeApprovalVisible(warning) || !nativeApprovalVisible(commandNode)) return null;
-  const question = String(title.textContent || '').trim();
-  const command = String(commandNode.textContent || '').trim();
-  if (!/^是否允许运行这个命令[？?]$/.test(question)
-    || !/检测到高风险命令/.test(warning.textContent || '') || !command) return null;
-  const actions = Array.from(panel.querySelectorAll('.confirmActionItem-R9PwIE')).flatMap(node => {
-    const labelNode = node.querySelector('.confirmActionLabel-FBOWQC');
-    const label = nativeApprovalVisible(labelNode) ? String(labelNode.textContent || '').trim() : '';
-    return nativeApprovalVisible(node) && /^(运行|跳过)$/.test(label) ? [{ node, label }] : [];
-  });
-  if (!actions.some(item => item.label === '运行') || !actions.some(item => item.label === '跳过')
-    || actions.some(item => item.node.getAttribute('aria-busy') === 'true')) return null;
-  const enabled = actions.filter(item => !item.node.disabled && item.node.getAttribute('disabled') === null
-    && item.node.getAttribute('aria-disabled') !== 'true' && item.node.getAttribute('data-disabled') !== 'true');
-  return enabled.length ? { question, command, actions: enabled } : null;
-}
-
-function isReviewScopeQuestionCard(card) {
-  if (card.matches('.ask-user-question-bottom-panel')) {
-    const title = card.querySelector('[class*="title-"]');
-    return /What would you like me to review\?|Review Scope/i.test(title?.textContent || '');
+async function _confirmNativePanelDismissal(driver, expectedCommand, action, buttonText) {
+  const probe = {
+    expression: `(function() {
+      var nativeApprovalVisible = ${nativeApprovalVisible.toString()};
+      var excludedSelector = ${safeJsValue(EXCLUDED_PANEL_CLOSEST_SELECTOR)};
+      return Array.from(document.querySelectorAll(${safeJsValue(NATIVE_COMMAND_PANEL_SELECTOR)})).some(function(panel) {
+        var command = panel.querySelector('.commandText-rHrSgO');
+        return nativeApprovalVisible(panel, true) && command
+          && !panel.closest(excludedSelector)
+          && String(command.textContent || '').trim() === ${safeJsValue(expectedCommand)};
+      });
+    })()`,
+    returnByValue: true
+  };
+  const deadline = Date.now() + Math.max(800, driver.config.postActionDelayMs || 0);
+  let remaining = await driver.client.send('Runtime.evaluate', probe);
+  while (remaining.result?.value === true && Date.now() < deadline) {
+    await sleep(50);
+    remaining = await driver.client.send('Runtime.evaluate', probe);
   }
-  return /What would you like me to review\?|Review Scope|Latest commit changes|Uncommitted changes|Specific files or folder/i.test(card.textContent || '');
-}
-
-function reviewQuestionButtonText(node) {
-  function textWithoutKeyboardHint(current) {
-    if (!current || current.tagName === 'KBD') return '';
-    if (current.nodeType === 3) return current.textContent || '';
-    const children = Array.from(current.childNodes || []);
-    return children.length ? children.map(textWithoutKeyboardHint).join('') : (current.innerText || current.textContent || '');
+  if (remaining.result?.value !== false) {
+    return { success: false, action, buttonClicked: buttonText, error: 'Native command approval panel disappearance could not be confirmed' };
   }
-  return textWithoutKeyboardHint(node).replace(/\s+/g, ' ').trim();
-}
-
-function _assessCommandApproval(command) {
-  const value = String(command || '').replace(/\s+/g, ' ').trim();
-  if (!value) {
-    return { decision: 'agent_review', risk: 'unknown', reasonCodes: ['unknown_command'] };
-  }
-
-  const riskRules = [
-    {
-      pattern: /\bgit\s+(?:push|commit|reset|checkout|switch|clean|restore|rebase|merge|cherry-pick|tag)\b/i,
-      code: 'git_write_or_remote'
-    },
-    {
-      pattern: /\b(?:curl|wget|scp|sftp|ssh|nc|netcat|rsync)\b/i,
-      code: 'network_or_data_transfer'
-    },
-    {
-      pattern: /\b(?:rm|mv|cp|install|unlink|truncate|dd)\b|\b(?:npm|pnpm|yarn)\s+(?:install|add|remove|uninstall|publish)\b/i,
-      code: 'filesystem_or_package_write'
-    },
-    {
-      pattern: /\b(?:sudo|su|chmod|chown|launchctl|kill|pkill|killall)\b/i,
-      code: 'privilege_or_process_control'
-    },
-    {
-      pattern: /\bfind\b[^;&|]*(?:-delete|-exec(?:dir)?|-ok(?:dir)?|-fprint|-fprintf|-fls)\b/i,
-      code: 'filesystem_write_via_find'
-    },
-    {
-      pattern: /\bsed\b[^;&|]*(?:^|[;'"])[^;'"]*(?:w\s+\S+|e\s+\S+)/i,
-      code: 'filesystem_or_command_via_sed'
-    },
-    {
-      pattern: /\b(?:npm|pnpm|yarn)\s+(?:test|run)\b|\bnode\s+--test\b/i,
-      code: 'project_script_side_effects_unknown'
-    },
-    {
-      pattern: /\brg\b[^;&|]*--pre(?:-glob)?\b|\bgit\s+(?:diff|show|log)\b[^;&|]*(?:--ext-diff|--textconv)\b/i,
-      code: 'read_command_external_hook'
-    }
-  ];
-  for (const rule of riskRules) {
-    if (rule.pattern.test(value)) {
-      return { decision: 'agent_review', risk: 'high', reasonCodes: [rule.code] };
-    }
-  }
-
-  const withoutDevNull = value.replace(/\s*\d?>\s*\/dev\/null\b/g, '');
-  if (/(^|[^<])>{1,2}(?!\s*\/dev\/null)|<<|\x60|\$\(/.test(withoutDevNull)) {
-    return { decision: 'agent_review', risk: 'high', reasonCodes: ['shell_write_or_expansion'] };
-  }
-
-  const segments = withoutDevNull
-    .split(/\s*(?:&&|\|\||;|\|)\s*/)
-    .map(segment => segment.trim())
-    .filter(Boolean);
-  const readOnlySegmentPatterns = [
-    /^cd\s+\S+(?:\s+\S+)*$/i,
-    /^(?:pwd|ls|rg|grep|cat|head|tail|wc|stat)\b/i,
-    /^git\s+(?:status|diff|log|show|branch|rev-parse|ls-files)\b/i,
-    /^echo\b/i
-  ];
-  if (segments.length > 0 && segments.every(segment => readOnlySegmentPatterns.some(pattern => pattern.test(segment)))) {
-    return { decision: 'agent_review', risk: 'low', reasonCodes: ['explicit_command_review_required'] };
-  }
-
-  return { decision: 'agent_review', risk: 'unknown', reasonCodes: ['unknown_command'] };
+  return null;
 }
 
 async function checkForApprovalDialog(driver) {
@@ -163,9 +99,13 @@ async function checkForApprovalDialog(driver) {
         (function() {
           var reviewButtonText = ${reviewQuestionButtonText.toString()};
           var isReviewScopeQuestionCard = ${isReviewScopeQuestionCard.toString()};
-          var notificationSelector = '.notifications-toasts, .notifications-list-container, .notification-toast, .notification-toast-container, .notification-list-item';
+          var notificationSelector = ${safeJsValue(NOTIFICATION_SELECTOR)};
+          var excludedPanelSelector = ${safeJsValue(EXCLUDED_PANEL_CLOSEST_SELECTOR)};
           var nativeApprovalVisible = ${nativeApprovalVisible.toString()};
-          var inspectNativeCommandPanel = ${inspectNativeCommandPanel.toString()};
+          var rawInspectNativeCommandPanel = ${inspectNativeCommandPanel.toString()};
+          var inspectNativeCommandPanel = function(panel) {
+            return rawInspectNativeCommandPanel(panel, excludedPanelSelector, null);
+          };
           var nativePanels = document.querySelectorAll(${safeJsValue(NATIVE_COMMAND_PANEL_SELECTOR)});
           for (var np = 0; np < nativePanels.length; np++) {
             var nativePanel = inspectNativeCommandPanel(nativePanels[np]);
@@ -332,7 +272,7 @@ async function checkForApprovalDialog(driver) {
           }
 
           var bodyText = document.body.textContent || '';
-          var legacyExcludedSelector = notificationSelector + ', pre, code, .markdown-renderer, ' + ${safeJsValue(NATIVE_COMMAND_PANEL_SELECTOR)};
+          var legacyExcludedSelector = ${safeJsValue(EXCLUDED_PANEL_CLOSEST_SELECTOR)} + ', ' + ${safeJsValue(NATIVE_COMMAND_PANEL_SELECTOR)};
           if (document.querySelector(legacyExcludedSelector)) {
             // Known panels and quoted/notification content must not become a
             // pending approval through the legacy whole-page text fallback.
@@ -433,25 +373,7 @@ async function checkForApprovalDialog(driver) {
 
     const dialog = result.result?.value;
     if (dialog && dialog.found) {
-      const commandAssessment = dialog.isCommandExec
-        ? _assessCommandApproval(dialog.command)
-        : null;
-      const snapshot = {
-        needsApproval: true,
-        question: dialog.title || 'Trae\\u9700\\u8981\\u60a8\\u786e\\u8ba4',
-        dialogType: dialog.type || 'approval',
-        buttons: dialog.buttons || [],
-        options: dialog.options || [],
-        isCommandExec: dialog.isCommandExec || false,
-        canAutoApprove: dialog.isCommandExec ? false : dialog.canAutoApprove === true,
-        command: dialog.command ? (dialog.nativePanel ? String(dialog.command) : String(dialog.command).slice(0, 1200)) : null,
-        approvalDecision: commandAssessment?.decision || null,
-        commandRisk: commandAssessment?.risk || null,
-        riskReasons: commandAssessment?.reasonCodes || [],
-      };
-      // Keep the observed DOM kind private; clients retain command_execution.
-      if (dialog.nativePanel) Object.defineProperty(snapshot, NATIVE_COMMAND_PANEL, { value: true });
-      return snapshot;
+      return _buildApprovalSnapshot(dialog);
     }
     return { needsApproval: false };
   } catch (e) {
@@ -495,7 +417,11 @@ async function approveDialog(driver, action, options = {}) {
           var action = ${JSON.stringify(action)};
           if (${nativePanel}) {
             var nativeApprovalVisible = ${nativeApprovalVisible.toString()};
-            var inspectNativeCommandPanel = ${inspectNativeCommandPanel.toString()};
+            var excludedPanelSelector = ${safeJsValue(EXCLUDED_PANEL_CLOSEST_SELECTOR)};
+            var rawInspectNativeCommandPanel = ${inspectNativeCommandPanel.toString()};
+            var inspectNativeCommandPanel = function(panel) {
+              return rawInspectNativeCommandPanel(panel, excludedPanelSelector, null);
+            };
             var expectedCommand = ${safeJsValue(expectedCommand)};
             var pendingPanels = Array.from(document.querySelectorAll(${safeJsValue(NATIVE_COMMAND_PANEL_SELECTOR)}))
               .map(inspectNativeCommandPanel).filter(Boolean);
@@ -591,33 +517,25 @@ async function approveDialog(driver, action, options = {}) {
             }
           }
 
+          function dispatchClick(btn) {
+            var rect = btn.getBoundingClientRect();
+            var cx = rect.x + rect.width / 2;
+            var cy = rect.y + rect.height / 2;
+            btn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: 0, buttons: 1, pointerType: 'mouse' }));
+            btn.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: 0, buttons: 1, pointerType: 'mouse' }));
+            btn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, clientX: cx, clientY: cy }));
+            btn.click();
+            return { clicked: true, buttonText: (btn.innerText || btn.textContent || '').trim() };
+          }
+
           // First pass: exact match
           for (var b = 0; b < buttonsToSearch.length; b++) {
             var btn = buttonsToSearch[b];
             if (btn.offsetParent === null) continue;
-            var text = (btn.closest(${safeJsValue(REVIEW_QUESTION_CARD_SELECTOR)})
-              ? reviewButtonText(btn) : (btn.innerText || btn.textContent || '').trim()).toLowerCase();
+            var text = (btn.closest(${safeJsValue(REVIEW_QUESTION_CARD_SELECTOR)}) ? reviewButtonText(btn) : (btn.innerText || btn.textContent || '').trim()).toLowerCase();
             if (isNegativeMatch(text)) continue;
             for (var t = 0; t < targetLabels.length; t++) {
-              if (text === targetLabels[t].toLowerCase() || text.includes(targetLabels[t].toLowerCase())) {
-                var rect = btn.getBoundingClientRect();
-                btn.dispatchEvent(new PointerEvent('pointerdown', {
-                  bubbles: true, cancelable: true, composed: true,
-                  clientX: rect.x + rect.width / 2, clientY: rect.y + rect.height / 2,
-                  button: 0, buttons: 1, pointerType: 'mouse'
-                }));
-                btn.dispatchEvent(new PointerEvent('pointerup', {
-                  bubbles: true, cancelable: true, composed: true,
-                  clientX: rect.x + rect.width / 2, clientY: rect.y + rect.height / 2,
-                  button: 0, buttons: 1, pointerType: 'mouse'
-                }));
-                btn.dispatchEvent(new MouseEvent('click', {
-                  bubbles: true, cancelable: true,
-                  clientX: rect.x + rect.width / 2, clientY: rect.y + rect.height / 2
-                }));
-                btn.click();
-                return { clicked: true, buttonText: (btn.innerText || btn.textContent || '').trim() };
-              }
+              if (text === targetLabels[t].toLowerCase() || text.includes(targetLabels[t].toLowerCase())) return dispatchClick(btn);
             }
           }
 
@@ -628,25 +546,7 @@ async function approveDialog(driver, action, options = {}) {
             var text = (btn.innerText || btn.textContent || '').trim().toLowerCase();
             if (isNegativeMatch(text)) continue;
             for (var t = 0; t < targetLabels.length; t++) {
-              if (text.includes(targetLabels[t].toLowerCase()) || targetLabels[t].toLowerCase().includes(text)) {
-                var rect = btn.getBoundingClientRect();
-                btn.dispatchEvent(new PointerEvent('pointerdown', {
-                  bubbles: true, cancelable: true, composed: true,
-                  clientX: rect.x + rect.width / 2, clientY: rect.y + rect.height / 2,
-                  button: 0, buttons: 1, pointerType: 'mouse'
-                }));
-                btn.dispatchEvent(new PointerEvent('pointerup', {
-                  bubbles: true, cancelable: true, composed: true,
-                  clientX: rect.x + rect.width / 2, clientY: rect.y + rect.height / 2,
-                  button: 0, buttons: 1, pointerType: 'mouse'
-                }));
-                btn.dispatchEvent(new MouseEvent('click', {
-                  bubbles: true, cancelable: true,
-                  clientX: rect.x + rect.width / 2, clientY: rect.y + rect.height / 2
-                }));
-                btn.click();
-                return { clicked: true, buttonText: (btn.innerText || btn.textContent || '').trim() };
-              }
+              if (text.includes(targetLabels[t].toLowerCase()) || targetLabels[t].toLowerCase().includes(text)) return dispatchClick(btn);
             }
           }
 
@@ -659,27 +559,8 @@ async function approveDialog(driver, action, options = {}) {
     const clickResult = result.result?.value || {};
     if (clickResult.clicked) {
       if (nativePanel) {
-        const probe = {
-          expression: `(function() {
-            var nativeApprovalVisible = ${nativeApprovalVisible.toString()};
-            return Array.from(document.querySelectorAll(${safeJsValue(NATIVE_COMMAND_PANEL_SELECTOR)})).some(function(panel) {
-              var command = panel.querySelector('.commandText-rHrSgO');
-              return nativeApprovalVisible(panel, true) && command
-                && !panel.closest('.notifications-toasts, .notifications-list-container, .notification-toast, .notification-toast-container, .notification-list-item, pre, code, .markdown-renderer')
-                && String(command.textContent || '').trim() === ${safeJsValue(expectedCommand)};
-            });
-          })()`,
-          returnByValue: true
-        };
-        const deadline = Date.now() + Math.max(800, driver.config.postActionDelayMs || 0);
-        let remaining = await driver.client.send('Runtime.evaluate', probe);
-        while (remaining.result?.value === true && Date.now() < deadline) {
-          await sleep(50);
-          remaining = await driver.client.send('Runtime.evaluate', probe);
-        }
-        if (remaining.result?.value !== false) {
-          return { success: false, action, buttonClicked: clickResult.buttonText, error: 'Native command approval panel disappearance could not be confirmed' };
-        }
+        const dismissalFailure = await _confirmNativePanelDismissal(driver, expectedCommand, action, clickResult.buttonText);
+        if (dismissalFailure) return dismissalFailure;
       } else {
         await sleep(driver.config.postActionDelayMs);
       }

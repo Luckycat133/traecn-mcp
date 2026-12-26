@@ -46,38 +46,87 @@ function writeMessage(message, framing = 'newline') {
   });
 }
 
+const MAX_STDIO_FRAME_BYTES = 16 * 1024 * 1024;
+
 class McpStdioDecoder {
-  constructor() {
+  constructor(maxFrameBytes = MAX_STDIO_FRAME_BYTES) {
     this.buffer = Buffer.alloc(0);
+    this.maxFrameBytes = maxFrameBytes;
+    this.skipBytesRemaining = 0;
+    this.skipUntilNewline = false;
   }
 
   push(chunk) {
     this.buffer = Buffer.concat([this.buffer, Buffer.from(chunk)]);
     const decoded = [];
     while (this.buffer.length > 0) {
-      if (/^Content-Length:/i.test(this.buffer.toString('utf8', 0, Math.min(this.buffer.length, 15)))) {
+      if (this.skipBytesRemaining > 0) {
+        const consume = Math.min(this.buffer.length, this.skipBytesRemaining);
+        this.buffer = this.buffer.subarray(consume);
+        this.skipBytesRemaining -= consume;
+        continue;
+      }
+      if (this.skipUntilNewline) {
+        const newlineIdx = this.buffer.indexOf('\n');
+        if (newlineIdx === -1) {
+          this.buffer = Buffer.alloc(0);
+          break;
+        }
+        this.buffer = this.buffer.subarray(newlineIdx + 1);
+        this.skipUntilNewline = false;
+        continue;
+      }
+      if (/^Content-Length:/i.test(this.buffer.subarray(0, Math.min(this.buffer.length, 15)).toString('utf8'))) {
         const headerEnd = this.buffer.indexOf('\r\n\r\n');
-        if (headerEnd === -1) break;
-        const header = this.buffer.slice(0, headerEnd).toString('utf8');
+        if (headerEnd === -1) {
+          if (this.buffer.length > 8192) {
+            this.buffer = Buffer.alloc(0);
+            decoded.push({ framing: 'content-length', error: new SyntaxError('Content-Length header too large') });
+            break;
+          }
+          break;
+        }
+        const header = this.buffer.subarray(0, headerEnd).toString('utf8');
         const match = header.match(/^Content-Length:\s*(\d+)\s*$/im);
         const bodyStart = headerEnd + 4;
         const bodyLength = match ? Number(match[1]) : NaN;
-        if (!Number.isSafeInteger(bodyLength)) {
-          this.buffer = this.buffer.slice(bodyStart);
+        if (!Number.isSafeInteger(bodyLength) || bodyLength < 0) {
+          this.buffer = this.buffer.subarray(bodyStart);
           decoded.push({ framing: 'content-length', error: new SyntaxError('Invalid Content-Length frame') });
+          continue;
+        }
+        if (bodyLength > this.maxFrameBytes) {
+          this.buffer = this.buffer.subarray(bodyStart);
+          const immediate = Math.min(this.buffer.length, bodyLength);
+          this.buffer = this.buffer.subarray(immediate);
+          this.skipBytesRemaining = bodyLength - immediate;
+          decoded.push({ framing: 'content-length', error: new RangeError(`Content-Length ${bodyLength} exceeds maximum ${this.maxFrameBytes}`) });
           continue;
         }
         const bodyEnd = bodyStart + bodyLength;
         if (this.buffer.length < bodyEnd) break;
-        const payload = this.buffer.slice(bodyStart, bodyEnd).toString('utf8');
-        this.buffer = this.buffer.slice(bodyEnd);
+        const payload = this.buffer.subarray(bodyStart, bodyEnd).toString('utf8');
+        this.buffer = this.buffer.subarray(bodyEnd);
         decoded.push(this.parseFrame(payload, 'content-length'));
         continue;
       }
       const lineEnd = this.buffer.indexOf('\n');
-      if (lineEnd === -1) break;
-      const line = this.buffer.slice(0, lineEnd).toString('utf8').replace(/\r$/, '');
-      this.buffer = this.buffer.slice(lineEnd + 1);
+      if (lineEnd === -1) {
+        if (this.buffer.length > this.maxFrameBytes) {
+          this.buffer = Buffer.alloc(0);
+          this.skipUntilNewline = true;
+          decoded.push({ framing: 'newline', error: new RangeError(`Stdio line exceeds maximum ${this.maxFrameBytes} bytes`) });
+          break;
+        }
+        break;
+      }
+      if (lineEnd > this.maxFrameBytes) {
+        this.buffer = this.buffer.subarray(lineEnd + 1);
+        decoded.push({ framing: 'newline', error: new RangeError(`Stdio line exceeds maximum ${this.maxFrameBytes} bytes`) });
+        continue;
+      }
+      const line = this.buffer.subarray(0, lineEnd).toString('utf8').replace(/\r$/, '');
+      this.buffer = this.buffer.subarray(lineEnd + 1);
       if (!line.trim()) continue;
       decoded.push(this.parseFrame(line, 'newline'));
     }

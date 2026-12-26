@@ -485,5 +485,48 @@ test('ConfigManager keeps secrets as plaintext when no passphrase is configured'
   }
 });
 
+test('ConfigManager strips __proto__, constructor, and prototype keys without polluting Object.prototype', () => {
+  const manager = new ConfigManager();
+  const payload = JSON.parse('{"plugins":{"safePlugin":true,"__proto__":{"polluted":true},"constructor":{"prototype":{"polluted":true}}},"__proto__":{"logLevel":"error"}}');
+  const result = manager.update(payload);
+  assert.strictEqual(result.success, true);
+  assert.strictEqual(manager.getConfig().plugins.safePlugin, true);
+  assert.strictEqual(manager.getConfig().logLevel, 'info');
+  assert.strictEqual(({}).polluted, undefined);
+  assert.strictEqual(Object.prototype.polluted, undefined);
+});
+
+test('ConfigManager _mergeConfig strips forbidden prototype keys from file reloads', () => {
+  const manager = new ConfigManager();
+  const payload = JSON.parse('{"plugins":{"__proto__":{"injected":true},"prototype":{"x":true},"constructor":{"y":true}}}');
+  manager._mergeConfig(payload, false);
+  assert.strictEqual(({}).injected, undefined);
+  assert.strictEqual(Object.prototype.injected, undefined);
+});
+
+test('ConfigManager truncates objects nested deeper than 20 levels without leaking forbidden keys', () => {
+  const manager = new ConfigManager();
+  let deep = { __proto__: { polluted: true }, polluted: 'secret-leak' };
+  for (let i = 0; i < 25; i++) {
+    deep = { next: deep, __proto__: { polluted: true } };
+  }
+  const payload = { plugins: { deep } };
+  // Payload contains non-boolean nested object; validate should reject it cleanly.
+  assert.throws(() => manager.update(payload), /validation/i);
+
+  const merged = new ConfigManager();
+  merged._mergeConfig({ plugins: deep }, false);
+  let cursor = merged.getConfig().plugins;
+  let depth = 0;
+  while (cursor && cursor.next && depth < 30) {
+    cursor = cursor.next;
+    depth++;
+  }
+  assert.ok(depth <= 21, `expected depth <= 21, got ${depth}`);
+  assert.strictEqual(cursor.next, undefined);
+  assert.strictEqual(({}).polluted, undefined);
+  assert.strictEqual(Object.prototype.polluted, undefined);
+});
+
 summary();
 process.exit(r.failed > 0 ? 1 : 0);

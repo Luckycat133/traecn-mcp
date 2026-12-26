@@ -1,8 +1,12 @@
 name: Verify
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   push:
-    branches: [main, 'chore/refactor-traecn-main-*']
+    branches: [main, 'chore/refactor-traecn-main-*', 'refactor/*']
   pull_request:
   workflow_dispatch:
 
@@ -19,7 +23,7 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - run: node scripts/release-launch-v071.test.js
       - run: npm ci
+      - run: node scripts/release-launch-v071.test.js
       - run: npm run verify
       - run: npm run test:clean-room
