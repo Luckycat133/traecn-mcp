@@ -68,7 +68,7 @@
     "src/http/web-console/*.html",
     "src/http/web-console/*.css",
     "src/trae-adapters/**/fixtures/*.json",
-    "integrations/openclaw-traecn-plugin/index.js",
+    "integrations/openclaw-traecn-plugin/*.js",
     "integrations/openclaw-traecn-plugin/openclaw.plugin.json",
     "integrations/openclaw-traecn-plugin/package.json",
     "!**/*.test.js"

@@ -42,7 +42,8 @@ verified migration. See the development Skill's
 [naming and architecture rules](.agents/skills/traecn-mcp-development/references/naming-and-architecture.md).
 
 Shared HTTP client behavior belongs in `src/client`; OpenClaw's `lib` re-export
-files are compatibility shims, not implementation owners.
+files are compatibility shims, not implementation owners (`tool-definitions.js` and
+`tool-schemas.js` hold extracted tool definitions and parameter schemas).
 
 ## Subtraction and MCP Rules
 
