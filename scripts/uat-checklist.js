@@ -43,16 +43,33 @@ const longQueueProofSource = [
   fs.readFileSync(path.join(root, 'scripts/long-queue-proof-report.js'), 'utf8'),
   fs.readFileSync(path.join(root, 'scripts/long-queue-proof-runner.js'), 'utf8')
 ].join('\n');
-const gatewayTestSource = fs.readFileSync(path.join(root, 'src/http/gateway.test.js'), 'utf8');
+function readTestSourceWithSuites(relativePath) {
+  const fullPath = path.join(root, relativePath);
+  const content = fs.readFileSync(fullPath, 'utf8');
+  if (!relativePath.endsWith('.test.js')) {
+    return content;
+  }
+  const suitesDir = `${fullPath.slice(0, -'.test.js'.length)}-suites`;
+  if (!fs.existsSync(suitesDir)) {
+    return content;
+  }
+  const suiteParts = fs.readdirSync(suitesDir)
+    .filter(file => file.endsWith('.js'))
+    .sort()
+    .map(file => fs.readFileSync(path.join(suitesDir, file), 'utf8'));
+  return [content, ...suiteParts].join('\n');
+}
+
+const gatewayTestSource = readTestSourceWithSuites('src/http/gateway.test.js');
 const domDriverSource = fs.readFileSync(path.join(root, 'src/cdp/dom-driver.js'), 'utf8');
 const soloChatHandlerSource = [
   fs.readFileSync(path.join(root, 'src/cdp/dom-handlers/solo-chat.js'), 'utf8'),
   fs.readFileSync(path.join(root, 'src/cdp/dom-handlers/solo-chat-helpers.js'), 'utf8')
 ].join('\n');
 const soloCleanupSource = `${domDriverSource}\n${soloChatHandlerSource}`;
-const domDriverTestSource = fs.readFileSync(path.join(root, 'src/cdp/dom-driver.test.js'), 'utf8');
-const mcpTestSource = fs.readFileSync(path.join(root, 'src', 'mcp', 'mcp-server.test.js'), 'utf8');
-const skillTestSource = fs.readFileSync(path.join(root, 'src/skill/skill.test.js'), 'utf8');
+const domDriverTestSource = readTestSourceWithSuites('src/cdp/dom-driver.test.js');
+const mcpTestSource = readTestSourceWithSuites('src/mcp/mcp-server.test.js');
+const skillTestSource = readTestSourceWithSuites('src/skill/skill.test.js');
 assert.ok(liveUatSource.includes('--require-ready'), 'scripts/live-uat.js must support --require-ready');
 assert.ok(liveUatSource.includes('nextSteps'), 'scripts/live-uat.js must emit readiness diagnostics');
 assert.ok(liveUatSource.includes('queue-probe-guard'), 'scripts/live-uat.js must check queue-probe guards');
@@ -216,8 +233,10 @@ try {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe']
   });
-  const packInfo = JSON.parse(packOutput)[0];
-  packedFiles = packInfo.files.map(file => file.path);
+  const jsonStart = packOutput.search(/[[{]/);
+  const parsed = jsonStart >= 0 ? JSON.parse(packOutput.slice(jsonStart)) : null;
+  const packInfo = Array.isArray(parsed) ? parsed[0] : (parsed && Array.isArray(parsed.files) ? parsed : Object.values(parsed || {}).find(v => v && Array.isArray(v.files)));
+  packedFiles = (packInfo?.files || []).map(file => (typeof file === 'string' ? file : file.path)).filter(Boolean);
 } finally {
   fs.rmSync(npmCachePath, { recursive: true, force: true });
 }

@@ -71,6 +71,11 @@ function extractPackFiles(parsed) {
   }
   if (parsed && typeof parsed === 'object') {
     collectFromEntry(parsed);
+    if (entries.length === 0) {
+      for (const value of Object.values(parsed)) {
+        collectFromEntry(value);
+      }
+    }
   }
   return entries;
 }
@@ -79,14 +84,17 @@ function parseNpmPackJsonOutput(output) {
   const trimmed = typeof output === 'string' ? output.trim() : '';
   if (!trimmed) return [];
 
-  try {
-    const parsed = JSON.parse(trimmed);
-    const files = extractPackFiles(parsed);
-    if (files.length > 0 || Array.isArray(parsed) || (parsed && Array.isArray(parsed.files))) {
-      return files;
+  const jsonStart = trimmed.search(/[[{]/);
+  if (jsonStart >= 0) {
+    try {
+      const parsed = JSON.parse(trimmed.slice(jsonStart));
+      const files = extractPackFiles(parsed);
+      if (files.length > 0 || Array.isArray(parsed) || (parsed && Array.isArray(parsed.files))) {
+        return files;
+      }
+    } catch {
+      // Fall back to NDJSON parsing below.
     }
-  } catch {
-    // Fall back to NDJSON parsing below.
   }
 
   const files = [];
