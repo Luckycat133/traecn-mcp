@@ -21,7 +21,7 @@ const WEB_CONSOLE_ASSETS = new Map([
   [
     '/assets/web-console/styles.css',
     {
-      files: ['styles.css'],
+      files: ['styles-base.css', 'styles-layout.css', 'styles-surfaces.css'],
       contentType: 'text/css; charset=utf-8',
     },
   ],

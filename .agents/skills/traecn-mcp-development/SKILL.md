@@ -59,9 +59,11 @@ queues, cancellation, recovery, review/approval checkpoints, and completion.
 Clients adapt intent and results; they do not implement a second task engine.
 
 `src/client` owns the HTTP client and command catalog. The OpenClaw `lib`
-re-exports remain shims. `src/mcp` owns schemas, authorization adaptation,
-protocol/Tasks translation, framing, and stdio. `src/cdp` owns desktop I/O;
-`src/trae-adapters` owns version-specific selectors/capabilities/fixtures.
+re-exports remain shims (`tool-definitions.js` and `tool-schemas.js` hold
+extracted tool definitions and parameter schemas). `src/mcp` owns schemas,
+authorization adaptation, protocol/Tasks translation, framing, and stdio. `src/cdp`
+owns desktop I/O (including `dom-handlers/model-core-picker.js`,
+`panel-state.js`, and `response-text.js`); `src/trae-adapters` owns version-specific selectors/capabilities/fixtures.
 `src/config` owns configuration; `src/shared` holds reusable primitives.
 `src/skill` is the JavaScript compatibility API, not this development Skill.
 

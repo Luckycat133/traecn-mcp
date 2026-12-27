@@ -110,12 +110,16 @@ const publicPackage = buildNpmPackage({
 const serverArchivePath = publicPackage.outPath;
 const serverPackageArtifact = artifact(serverArchivePath);
 
-const manifest = {
+  const dirtyOutput = gitOutput(['status', '--porcelain']);
+  if (dirtyOutput) {
+    console.error('[package-skill] dirty files:\n' + dirtyOutput);
+  }
+  const manifest = {
   name: skillName,
   version: require('../package.json').version,
   generatedAt: new Date().toISOString(),
   sourceRevision,
-  sourceDirty: Boolean(gitOutput(['status', '--porcelain'])),
+  sourceDirty: Boolean(dirtyOutput),
   skillPath: path.relative(repoRoot, skillDir),
   skillTreeSha256: treeSha256(skillDir),
   artifacts,
