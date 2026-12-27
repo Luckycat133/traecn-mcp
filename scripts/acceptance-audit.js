@@ -54,7 +54,20 @@ function readActiveQueueTasks(filePath) {
 }
 
 function readFile(relativePath) {
-  return fs.readFileSync(path.join(root, relativePath), 'utf8');
+  const fullPath = path.join(root, relativePath);
+  const content = fs.readFileSync(fullPath, 'utf8');
+  if (!relativePath.endsWith('.test.js')) {
+    return content;
+  }
+  const suitesDir = `${fullPath.slice(0, -'.test.js'.length)}-suites`;
+  if (!fs.existsSync(suitesDir)) {
+    return content;
+  }
+  const suiteParts = fs.readdirSync(suitesDir)
+    .filter(file => file.endsWith('.js'))
+    .sort()
+    .map(file => fs.readFileSync(path.join(suitesDir, file), 'utf8'));
+  return [content, ...suiteParts].join('\n');
 }
 
 function listJsonFiles(dirPath) {
