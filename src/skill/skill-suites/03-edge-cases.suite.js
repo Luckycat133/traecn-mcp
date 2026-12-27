@@ -1,4 +1,5 @@
 'use strict';
+const assert = require('assert');
 const { createSuiteRunner } = require('../../shared/test-runner');
 
 function registerTests(test, expect) {

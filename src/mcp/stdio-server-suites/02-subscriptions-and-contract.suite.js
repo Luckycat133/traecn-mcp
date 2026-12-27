@@ -12,21 +12,16 @@ const {
   McpStdioDecoder,
   TaskEventPump,
   TaskSubscriptionPump,
-  assertJsonRpcRequest,
   encodeMessage,
-  nextProtocolEra,
   startStdioServer,
   subscriptionAcknowledgedNotification,
-  subscriptionClosedResult,
-  taskEventNotification,
-  stableMcpClientId
+  subscriptionClosedResult
 } = require('../stdio-server');
 const {
   MCP_CONTRACT_VERSION,
   MCP_TOOL_NAMES,
   assertMcpContract
 } = require('../contract');
-const { createRunner } = require('../../shared/test-runner');
 
 
 function subscriptionRequest(id, method = 'subscriptions/listen') {

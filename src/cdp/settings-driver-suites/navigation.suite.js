@@ -155,53 +155,6 @@ function settingsDropdownFixture({ labelText = 'Markdown 文件的默认打开�
     getOptionReads: () => optionReads, getSelectionReads: () => selectionReads };
 }
 
-  const checkbox = node({
-    get checked() { return checked; },
-    getBoundingClientRect: () => ({ width: 0, height: 0 }),
-    labels: [switchLabel]
-  });
-  const readOnly = node({ value: 'read-only value', readOnly: true });
-  const row = (label, selectorFragment, control) => node({
-    contains: el => control.labels?.includes(el),
-    querySelector(selector) {
-      if (selector === '.icb-setting-item-label') return text(label);
-      return selector.includes(selectorFragment) ? control : null;
-    },
-    querySelectorAll: selector => selector.includes(selectorFragment) ? [control] : []
-  });
-  const toggle = row('语音转录快捷键', 'checkbox', checkbox);
-  const threshold = row('工作树磁盘空间占用提醒', 'text', input);
-  const display = row('自定义产物存储路径', 'text', readOnly);
-  const body = { querySelectorAll: selector => selector === '.icb-setting-item-container' && ++contentReads > delayedContent
-    ? (activeSection === '通用' ? [toggle, display] : [threshold]) : [] };
-  const document = {
-    location: { pathname: '/test/solo/solo-lite.html' },
-    get activeElement() { return focused; },
-    querySelector(selector) {
-      if (selector.includes('accountHostRoot')) return menu;
-      if (selector.includes('icube-settings-content-body')) return settingsOpen ? body : null;
-      return null;
-    },
-    querySelectorAll(selector) {
-      if (selector === '.icube-settings-sidebar-container') return settingsOpen ? [sidebar] : [];
-      if (selector.includes('accountMenuItem')) return menuOpen ? [settings] : [];
-      if (selector === '.icb-setting-item-container') throw new Error('Agent settings must read the active settings body');
-      return [];
-    }
-  };
-  const client = vmSettingsClient(document);
-  const send = client.send;
-  client.send = (method, params) => {
-    if (method !== 'Input.insertText') return send(method, params);
-    assert.strictEqual(focused, input);
-    input.value = params.text;
-    events.push('insert');
-    return Promise.resolve({});
-  };
-  return { client, document, events, getSaved: () => saved, getChecked: () => checked,
-    getContentReads: () => contentReads };
-}
-
 function register(r) {
   const { test, asyncTest } = r;
 

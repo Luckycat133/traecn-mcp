@@ -10,7 +10,10 @@ const {
   TaskEventPump,
   TaskSubscriptionPump,
   assertJsonRpcRequest,
-  encodeMessage
+  encodeMessage,
+  nextProtocolEra,
+  taskEventNotification,
+  stableMcpClientId
 } = require('../stdio-server');
 
 
