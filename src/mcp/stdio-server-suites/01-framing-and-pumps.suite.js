@@ -5,51 +5,16 @@ module.exports = {
 'use strict';
 
 const assert = require('assert');
-const { EventEmitter } = require('events');
-const http = require('http');
-const { TraeCNApiClient } = require('../../client/traecnapi-client');
 const {
   McpStdioDecoder,
   TaskEventPump,
   TaskSubscriptionPump,
   assertJsonRpcRequest,
-  encodeMessage,
-  nextProtocolEra,
-  startStdioServer,
-  subscriptionAcknowledgedNotification,
-  subscriptionClosedResult,
-  taskEventNotification,
-  stableMcpClientId
+  encodeMessage
 } = require('../stdio-server');
-const {
-  MCP_CONTRACT_VERSION,
-  MCP_TOOL_NAMES,
-  assertMcpContract
-} = require('../contract');
-const { createRunner } = require('../../shared/test-runner');
 
 
-function subscriptionRequest(id, method = 'subscriptions/listen') {
-  return {
-    jsonrpc: '2.0',
-    ...(id === undefined ? {} : { id }),
-    method,
-    params: {
-      notifications: { taskIds: ['task-owned'] },
-      _meta: {
-        'io.modelcontextprotocol/protocolVersion': '2026-07-28',
-        'io.modelcontextprotocol/clientCapabilities': {
-          extensions: { 'io.modelcontextprotocol/tasks': {} }
-        }
-      }
-    }
-  };
-}
 
-function sendInput(input, request) {
-  input.emit('data', Buffer.from(encodeMessage(request)));
-  return new Promise(resolve => setImmediate(resolve));
-}
 
 test('stableMcpClientId prefers the configured IDE identity', () => {
   assert.strictEqual(stableMcpClientId({ name: 'Codex Desktop' }, { TRAECN_MCP_CLIENT_ID: 'codex-main' }), 'codex-main');

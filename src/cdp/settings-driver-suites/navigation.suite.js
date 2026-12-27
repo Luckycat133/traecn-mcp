@@ -155,48 +155,6 @@ function settingsDropdownFixture({ labelText = 'Markdown 文件的默认打开�
     getOptionReads: () => optionReads, getSelectionReads: () => selectionReads };
 }
 
-function agentSettingsFixture({ delayedContent = 0 } = {}) {
-  const events = [];
-  let menuOpen = false;
-  let settingsOpen = false;
-  let activeSection = '通用';
-  let focused = null;
-  let saved = '20';
-  let checked = true;
-  let contentReads = 0;
-  const labels = ['通用', '运行环境'];
-  const node = (properties = {}) => Object.defineProperties({
-    getBoundingClientRect: () => ({ x: 10, y: 10, width: 150, height: 30 }),
-    getAttribute: () => null,
-    querySelector: () => null
-  }, Object.getOwnPropertyDescriptors(properties));
-  const text = value => ({ innerText: value });
-  const entries = labels.map(label => node({
-    querySelector: selector => selector === '.text' ? text(label) : null,
-    classList: { contains: name => name === 'active' && activeSection === label },
-    click() { activeSection = label; events.push(label); }
-  }));
-  const back = node({
-    querySelector: selector => selector === '.text' ? text('返回应用') : null,
-    click() { settingsOpen = false; events.push('返回应用'); }
-  });
-  const sidebar = node({ querySelectorAll: selector => selector.includes('.back-to-app-container') ? [back] : entries });
-  const trigger = node({ click() { menuOpen = true; events.push('account'); } });
-  const menu = node({ querySelectorAll: () => [trigger] });
-  const settings = node({
-    querySelector: selector => selector.includes('accountMenuLabel') ? text('设置') : null,
-    click() { settingsOpen = true; menuOpen = false; events.push('设置'); }
-  });
-
-  const input = node({
-    value: saved,
-    focus() { focused = this; },
-    select() { events.push('select'); },
-    blur() { saved = this.value; focused = null; events.push('blur'); }
-  });
-  const switchLabel = node({
-    click() { checked = !checked; events.push('toggle'); }
-  });
   const checkbox = node({
     get checked() { return checked; },
     getBoundingClientRect: () => ({ width: 0, height: 0 }),

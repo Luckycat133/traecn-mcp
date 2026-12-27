@@ -1,16 +1,14 @@
 'use strict';
 const {
-  assert, fs, os, path, Readable,
-  TEST_QUEUE_PERSISTENCE_PATH, TEST_HISTORY_PERSISTENCE_PATH, TEST_EVENT_PERSISTENCE_PATH,
-  cleanupPersistenceFiles, Gateway, RateLimiter, sanitizeLog, NATIVE_TURN_OWNERSHIP,
-  buildCapabilities, buildConfirmationPlan, generateOpenAPISpec, requestContext,
-  selectTraeAdapter, makeReqRes, restoreEnv, createSuiteHarness
+  assert, Readable,
+  cleanupPersistenceFiles, Gateway, 
+  createSuiteHarness
 } = require('./helpers');
 const { test, asyncTest, run } = createSuiteHarness('09-timers-batch-dialogs-delegate.suite.js');
 console.log('\n[09-timers-batch-dialogs-delegate.suite.js] Timers, followups, batch, dialogs, and delegate-async...\n');
 test('Gateway _clearAllTimers uses only clearTimeout (not redundant clearInterval)', () => {
   const gateway = new Gateway();
-  const timer = gateway._setTimeout(() => {}, 10000);
+  const _timer = gateway._setTimeout(() => {}, 10000);
   assert.strictEqual(gateway.activeTimers.size, 1);
   gateway._clearAllTimers();
   assert.strictEqual(gateway.activeTimers.size, 0);
@@ -116,9 +114,9 @@ test('Gateway _handleBatchCancel returns 400 for already completed batch', () =>
     status: 'completed',
     tasks: []
   });
-  let responseData, responseStatus;
+  let _responseData, responseStatus;
   gateway._json = (req, res, data, status) => {
-    responseData = data;
+    _responseData = data;
     responseStatus = status;
   };
   gateway._handleBatchCancel({ headers: {} }, {}, 'batch_done');
@@ -153,9 +151,9 @@ test('Gateway _handleBatchStatus returns batch details', () => {
 
 test('Gateway _handleBatchStatus returns 404 for unknown batch', () => {
   const gateway = new Gateway();
-  let responseData, responseStatus;
+  let _responseData, responseStatus;
   gateway._json = (req, res, data, status) => {
-    responseData = data;
+    _responseData = data;
     responseStatus = status;
   };
   gateway._handleBatchStatus({ headers: {} }, {}, 'nonexistent');

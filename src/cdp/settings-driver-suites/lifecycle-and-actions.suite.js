@@ -4,8 +4,6 @@ const assert = require("assert");
 const vm = require("vm");
 const {
   SettingsDriver,
-  SETTINGS_SECTIONS,
-  SOLO_MODE_TABS,
   _listSettingsSidebarSections,
   _clickSidebarItem,
   _readSettingsContent
@@ -308,7 +306,7 @@ function settingsDropdownFixture({ labelText = 'Markdown 文件的默认打开�
 }
 
 function register(r) {
-  const { test, asyncTest } = r;
+  const { asyncTest } = r;
 
   asyncTest('_readSettingsContent uses the checked permission radio without guessing a default', async () => {
     for (const selected of ['自动审批', '完全访问', null]) {

@@ -1,5 +1,4 @@
 'use strict';
-const assert = require('assert');
 const { createSuiteRunner } = require('../../shared/test-runner');
 
 function registerTests(test, expect) {
@@ -179,7 +178,7 @@ test('_normalizeModel should match known models', () => {
 
 
 test('switchModel should throw error for unknown model', async () => {
-  const { TraeCNSkill, TraeCNSkillError } = require('../traecn-skill');
+  const { TraeCNSkill } = require('../traecn-skill');
   const skill = new TraeCNSkill();
 
   // 模拟 client 方法避免实际网络调用

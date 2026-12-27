@@ -1,5 +1,5 @@
 'use strict';
-const { assert, vm, DomDriver, getConfig, sanitizeActivityText, isTruncationSignal, DEFAULT_COMPOSER_SELECTORS, DEFAULT_SEND_BUTTON_SELECTORS, DEFAULT_RESPONSE_SELECTORS, cleanAssistantResultText, NATIVE_TURN_OWNERSHIP, _normalizeModelName, windowVisibilityFixture, workspaceFixture, capturedWorkbenchNoise, capturedFinishSummary, responseDomElement, responseDomMatches, capturedResponseFixture, capturedInterruptedPartial, interruptedResponseFixture, nativeSoloSidebarFixture, soloSidebarRafFixture, withinSidebarDeadline, fractionalSoloSidebarFixture, createDeleteHappyPathDriver, DELETE_CANDIDATE } = require('./helpers');
+const { assert, vm, DomDriver, getConfig, _normalizeModelName } = require('./helpers');
 
 function register(runner) {
   const { test, asyncTest } = runner;

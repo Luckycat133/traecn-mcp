@@ -1,10 +1,8 @@
 'use strict';
 const {
-  assert, fs, os, path, Readable,
-  TEST_QUEUE_PERSISTENCE_PATH, TEST_HISTORY_PERSISTENCE_PATH, TEST_EVENT_PERSISTENCE_PATH,
-  cleanupPersistenceFiles, Gateway, RateLimiter, sanitizeLog, NATIVE_TURN_OWNERSHIP,
-  buildCapabilities, buildConfirmationPlan, generateOpenAPISpec, requestContext,
-  selectTraeAdapter, makeReqRes, restoreEnv, createSuiteHarness
+  assert, Readable,
+  cleanupPersistenceFiles, Gateway, 
+  createSuiteHarness
 } = require('./helpers');
 const { test, asyncTest, run } = createSuiteHarness('08-review-gate-fallback-sync-delegate.suite.js');
 console.log('\n[08-review-gate-fallback-sync-delegate.suite.js] Review-gate recovery, model fallback, and sync delegate...\n');

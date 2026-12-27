@@ -4,8 +4,6 @@ const assert = require("assert");
 const vm = require("vm");
 const {
   SettingsDriver,
-  SETTINGS_SECTIONS,
-  SOLO_MODE_TABS,
   _listSettingsSidebarSections,
   _clickSidebarItem,
   _readSettingsContent
@@ -322,7 +320,7 @@ function settingsToggleFixture({ checked = true, applyClick = true } = {}) {
 
 
 function register(r) {
-  const { test, asyncTest } = r;
+  const { asyncTest } = r;
 
   asyncTest('SettingsDriver.switchTab recognizes the active IDE settings preview without reopening it', async () => {
     const preview = {

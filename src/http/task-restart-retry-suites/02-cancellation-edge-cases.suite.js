@@ -1,7 +1,7 @@
 'use strict';
 module.exports = {
   register(runner) {
-    const { test, asyncTest } = runner;
+    const { asyncTest } = runner;
 'use strict';
 
 /**
@@ -38,7 +38,6 @@ const { TaskHistoryStore } = require('../../shared/task-history');
 const { Gateway } = require('../gateway');
 const { CompletionSignal } = require('../completion-signal');
 const { BatchExecutor } = require('../batch-executor');
-const { createRunner } = require('../../shared/test-runner');
 
 
 const TERMINAL_STATUSES = ['done', 'error', 'cancelled', 'queue_timeout', 'review_rejected'];
@@ -98,14 +97,6 @@ function newOrchestrator({ taskHistoryStore, taskQueueService, taskQueue, now = 
   });
 }
 
-function buildAcceptedTask(orchestrator, overrides = {}) {
-  return orchestrator.createQueuedTask({
-    task: 'restart-retry boundary task',
-    sessionId: 'session-restart',
-    idempotencyKey: `key-${Math.random().toString(36).slice(2, 10)}`,
-    ...overrides
-  }, { queued: false, running: false, canSubmit: true });
-}
 
 function lifecycleGateway({ history, queue, service, orchestrator, events }) {
   const gateway = Object.create(Gateway.prototype);

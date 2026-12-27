@@ -1,5 +1,4 @@
 'use strict';
-const assert = require('assert');
 const { createSuiteRunner } = require('../../shared/test-runner');
 
 function registerTests(test, expect) {
@@ -103,9 +102,7 @@ test('index batch.queueTasks isolates per-task failures', async () => {
   const idx = require('../index');
   const skill = idx.getSkill();
   const origQueue = skill.queue.bind(skill);
-  let n = 0;
   skill.queue = async (task) => {
-    n += 1;
     if (task === 'bad') throw new Error('rejected');
     return { ok: true, queued: true, taskId: `id-${task}` };
   };
@@ -381,11 +378,10 @@ test('TraeCNSkill delegateWithPoll handles queued completion and timeout', async
   expect(skill._lastTaskId).toBe('q-42');
 
   skill.client.getTaskStatus = async () => ({ status: 'queued' });
-  let timedOut = false;
   try {
     await skill._delegateWithPoll('task', {}, { pollMaxAttempts: 2, pollIntervalMs: 1 });
   } catch (err) {
-    timedOut = err instanceof TraeCNSkillError && err.code === 'QUEUE_TIMEOUT';
+    assert.ok(err instanceof TraeCNSkillError && err.code === 'QUEUE_TIMEOUT');
   }
 });
 

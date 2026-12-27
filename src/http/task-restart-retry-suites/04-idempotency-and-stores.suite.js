@@ -38,7 +38,6 @@ const { TaskHistoryStore } = require('../../shared/task-history');
 const { Gateway } = require('../gateway');
 const { CompletionSignal } = require('../completion-signal');
 const { BatchExecutor } = require('../batch-executor');
-const { createRunner } = require('../../shared/test-runner');
 
 
 const TERMINAL_STATUSES = ['done', 'error', 'cancelled', 'queue_timeout', 'review_rejected'];
@@ -149,24 +148,12 @@ function dispatchCancellation(gateway, taskId) {
   return dispatchTaskAction(gateway, taskId, 'cancel');
 }
 
-function storageOnlyPolling(gateway, calls) {
-  let runProbe;
-  gateway._setInterval = callback => { runProbe = callback; return { unref() {} }; };
-  gateway._ensureConnection = async () => { calls.connection++; };
-  gateway._withUiActionLock = callback => callback();
-  gateway.driver = Object.fromEntries(['sendMessage', 'collectResponse', 'newChat', 'checkQueueStatus'].map(name => [name, async () => {
-    calls.model++;
-    throw new Error(`unexpected ${name} during persistence retry`);
-  }]));
-  gateway._ensureBackgroundPolling();
-  return () => runProbe();
-}
 
 function stateEventProof(events) {
   return (...args) => Gateway.prototype._hasConfirmedTaskStateEvent.call({ taskEventStore: events }, ...args);
 }
 
-const STATE_EVENT_TYPES = {
+const _STATE_EVENT_TYPES = {
   done: 'task.completed', error: 'task.error', review_rejected: 'task.review_rejected',
   queue_timeout: 'task.queue_timeout', awaiting_review: 'task.review_required',
   approval_required: 'task.approval_required'
@@ -244,7 +231,7 @@ test('idempotency replay reports the real terminal status once the task has fini
 
 test('TaskStore write failure rolls back acceptance, fails history, and stores no idempotency replay', () => {
   const dir = makeTempDir();
-  const queuePath = path.join(dir, 'active-queue.json');
+  const _queuePath = path.join(dir, 'active-queue.json');
   const historyPath = path.join(dir, 'history.json');
   // Poison the persistence directory so the durable write fails.
   const blocker = path.join(dir, 'not-a-directory');

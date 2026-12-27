@@ -1,5 +1,4 @@
 'use strict';
-const assert = require('assert');
 const { createSuiteRunner } = require('../../shared/test-runner');
 
 function registerTests(test, expect) {
@@ -60,7 +59,7 @@ test('run with autoWait returns poll on error status', async () => {
 
 
 test('run with autoWait throws QUEUE_TIMEOUT when attempts exhausted', async () => {
-  const { TraeCNSkill, TraeCNSkillError } = require('../traecn-skill');
+  const { TraeCNSkill } = require('../traecn-skill');
   const skill = new TraeCNSkill();
   skill.client.delegate = async () => ({ data: { status: 'queued', taskId: 'tt1' } });
   skill.client.getTaskStatus = async () => ({ data: { status: 'executing' } });
@@ -147,7 +146,7 @@ test('queue forwards includeProcessText when includeProcess is true', async () =
 
 
 test('poll throws TASK_ID_MISSING when no taskId and no lastTaskId', async () => {
-  const { TraeCNSkill, TraeCNSkillError } = require('../traecn-skill');
+  const { TraeCNSkill } = require('../traecn-skill');
   const skill = new TraeCNSkill();
   let code = null;
   try {
@@ -328,7 +327,7 @@ test('approveDialog waits when wait=true', async () => {
   const { TraeCNSkill } = require('../traecn-skill');
   const skill = new TraeCNSkill();
   let elapsed = 0;
-  let start = Date.now();
+  const start = Date.now();
   skill.client.approveDialog = async () => { elapsed = Date.now() - start; return { data: { success: true, action: 'trust', buttonClicked: 'Trust' } }; };
 
   await skill.approveDialog('trust', true);

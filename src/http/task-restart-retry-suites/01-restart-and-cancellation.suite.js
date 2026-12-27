@@ -29,7 +29,6 @@ const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { Readable } = require('stream');
 
 const { TaskQueueService } = require('../task-queue-service');
 const { TaskOrchestrator } = require('../task-orchestrator');
@@ -38,7 +37,6 @@ const { TaskHistoryStore } = require('../../shared/task-history');
 const { Gateway } = require('../gateway');
 const { CompletionSignal } = require('../completion-signal');
 const { BatchExecutor } = require('../batch-executor');
-const { createRunner } = require('../../shared/test-runner');
 
 
 const TERMINAL_STATUSES = ['done', 'error', 'cancelled', 'queue_timeout', 'review_rejected'];
@@ -125,48 +123,11 @@ function lifecycleGateway({ history, queue, service, orchestrator, events }) {
   });
 }
 
-async function dispatchTaskAction(gateway, taskId, action, body = null) {
-  Object.assign(gateway, {
-    _checkOrigin: () => true,
-    _authenticate: () => true,
-    _checkRateLimit: () => true,
-    _checkIdempotency: () => null,
-    _finishRequestLog: () => {},
-    _json: (_req, res, body, statusCode = 200) => {
-      Object.assign(res, { statusCode, body });
-    }
-  });
-  const response = {};
-  const request = body === null ? {} : Readable.from([JSON.stringify(body)]);
-  Object.assign(request, {
-    method: 'POST', url: `/api/task/${taskId}/${action}`, headers: { host: 'localhost' }
-  });
-  await gateway._handleRequestImpl(request, response);
-  return response;
-}
 
-function dispatchCancellation(gateway, taskId) {
-  return dispatchTaskAction(gateway, taskId, 'cancel');
-}
 
-function storageOnlyPolling(gateway, calls) {
-  let runProbe;
-  gateway._setInterval = callback => { runProbe = callback; return { unref() {} }; };
-  gateway._ensureConnection = async () => { calls.connection++; };
-  gateway._withUiActionLock = callback => callback();
-  gateway.driver = Object.fromEntries(['sendMessage', 'collectResponse', 'newChat', 'checkQueueStatus'].map(name => [name, async () => {
-    calls.model++;
-    throw new Error(`unexpected ${name} during persistence retry`);
-  }]));
-  gateway._ensureBackgroundPolling();
-  return () => runProbe();
-}
 
-function stateEventProof(events) {
-  return (...args) => Gateway.prototype._hasConfirmedTaskStateEvent.call({ taskEventStore: events }, ...args);
-}
 
-const STATE_EVENT_TYPES = {
+const _STATE_EVENT_TYPES = {
   done: 'task.completed', error: 'task.error', review_rejected: 'task.review_rejected',
   queue_timeout: 'task.queue_timeout', awaiting_review: 'task.review_required',
   approval_required: 'task.approval_required'

@@ -1,12 +1,10 @@
 'use strict';
 const {
-  assert, fs, os, path, Readable,
-  TEST_QUEUE_PERSISTENCE_PATH, TEST_HISTORY_PERSISTENCE_PATH, TEST_EVENT_PERSISTENCE_PATH,
-  cleanupPersistenceFiles, Gateway, RateLimiter, sanitizeLog, NATIVE_TURN_OWNERSHIP,
-  buildCapabilities, buildConfirmationPlan, generateOpenAPISpec, requestContext,
-  selectTraeAdapter, makeReqRes, restoreEnv, storedTraceFixture, createSuiteHarness
+  assert, fs, os, path, 
+  cleanupPersistenceFiles, Gateway, 
+  storedTraceFixture, createSuiteHarness
 } = require('./helpers');
-const { test, asyncTest, run } = createSuiteHarness('07-trace-contract-regressions.suite.js');
+const { asyncTest, run } = createSuiteHarness('07-trace-contract-regressions.suite.js');
 console.log('\n[07-trace-contract-regressions.suite.js] Task trace contract regressions...\n');
 asyncTest('Gateway exposes the active task stored trace only on an explicit trace request', async () => {
   const fixture = storedTraceFixture();

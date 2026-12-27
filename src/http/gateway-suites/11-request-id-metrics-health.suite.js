@@ -1,12 +1,10 @@
 'use strict';
 const {
-  assert, fs, os, path, Readable,
-  TEST_QUEUE_PERSISTENCE_PATH, TEST_HISTORY_PERSISTENCE_PATH, TEST_EVENT_PERSISTENCE_PATH,
-  cleanupPersistenceFiles, Gateway, RateLimiter, sanitizeLog, NATIVE_TURN_OWNERSHIP,
-  buildCapabilities, buildConfirmationPlan, generateOpenAPISpec, requestContext,
-  selectTraeAdapter, makeReqRes, restoreEnv, createSuiteHarness
+  assert, 
+  cleanupPersistenceFiles, Gateway, 
+  makeReqRes, createSuiteHarness
 } = require('./helpers');
-const { test, asyncTest, run } = createSuiteHarness('11-request-id-metrics-health.suite.js');
+const { test, run } = createSuiteHarness('11-request-id-metrics-health.suite.js');
 console.log('\n[11-request-id-metrics-health.suite.js] Request ID, Prometheus metrics, and health watcher...\n');
 // ---- Request ID propagation tests (added in upgrade batch A1) ----
 function makeReqIdReqRes(headers = {}, url = '/api/status', method = 'GET', body = null) {

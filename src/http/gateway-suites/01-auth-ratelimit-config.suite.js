@@ -1,10 +1,9 @@
 'use strict';
 const {
-  assert, fs, os, path, Readable,
-  TEST_QUEUE_PERSISTENCE_PATH, TEST_HISTORY_PERSISTENCE_PATH, TEST_EVENT_PERSISTENCE_PATH,
-  cleanupPersistenceFiles, Gateway, RateLimiter, sanitizeLog, NATIVE_TURN_OWNERSHIP,
-  buildCapabilities, buildConfirmationPlan, generateOpenAPISpec, requestContext,
-  selectTraeAdapter, makeReqRes, restoreEnv, createSuiteHarness
+  assert, 
+  cleanupPersistenceFiles, Gateway, RateLimiter, sanitizeLog, 
+  buildCapabilities, buildConfirmationPlan, requestContext,
+  makeReqRes, restoreEnv, createSuiteHarness
 } = require('./helpers');
 const { test, asyncTest, run } = createSuiteHarness('01-auth-ratelimit-config.suite.js');
 console.log('\n[01-auth-ratelimit-config.suite.js] Auth, rate-limit, config, capabilities, confirmation, and CORS...\n');
@@ -95,7 +94,7 @@ test('RateLimiter resets after window expires', () => {
   limiter.check('key1');
   assert.strictEqual(limiter.check('key1'), false);
   const start = Date.now();
-  while (Date.now() - start < 5) {}
+  while (Date.now() - start < 5) { /* ignore cleanup error */ }
   assert.strictEqual(limiter.check('key1'), true);
 });
 
@@ -103,7 +102,7 @@ test('RateLimiter cleanup removes old entries', () => {
   const limiter = new RateLimiter(1, 1);
   limiter.check('old-key');
   const start = Date.now();
-  while (Date.now() - start < 5) {}
+  while (Date.now() - start < 5) { /* ignore cleanup error */ }
   limiter._cleanup();
   assert.strictEqual(limiter.requests.has('old-key'), false);
 });

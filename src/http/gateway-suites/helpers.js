@@ -12,7 +12,7 @@ process.env.TRAECN_TASK_HISTORY_PERSISTENCE_PATH = TEST_HISTORY_PERSISTENCE_PATH
 process.env.TRAECN_TASK_EVENT_PERSISTENCE_PATH = TEST_EVENT_PERSISTENCE_PATH;
 function cleanupPersistenceFiles() {
   for (const p of [TEST_QUEUE_PERSISTENCE_PATH, TEST_HISTORY_PERSISTENCE_PATH, TEST_EVENT_PERSISTENCE_PATH]) {
-    try { fs.unlinkSync(p); } catch {}
+    try { fs.unlinkSync(p); } catch { /* ignore cleanup error */ }
   }
 }
 cleanupPersistenceFiles();
