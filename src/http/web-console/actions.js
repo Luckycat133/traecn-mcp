@@ -23,6 +23,7 @@
         try {
           await this.request('/api/open-project', { method: 'POST', body: { projectPath } });
           const workspace = await this.request('/api/workspace');
+          this.contextRevision += 1;
           this.applyHydration('workspace', workspace);
           if (!workspace?.verified) {
             throw new ApiError('工作区切换后未通过精确路径验证', { status: 409 });
@@ -44,6 +45,7 @@
             method: 'POST',
             body: { model, waitForQueue: false },
           });
+          this.contextRevision += 1;
           this.dispatch({ type: 'CONTEXT', context: { model: result?.model || model } });
           this.announce(`模型已切换为 ${result?.model || model}。`);
         } catch (error) {
@@ -63,6 +65,7 @@
             method: 'POST',
             body: { mode },
           });
+          this.contextRevision += 1;
           this.dispatch({
             type: 'CONTEXT',
             context: { mode: result?.mode || mode, conversation: null },
@@ -86,6 +89,7 @@
               method: 'POST',
               body: { action: 'create' },
             });
+            this.contextRevision += 1;
             const conversations = await this.request('/api/conversations');
             this.applyHydration('conversations', conversations);
             this.announce('已创建新的 TraeCN 对话。');
@@ -106,6 +110,7 @@
             method: 'POST',
             body: { action: 'select', conversationId },
           });
+          this.contextRevision += 1;
           this.dispatch({ type: 'CONTEXT', context: { conversation: conversationId } });
           this.announce('TraeCN 对话已切换。');
         } catch (error) {

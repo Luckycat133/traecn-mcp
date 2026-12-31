@@ -2,6 +2,7 @@
 
 const assert = require('assert');
 const fs = require('fs');
+const http = require('http');
 const path = require('path');
 const { createRunner } = require('../../shared/test-runner');
 const app = require('./app');
@@ -60,12 +61,12 @@ function deferred() {
   return { promise, resolve };
 }
 
-function controllerDouble(fetch) {
+function controllerDouble(fetch, origin = 'http://127.0.0.1:3000') {
   const timers = new Map();
   let nextTimer = 0;
   const root = {
     document: { hidden: false },
-    location: { origin: 'http://127.0.0.1:3000' },
+    location: { origin },
     sessionStorage: storageDouble(),
     localStorage: storageDouble(),
     fetch,
@@ -748,6 +749,143 @@ asyncTest('hydration history cannot overwrite a newer automatic refresh', async 
   pending[0](payload('old'));
   await hydration;
   assert.deepStrictEqual(controller.state.history.items.map((item) => item.taskId), ['fresh']);
+});
+
+asyncTest('overlapping hydration cannot overwrite a newer context snapshot', async () => {
+  const oldMetrics = deferred();
+  const oldBatch = deferred();
+  const counts = new Map();
+  const { controller } = controllerDouble((url) => {
+    const pathname = new URL(url).pathname;
+    const n = (counts.get(pathname) || 0) + 1;
+    counts.set(pathname, n);
+    if (pathname === '/metrics.json' && n === 1) {
+      oldBatch.resolve();
+      return oldMetrics.promise;
+    }
+    if (pathname === '/api/workspace') {
+      return response(200, { rootPath: n === 1 ? '/old/workspace' : '/new/workspace', verified: true });
+    }
+    if (pathname === '/api/models') return response(200, { current: n === 1 ? 'old' : 'new' });
+    if (pathname === '/api/detect-mode') return response(200, { mode: n === 1 ? 'ide' : 'solo' });
+    return response(200, {tasks:[]});
+  });
+  const first = controller.hydrate();
+  await oldBatch.promise;
+  await controller.hydrate();
+  assert.strictEqual(controller.state.context.workspace, '/new/workspace');
+  oldMetrics.resolve(response(200, {marker:'old'}));
+  await first;
+  assert.strictEqual(controller.state.context.workspace, '/new/workspace');
+  assert.strictEqual(controller.state.context.model, 'new');
+  assert.strictEqual(controller.state.context.mode, 'solo');
+});
+
+asyncTest('a retired hydration aborts its requests and cannot lock a fresher connected view', async () => {
+  const oldResponse=deferred();
+  const oldBatch=deferred();
+  let metricsCalls=0, oldSignal;
+  const { controller }=controllerDouble((url, options)=>{
+    if (new URL(url).pathname==='/metrics.json' && ++metricsCalls===1) {
+      oldSignal=options.signal;
+      oldBatch.resolve();
+      return oldResponse.promise;
+    }
+    return response(200,{tasks:[],rootPath:'/ready',verified:true});
+  });
+  controller.token='fixture-token';
+  controller.api.setToken(controller.token);
+  controller.storage.save(controller.token);
+  const old=controller.hydrate();
+  await oldBatch.promise;
+  await controller.hydrate();
+  assert.strictEqual(oldSignal.aborted,true);
+  oldResponse.resolve(response(401,{error:'obsolete rejected request'}));
+  await old;
+  assert.strictEqual(controller.state.connection.auth,'ready');
+  assert.strictEqual(controller.token,'fixture-token');
+  assert.strictEqual(controller.storage.load(),'fixture-token');
+});
+
+asyncTest('superseded runtime response cannot publish old status or start another hydration batch', async () => {
+  const oldRuntime = deferred();
+  let statusCalls = 0, workspaceCalls = 0;
+  const { controller } = controllerDouble((url) => {
+    const pathname = new URL(url).pathname;
+    if (pathname === '/api/status') {
+      statusCalls++;
+      return statusCalls === 1 ? oldRuntime.promise : response(200, { marker:'new-runtime' });
+    }
+    if (pathname === '/api/workspace') workspaceCalls++;
+    return response(200, { tasks:[], rootPath:'/fresh', verified:true });
+  });
+  const first=controller.hydrate();
+  await controller.hydrate();
+  oldRuntime.resolve(response(200, {marker:'obsolete-runtime'}));
+  await first;
+  assert.strictEqual(controller.state.runtime.marker,'new-runtime');
+  assert.strictEqual(workspaceCalls,1);
+});
+
+asyncTest('a real loopback hydration stops its retired response stream', async () => {
+  const arrived=deferred(), closed=deferred();
+  let metricsReads=0, retiredEarly=false;
+  const server=http.createServer((req,res)=>{
+    const pathname=new URL(req.url,'http://localhost').pathname;
+    res.setHeader('content-type','application/json');
+    if(pathname==='/metrics.json' && ++metricsReads===1) {
+      arrived.resolve();
+      // A fallback response keeps the regression bounded even if cancellation fails.
+      const fallback=setTimeout(()=>res.end(JSON.stringify({marker:'old'})),5000);
+      res.once('close',()=>{
+        clearTimeout(fallback);
+        retiredEarly=!res.writableEnded;
+        closed.resolve();
+      });
+      return;
+    }
+    res.end(JSON.stringify({tasks:[],rootPath:'/loopback',verified:true,marker:'current'}));
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  try {
+    const {controller}=controllerDouble(fetch,`http://127.0.0.1:${server.address().port}`);
+    const previous=controller.hydrate();
+    await arrived.promise;
+    await controller.hydrate();
+    await previous;
+    await closed.promise;
+    assert.strictEqual(retiredEarly,true);
+    assert.strictEqual(controller.catalog.metrics.marker,'current');
+    assert.strictEqual(controller.state.context.workspace,'/loopback');
+  } finally {
+    server.closeAllConnections();
+    await new Promise(resolve=>server.close(resolve));
+  }
+});
+
+asyncTest('manual model switch is not rolled back by a hydration collected before that change', async () => {
+  const oldMetrics = deferred();
+  const oldBatch = deferred();
+  const { controller } = controllerDouble((url) => {
+    const pathname = new URL(url).pathname;
+    if (pathname === '/metrics.json') {
+      oldBatch.resolve();
+      return oldMetrics.promise;
+    }
+    if (pathname === '/api/models') return response(200, {current:'old'});
+    if (pathname === '/api/switch-model') return response(200, {model:'new'});
+    return response(200, {tasks:[]});
+  });
+  controller.state.context.model='old';
+  controller.refs['model-select']={value:'new'};
+  controller.setContextBusy=()=>{};
+  const hydration=controller.hydrate();
+  await oldBatch.promise;
+  await controller.changeModel();
+  assert.strictEqual(controller.state.context.model,'new');
+  oldMetrics.resolve(response(200, {}));
+  await hydration;
+  assert.strictEqual(controller.state.context.model,'new');
 });
 
 (async () => {

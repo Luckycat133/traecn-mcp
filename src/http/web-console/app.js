@@ -83,6 +83,8 @@
         this.disconnectedByUser = false;
         this.sessionVersion = 0;
         this.sessionAbort = new AbortController();
+        this.hydrationAbort = null;
+        this.contextRevision = 0;
         this.submissionInFlight = false;
         this.pendingSubmission = null;
         this.startedAt = Date.now();
@@ -98,6 +100,8 @@
 
       resetSession() {
         this.sessionVersion += 1;
+        this.hydrationAbort?.abort();
+        this.hydrationAbort = null;
         this.submissionInFlight = false;
         this.sessionAbort.abort();
         this.sessionAbort = new AbortController();
@@ -106,7 +110,9 @@
 
       async request(pathValue, options = {}) {
         const sessionVersion = this.sessionVersion;
-        if (this.disconnectedByUser) throw new SessionChangedError();
+        const isCurrent = () =>
+          sessionVersion === this.sessionVersion && !options.signal?.aborted;
+        if (this.disconnectedByUser || !isCurrent()) throw new SessionChangedError();
         try {
           const payload = await this.api.request(pathValue, {
             ...options,
@@ -114,10 +120,10 @@
               ? AbortSignal.any([options.signal, this.sessionAbort.signal])
               : this.sessionAbort.signal,
           });
-          if (sessionVersion !== this.sessionVersion) throw new SessionChangedError();
+          if (!isCurrent()) throw new SessionChangedError();
           return payload;
         } catch (error) {
-          if (sessionVersion !== this.sessionVersion) throw new SessionChangedError();
+          if (!isCurrent()) throw new SessionChangedError();
           if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
             this.lockProtected();
           }
@@ -296,47 +302,63 @@
       }
 
       async hydrate(options = {}) {
+        this.hydrationAbort?.abort();
+        const hydration = new AbortController();
+        this.hydrationAbort = hydration;
         const sessionVersion = this.sessionVersion;
-        try {
-          const runtime = await this.request('/api/status');
-          this.dispatch({ type: 'RUNTIME', runtime });
-        } catch (error) {
-          if (error instanceof SessionChangedError) return;
-          this.notice('runtime-status-failed', 'warning', '状态不可用', safeErrorMessage(error));
-        }
-        if (sessionVersion !== this.sessionVersion || this.state.connection.auth !== 'ready') {
-          return;
-        }
+        const isCurrent = () =>
+          this.hydrationAbort === hydration && !hydration.signal.aborted &&
+          sessionVersion === this.sessionVersion;
+        const read = (path) => this.request(path, { signal: hydration.signal });
 
-        const requests = [
-          ['workspace', '/api/workspace'],
-          ['models', '/api/models'],
-          ['mode', '/api/detect-mode'],
-          ['conversations', '/api/conversations'],
-          ['queue', '/api/queue/status'],
-          ['readiness', '/api/readiness'],
-          ['config', '/api/config'],
-          ['configDiff', '/api/config/diff'],
-          ['metrics', '/metrics.json'],
-          ['openapi', '/openapi.json'],
-        ];
-        const results = await Promise.allSettled([
-          ...requests.map(([, path]) => this.request(path)),
-          this.loadHistory(1, false, { hydration: true }),
-        ]);
-        if (sessionVersion !== this.sessionVersion) return;
-        for (let index = 0; index < requests.length; index += 1) {
-          const [kind] = requests[index];
-          const result = results[index];
-          if (result.status === 'fulfilled') this.applyHydration(kind, result.value);
-          else this.handleHydrationError(kind, result.reason);
+        try {
+          try {
+            const runtime = await read('/api/status');
+            if (!isCurrent()) return;
+            this.dispatch({ type: 'RUNTIME', runtime });
+          } catch (error) {
+            if (!isCurrent() || error instanceof SessionChangedError) return;
+            this.notice('runtime-status-failed', 'warning', '状态不可用', safeErrorMessage(error));
+          }
+          if (!isCurrent() || this.state.connection.auth !== 'ready') return;
+
+          const contextRevision = this.contextRevision;
+          const requests = [
+            ['workspace', '/api/workspace'],
+            ['models', '/api/models'],
+            ['mode', '/api/detect-mode'],
+            ['conversations', '/api/conversations'],
+            ['queue', '/api/queue/status'],
+            ['readiness', '/api/readiness'],
+            ['config', '/api/config'],
+            ['configDiff', '/api/config/diff'],
+            ['metrics', '/metrics.json'],
+            ['openapi', '/openapi.json'],
+          ];
+          const results = await Promise.allSettled([
+            ...requests.map(([, path]) => read(path)),
+            this.loadHistory(1, false, { hydration: true, signal: hydration.signal }),
+          ]);
+          if (!isCurrent()) return;
+          for (let index = 0; index < requests.length; index += 1) {
+            const [kind] = requests[index];
+            // A snapshot collected before a confirmed workspace/model/mode/
+            // conversation change cannot restore the preceding context.
+            if (contextRevision !== this.contextRevision &&
+                ['workspace', 'models', 'mode', 'conversations'].includes(kind)) continue;
+            const result = results[index];
+            if (result.status === 'fulfilled') this.applyHydration(kind, result.value);
+            else this.handleHydrationError(kind, result.reason);
+          }
+          this.dispatch({
+            type: 'CONNECTION',
+            connection: { auth: 'ready', lastSuccessAt: Date.now() },
+          });
+          if (options.announce) this.announce('控制台上下文与任务状态已刷新。');
+          this.subscribeKnownTasks();
+        } finally {
+          if (this.hydrationAbort === hydration) this.hydrationAbort = null;
         }
-        this.dispatch({
-          type: 'CONNECTION',
-          connection: { auth: 'ready', lastSuccessAt: Date.now() },
-        });
-        if (options.announce) this.announce('控制台上下文与任务状态已刷新。');
-        this.subscribeKnownTasks();
       }
 
       applyHydration(kind, payload) {
@@ -416,17 +438,18 @@
         this.render();
       }
 
-      async loadHistory(page, append, { hydration = false } = {}) {
-        if (this.state.connection.auth !== 'ready') return;
+      async loadHistory(page, append, { hydration = false, signal } = {}) {
+        if (this.state.connection.auth !== 'ready' || signal?.aborted) return;
         const sessionVersion = this.sessionVersion;
         if (append && (page !== this.historyPage + 1 ||
           this.historyRequest?.sessionVersion === sessionVersion)) return;
         const request = { sessionVersion };
         this.historyRequest = request;
         const isCurrent = () => this.historyRequest === request &&
-          this.sessionVersion === sessionVersion && this.state.connection.auth === 'ready';
+          this.sessionVersion === sessionVersion && this.state.connection.auth === 'ready' &&
+          !signal?.aborted;
         try {
-          const payload = await this.request(`/api/tasks/history?page=${page}&limit=20`);
+          const payload = await this.request(`/api/tasks/history?page=${page}&limit=20`, { signal });
           if (!isCurrent()) return;
           this.historyPage = page;
           this.dispatch({ type: 'HISTORY', page: payload, append });
