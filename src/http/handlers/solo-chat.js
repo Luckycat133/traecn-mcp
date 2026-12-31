@@ -1,6 +1,7 @@
 'use strict';
 
 const { parseBody } = require('../request-gate');
+const { legacyTaskBody, markIdempotencyEffect } = require('../response-idempotency');
 const { isGenericQueueProbeTask, sleep } = require('../../shared/utils');
 
 /**
@@ -44,6 +45,7 @@ const ROUTES = [
       "method": "POST",
       "path": "/api/solo/chats/submit",
       "handler": "_handleSubmitSoloChatTask",
+      "idempotency": "legacy-task",
       "requiresAuth": true,
       "requiresRateLimit": true,
       "requiresBody": true
@@ -100,7 +102,7 @@ async function handleSwitchSoloChat(req, res, ctx) {
   ctx._json(req, res, result, result.success === false ? 404 : 200);
 }
 async function handleSubmitSoloChatTask(req, res, ctx) {
-  const body = await parseBody(req);
+  const body = legacyTaskBody(req, await parseBody(req));
   if (isGenericQueueProbeTask(body && body.task)) {
     return ctx._json(req, res, {
       error: 'generic_queue_probe_task_rejected',
@@ -145,6 +147,7 @@ async function handleSubmitSoloChatTask(req, res, ctx) {
     }
 
     await ctx._assertProjectWorkspace(body.projectPath);
+    markIdempotencyEffect(req);
     await ctx.driver.sendMessage(body.task);
     const queueStatus = typeof ctx.driver.checkQueueStatus === 'function'
       ? await ctx.driver.checkQueueStatus()

@@ -25,19 +25,6 @@ const ROUTES = [
 ];
 
 async function handleDriverAction(req, res, ctx, driverName) {
-  await ctx._ensureConnection();
-  if (!ctx.driver) {
-    return ctx._json(req, res, {
-      error: 'CDP driver not initialized; TraeCN may not be reachable',
-      code: 'DRIVER_NOT_READY'
-    }, 503);
-  }
-  if (ctx.mockBridge) {
-    return ctx._json(req, res, {
-      error: 'Driver commands require a live TraeCN connection; mock bridge is active (TRAECN_ENABLE_MOCK_BRIDGE=1)',
-      code: 'MOCK_BRIDGE_ACTIVE'
-    }, 503);
-  }
   let body;
   try {
     body = await parseBody(req);
@@ -50,6 +37,19 @@ async function handleDriverAction(req, res, ctx, driverName) {
   }
   if (!body || typeof body !== 'object') {
     return ctx._json(req, res, { error: 'JSON object body required' }, 400);
+  }
+  await ctx._ensureConnection();
+  if (!ctx.driver) {
+    return ctx._json(req, res, {
+      error: 'CDP driver not initialized; TraeCN may not be reachable',
+      code: 'DRIVER_NOT_READY'
+    }, 503);
+  }
+  if (ctx.mockBridge) {
+    return ctx._json(req, res, {
+      error: 'Driver commands require a live TraeCN connection; mock bridge is active (TRAECN_ENABLE_MOCK_BRIDGE=1)',
+      code: 'MOCK_BRIDGE_ACTIVE'
+    }, 503);
   }
   const router = ctx._getDriverRouter();
   try {

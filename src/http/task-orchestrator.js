@@ -4,7 +4,6 @@ const crypto = require('crypto');
 const completionChecksPolicy = require('./completion-checks');
 const { isGenericQueueProbeTask, withoutTaskTrace } = require('../shared/utils');
 const { TraeCNAutomationError } = require('../cdp/errors');
-const { findTask } = require('./task-lookup');
 const { resolveQueueWaitDeadlines } = require('./queue-wait-policy');
 
 /**
@@ -65,6 +64,15 @@ class TaskOrchestrator {
       );
     }
 
+    const ownedKey = typeof body.idempotencyKey === 'string' ? body.idempotencyKey.trim() : '';
+    // HTTP handlers resolve retry responses before calling acceptance, but
+    // the owner itself must reject a duplicate key before creating another
+    // history/task identity (including callers that bypass HTTP routing).
+    if (ownedKey && this.resolveIdempotentTask(ownedKey)) {
+      throw Object.assign(new Error('Idempotency-Key already belongs to an accepted task'), {
+        statusCode: 409, code: 'IDEMPOTENCY_KEY_CONFLICT'
+      });
+    }
     const reviewRequired = body.reviewRequired === true;
     const autoContinue = body.autoContinue === true;
     const followupTasks = this.normalizeFollowupTasks(body.followupTasks);
@@ -327,13 +335,17 @@ class TaskOrchestrator {
     const legacyFingerprint = request && typeof request === 'object'
       ? this.fingerprintTaskRequest(request, 1)
       : null;
-    const ownedTask = findTask(this.taskQueue.values(), task => task && task.idempotencyKey === idempotencyKey);
+    let ownedTask = null;
+    for (const task of this.taskQueue.values()) {
+      if (!task || task.idempotencyKey !== idempotencyKey) continue;
+      if (ownedTask) return idempotencyConflict(ownedTask.taskId);
+      ownedTask = task;
+    }
     if (ownedTask) {
       const legacy = ownedTask.idempotencyFingerprintVersion === undefined
         || ownedTask.idempotencyFingerprintVersion === 1;
       const expectedFingerprint = legacy ? (legacyFingerprint || requestedFingerprint) : requestedFingerprint;
-      if (expectedFingerprint && ownedTask.idempotencyFingerprint
-        && expectedFingerprint !== ownedTask.idempotencyFingerprint) {
+      if (expectedFingerprint && expectedFingerprint !== ownedTask.idempotencyFingerprint) {
         return idempotencyConflict(ownedTask.taskId);
       }
       if (ownedTask.cancelPersistencePending || ownedTask.statePersistencePending) {
@@ -364,8 +376,7 @@ class TaskOrchestrator {
     if (!replay) return null;
     const legacy = replay.fingerprintVersion === undefined || replay.fingerprintVersion === 1;
     const expectedFingerprint = legacy ? (legacyFingerprint || requestedFingerprint) : requestedFingerprint;
-    if (expectedFingerprint && replay.fingerprint
-      && expectedFingerprint !== replay.fingerprint) {
+    if (expectedFingerprint && expectedFingerprint !== replay.fingerprint) {
       return idempotencyConflict(replay.taskId);
     }
     return {

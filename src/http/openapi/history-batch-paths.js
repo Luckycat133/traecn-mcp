@@ -2,6 +2,7 @@
 
 const {
   authedOp,
+  retryKey,
   descResponses,
   jsonObjectBody,
   jsonObjectResponse,
@@ -76,6 +77,7 @@ function buildHistoryAndBatchPaths() {
           'Schedules existing gateway-managed tasks using the batch strategy. Batch groups remain in memory; created gatewayTaskId identities use the normal durable task lifecycle. Every item starts a new conversation when dispatched. Parallel and priority strategies cap outstanding tasks while all UI actions use the shared gateway lock.',
         operationId: 'submitTaskBatch',
         security: [{ bearerAuth: [] }],
+        parameters: [retryKey('Batch group retry key retained for five minutes in the running gateway; batch groups themselves are process-local.')],
         requestBody: jsonObjectBody(
           {
             tasks: {
@@ -106,8 +108,10 @@ function buildHistoryAndBatchPaths() {
           { requiredFields: ['tasks'], requiredBody: true }
         ),
         responses: descResponses({
-          '202': 'Batch accepted',
-          '400': 'Invalid batch request',
+          '202': 'Batch accepted or original accepted batch replayed',
+          '400': 'Invalid batch request or Idempotency-Key',
+          '409': 'Key collision, original batch submission in progress, or unavailable original response',
+          '503': 'Retry registry at capacity or key ownership cannot be confirmed',
         }),
       },
     },

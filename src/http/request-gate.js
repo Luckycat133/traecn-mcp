@@ -16,14 +16,12 @@
  * All functions are pure or accept their dependencies explicitly so this
  * module can be unit-tested in isolation, without spinning up a Gateway.
  *
- * The Gateway wires these helpers together via `buildRequestGate(ctx)`,
- * which closes over the Gateway's runtime config (token, allowedOrigins,
- * rate-limiter, idempotency map, auth header name).
+ * The Gateway combines these primitives with gateway-http-guards and the
+ * scoped response idempotency registry. The exported buildRequestGate
+ * compatibility facade uses the same guard implementation.
  */
 
 const zlib = require('zlib');
-const { StringDecoder } = require('node:string_decoder');
-const { URL } = require('url');
 const requestContext = require('../shared/request-context');
 const { secureCompare, SENSITIVE_LOG_KEYS } = require('../shared/utils');
 
@@ -49,8 +47,8 @@ const DEFAULT_STATIC_HEADERS = {
   'Referrer-Policy': 'no-referrer'
 };
 
-// 1 MiB body cap. Anything bigger becomes a 413 HttpError so the connection
-// is reused (reject + destroy() rather than buffering forever).
+// 1 MiB byte cap. Oversized requests are no longer buffered and the HTTP
+// response closes the connection after sending the explicit size error.
 const DEFAULT_MAX_BODY_BYTES = 1024 * 1024;
 
 // Only gzip responses bigger than 1 KiB — below that the gzip framing
@@ -74,15 +72,24 @@ function normalizeUrl(rawUrl) {
  * redacted query, or the original string if there is no query.
  */
 function redactUrl(rawUrl) {
-  if (!rawUrl || rawUrl.indexOf('?') === -1) return rawUrl;
+  if (typeof rawUrl !== 'string' || !rawUrl.includes('?')) return rawUrl;
   const qIdx = rawUrl.indexOf('?');
-  const path = rawUrl.slice(0, qIdx);
   const query = rawUrl.slice(qIdx + 1);
-  const redacted = query.replace(
-    /(^|&)(token|authorization|api[_-]?key|secret|password)(=)/gi,
-    (_match, sep, _key, _eq) => `${sep}${_key}=[REDACTED]`
-  );
-  return path + '?' + redacted;
+  const redacted = query.split('&').map(part => {
+    const separator = part.indexOf('=');
+    if (separator < 0) return part;
+    const rawKey = part.slice(0, separator);
+    let key;
+    try { key = decodeURIComponent(rawKey.replace(/\+/g, ' ')).toLowerCase(); }
+    catch { return rawKey + '=[REDACTED]'; }
+    const compactKey = key.replace(/[^a-z0-9]/g, '');
+    if (SENSITIVE_LOG_KEYS.some(sensitive =>
+      key.includes(sensitive) || compactKey.includes(sensitive.replace(/[^a-z0-9]/g, '')))) {
+      return rawKey + '=[REDACTED]';
+    }
+    return part;
+  }).join('&');
+  return rawUrl.slice(0, qIdx + 1) + redacted;
 }
 
 /**
@@ -94,81 +101,196 @@ function redactUrl(rawUrl) {
  * `windowMs`.
  */
 class RateLimiter {
-  constructor(windowMs, maxRequests) {
+  constructor(windowMs, maxRequests, { now = () => performance.now(), maxKeys = 10000 } = {}) {
     this.windowMs = windowMs;
     this.maxRequests = maxRequests;
+    this.maxKeys = maxKeys;
+    this.now = now;
     this.requests = new Map();
-    this._lastCleanup = Date.now();
+    this._lastCleanup = this.now();
   }
 
-  _cleanup() {
-    const now = Date.now();
-    if (now - this._lastCleanup < this.windowMs) return;
+  _prune(key, now) {
+    const timestamps = this.requests.get(key);
+    if (!timestamps) return null;
+    let expired = 0;
+    while (expired < timestamps.length && now - timestamps[expired] >= this.windowMs) expired++;
+    if (expired === timestamps.length) {
+      this.requests.delete(key);
+      return null;
+    }
+    if (expired) timestamps.splice(0, expired);
+    return timestamps;
+  }
+
+  _cleanup(now = this.now(), force = false) {
+    if (!force && now - this._lastCleanup < this.windowMs) return;
     this._lastCleanup = now;
-    for (const [key, record] of this.requests) {
-      if (now - record.startTime > this.windowMs) {
-        this.requests.delete(key);
-      }
-    }
+    for (const key of this.requests.keys()) this._prune(key, now);
   }
 
-  /**
-   * Returns true if the request is allowed (and has been counted),
-   * false if it should be rejected.
-   */
   check(key) {
-    this._cleanup();
-    const now = Date.now();
-    const record = this.requests.get(key);
-
-    if (!record || now - record.startTime > this.windowMs) {
-      this.requests.set(key, { startTime: now, count: 1 });
-      return true;
+    const now = this.now();
+    this._cleanup(now);
+    let timestamps = this._prune(key, now);
+    if (!timestamps) {
+      // Never evict a live bucket to admit a new identity; doing so would
+      // allow that identity to bypass the trailing-window limit.
+      if (this.requests.size >= this.maxKeys) this._cleanup(now, true);
+      if (this.requests.size >= this.maxKeys || this.maxRequests <= 0) return false;
+      timestamps = [];
+      this.requests.set(key, timestamps);
     }
-
-    record.count++;
-    return record.count <= this.maxRequests;
+    if (timestamps.length >= this.maxRequests) return false;
+    timestamps.push(now);
+    return true;
   }
 
   getRemaining(key) {
-    const record = this.requests.get(key);
-    if (!record) return this.maxRequests;
-    return Math.max(0, this.maxRequests - record.count);
+    const count = this._prune(key, this.now())?.length || 0;
+    return Math.max(0, this.maxRequests - count);
   }
 }
 
-/**
- * Parse a JSON request body with a hard size cap. Anything bigger than
- * `maxBytes` (default 1 MiB) is rejected as 413 and the socket is destroyed
- * so the connection is closed promptly.
- */
-function parseBody(req, { maxBytes = DEFAULT_MAX_BODY_BYTES } = {}) {
-  return new Promise((resolve, reject) => {
-    const decoder = new StringDecoder('utf8');
-    let body = '';
-    let size = 0;
+const parsedBodies = new WeakMap();
+const closeAfterResponse = new WeakSet();
 
-    req.on('data', chunk => {
-      size += chunk.length;
-      if (size > maxBytes) {
-        reject(new HttpError('Request body too large', 413, 'REQUEST_BODY_TOO_LARGE'));
-        req.destroy();
+function bodyTooLarge() {
+  return new HttpError('Request body too large', 413, 'REQUEST_BODY_TOO_LARGE');
+}
+
+function drainRejectedBody(req) {
+  // IncomingMessage can emit an error after abort/early response. Retain
+  // only temporary disposal listeners until the underlying stream closes.
+  const ignoreError = () => {};
+  if (req.closed || req.readableEnded) {
+    // Node marks destroyed/closed synchronously, but the associated error
+    // event may still be queued for nextTick. Consume only that pending turn.
+    if (req.destroyed && req.errored) {
+      req.once('error', ignoreError);
+      const timer = setImmediate(() => req.removeListener('error', ignoreError));
+      timer.unref?.();
+    }
+    return;
+  }
+  const cleanup = () => {
+    req.removeListener('error', ignoreError);
+    req.removeListener('end', cleanup);
+    req.removeListener('close', cleanup);
+  };
+  req.on('error', ignoreError);
+  req.once('end', cleanup);
+  req.once('close', cleanup);
+  if (!req.destroyed) req.resume?.();
+}
+
+function discardUnreadBody(req) {
+  if (!req) return;
+  if (req.destroyed && req.errored) { drainRejectedBody(req); return; }
+  if (parsedBodies.has(req) || req.readableEnded || req.closed) return;
+  const length = Number(req.headers?.['content-length'] || 0);
+  if (!(length > 0) && !req.headers?.['transfer-encoding']) return;
+  closeAfterResponse.add(req);
+  drainRejectedBody(req);
+}
+
+function readBody(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+    const parts = [];
+    let pendingText = '';
+    let size = 0;
+    req._requestBodyBytes = 0;
+    let settled = false;
+    const cleanup = () => {
+      req.removeListener('data', onData);
+      req.removeListener('end', onEnd);
+      req.removeListener('aborted', onAbort);
+      req.removeListener('close', onClose);
+      req.removeListener('error', onError);
+    };
+    const fail = (error, drain = false) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      parts.length = 0;
+      pendingText = '';
+      if (drain) {
+        closeAfterResponse.add(req);
+        drainRejectedBody(req);
+      }
+      reject(error);
+    };
+    const onAbort = () => fail(new HttpError('Request body was aborted', 400, 'REQUEST_BODY_ABORTED'), true);
+    const onClose = () => onAbort();
+    const onError = () => onAbort();
+    const onData = chunk => {
+      if (settled) return;
+      if (typeof chunk !== 'string' && !ArrayBuffer.isView(chunk)) {
+        fail(new HttpError('Invalid request body chunk', 400, 'INVALID_JSON_BODY'), true);
         return;
       }
-      // Network chunks can end partway through a single UTF-8 character.
-      body += typeof chunk === 'string' ? chunk : decoder.write(chunk);
-    });
-
-    req.on('end', () => {
+      const bytes = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+      size += bytes.length;
+      req._requestBodyBytes = size;
+      if (size > maxBytes) { fail(bodyTooLarge(), true); return; }
       try {
-        body += decoder.end();
-        resolve(body ? JSON.parse(body) : {});
+        pendingText += decoder.decode(bytes, { stream: true });
+        if (pendingText.length >= 8192) {
+          parts.push(pendingText);
+          pendingText = '';
+        }
+      } catch { fail(new HttpError('Invalid UTF-8 request body', 400, 'INVALID_UTF8'), true); }
+    };
+    const onEnd = () => {
+      if (settled) return;
+      try { parts.push(pendingText + decoder.decode()); }
+      catch { fail(new HttpError('Invalid UTF-8 request body', 400, 'INVALID_UTF8')); return; }
+      try {
+        const raw = parts.join('');
+        const body = raw ? JSON.parse(raw) : {};
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          fail(new HttpError('JSON object body required', 400, 'INVALID_JSON_BODY'));
+          return;
+        }
+        settled = true;
+        cleanup();
+        parts.length = 0;
+        pendingText = '';
+        resolve({ body, size });
       } catch {
-        reject(new HttpError('Invalid JSON body', 400, 'INVALID_JSON'));
+        fail(new HttpError('Invalid JSON body', 400, 'INVALID_JSON'));
       }
-    });
+    };
 
-    req.on('error', reject);
+    if (req.aborted || req.destroyed || req.readableEnded) { onAbort(); return; }
+    const announced = req.headers?.['content-length'];
+    if (typeof announced === 'string' && /^\d+$/.test(announced) && Number(announced) > maxBytes) {
+      fail(bodyTooLarge(), true);
+      return;
+    }
+    req.on('data', onData);
+    req.once('end', onEnd);
+    req.once('aborted', onAbort);
+    req.once('close', onClose);
+    req.once('error', onError);
+  });
+}
+
+/**
+ * Parse a JSON object once per request. Later callers reuse the same
+ * bounded parse instead of waiting for an already-consumed stream.
+ */
+function parseBody(req, { maxBytes = DEFAULT_MAX_BODY_BYTES } = {}) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) return Promise.reject(new TypeError('Invalid body byte limit'));
+  let parsing = parsedBodies.get(req);
+  if (!parsing) {
+    parsing = readBody(req, maxBytes);
+    parsedBodies.set(req, parsing);
+  }
+  return parsing.then(({ body, size }) => {
+    if (size > maxBytes) throw bodyTooLarge();
+    return body;
   });
 }
 
@@ -190,26 +312,67 @@ class HttpError extends Error {
  * Write a JSON response with optional gzip compression for bodies larger
  * than 1 KiB when the client accepts it.
  */
-function jsonResponse(res, data, statusCode = 200, headers = {}, req = null) {
-  const body = Buffer.from(JSON.stringify(data), 'utf8');
-  const acceptEncoding = req ? (req.headers['accept-encoding'] || '') : '';
-  const useGzip = body.length > GZIP_MIN_BYTES && acceptEncoding.includes('gzip');
-  const responseHeaders = { ...DEFAULT_JSON_HEADERS, ...headers };
-
-  if (useGzip) {
-    responseHeaders['Content-Encoding'] = 'gzip';
-    res.writeHead(statusCode, responseHeaders);
-    zlib.gzip(body, (err, compressed) => {
-      if (err) {
-        res.end(body);
-      } else {
-        res.end(compressed);
-      }
-    });
-  } else {
-    res.writeHead(statusCode, responseHeaders);
-    res.end(body);
+function acceptsGzip(value) {
+  if (typeof value !== 'string') return false;
+  let gzip, wildcard;
+  for (const entry of value.split(',')) {
+    const [coding, ...params] = entry.trim().toLowerCase().split(';');
+    let quality = 1;
+    for (const param of params) {
+      const q = /^\s*q\s*=\s*(.+?)\s*$/.exec(param);
+      if (q) quality = /^(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/.test(q[1]) ? Number(q[1]) : 0;
+    }
+    if (coding.trim() === 'gzip') gzip = quality;
+    if (coding.trim() === '*') wildcard = quality;
   }
+  return (gzip ?? wildcard ?? 0) > 0;
+}
+
+function addVary(headers, value) {
+  const key = Object.keys(headers).find(name => name.toLowerCase() === 'vary') || 'Vary';
+  const names = String(headers[key] || '').split(',').map(name => name.trim()).filter(Boolean);
+  if (!names.some(name => name === '*' || name.toLowerCase() === value.toLowerCase())) names.push(value);
+  headers[key] = names.join(', ');
+}
+
+function jsonResponse(res, data, statusCode = 200, headers = {}, req = null) {
+  if (res.destroyed || res.writableEnded || res.headersSent) return;
+  const body = Buffer.from(JSON.stringify(data), 'utf8');
+  const compressible = body.length > GZIP_MIN_BYTES;
+  const useGzip = compressible && acceptsGzip(req?.headers?.['accept-encoding']);
+  const responseHeaders = { ...DEFAULT_JSON_HEADERS, ...headers };
+  if (compressible) addVary(responseHeaders, 'Accept-Encoding');
+  if (req && closeAfterResponse.has(req)) {
+    responseHeaders.Connection = 'close';
+    res.shouldKeepAlive = false;
+  }
+  const send = (bytes, compressed = false) => {
+    if (res.destroyed || res.writableEnded || res.headersSent) return;
+    // A complete JSON buffer has a known final transfer representation;
+    // don't reuse a stale Content-Length or Content-Encoding supplied earlier.
+    for (const key of Object.keys(responseHeaders)) {
+      if (['content-length', 'content-encoding', 'transfer-encoding'].includes(key.toLowerCase())) delete responseHeaders[key];
+    }
+    responseHeaders['Content-Length'] = bytes.length;
+    if (compressed) responseHeaders['Content-Encoding'] = 'gzip';
+    res.writeHead(statusCode, responseHeaders);
+    res.end(bytes);
+  };
+  if (!useGzip) { send(body); return; }
+  // Headers must describe the bytes actually submitted. A failed gzip must
+  // not leave a gzip Content-Encoding on the plain fallback response.
+  return new Promise(resolve => {
+    let finished = false;
+    const complete = (error, compressed) => {
+      if (finished) return;
+      finished = true;
+      try { send(error ? body : compressed, !error); }
+      catch { try { res.destroy?.(); } catch { /* transport already closed */ } }
+      resolve();
+    };
+    try { zlib.gzip(body, complete); }
+    catch (error) { complete(error); }
+  });
 }
 
 function htmlResponse(res, html, statusCode = 200, headers = {}) {
@@ -264,99 +427,30 @@ function resolveRateLimitKey(req) {
  *   - idempotencyKeys: Map<string, {statusCode, data}>
  */
 function buildRequestGate(config) {
-  const {
-    token = null,
-    authHeader = 'authorization',
-    allowedOrigins = '',
-    rateLimiter,
-    idempotencyKeys = new Map(),
-  } = config;
-
-  const allowedOriginsList = allowedOrigins.split(',').map(o => o.trim()).filter(Boolean);
-
-  function corsHeaders(req) {
-    const origin = req.headers.origin;
-    if (!allowedOriginsList.length) {
-      if (origin && isSameGatewayOrigin(req, origin)) {
-        return { 'Access-Control-Allow-Origin': origin, Vary: 'Origin' };
-      }
-      return {};
-    }
-    if (allowedOriginsList.includes('*')) {
-      return { 'Access-Control-Allow-Origin': '*' };
-    }
-    if (origin && allowedOriginsList.includes(origin)) {
-      return { 'Access-Control-Allow-Origin': origin, Vary: 'Origin' };
-    }
-    return {};
-  }
-
-  function authenticate(req) {
-    if (!token) return true;
-    const authHeaderValue = req.headers[authHeader.toLowerCase()] || '';
-    if (authHeaderValue.startsWith('Bearer ')) {
-      return secureCompare(authHeaderValue.slice(7), token);
-    }
-    const customToken = req.headers['x-traecn-token'];
-    if (customToken) {
-      return secureCompare(customToken, token);
-    }
-    return false;
-  }
-
-  function checkOrigin(req) {
-    const origin = req.headers.origin;
-    if (!origin) return true;
-    if (!allowedOriginsList.length) return isSameGatewayOrigin(req, origin);
-    return allowedOriginsList.includes(origin) || allowedOriginsList.includes('*');
-  }
-
-  function isSameGatewayOrigin(req, origin) {
-    try {
-      const parsed = new URL(origin);
-      const host = String(req.headers.host || '').toLowerCase();
-      if (!host) return false;
-      return parsed.host.toLowerCase() === host;
-    } catch {
-      return false;
-    }
-  }
-
-  function checkRateLimit(req) {
-    const key = resolveRateLimitKey(req);
-    return rateLimiter.check(key);
-  }
-
-  function checkIdempotency(req) {
-    const key = req.headers['idempotency-key'];
-    if (!key) return null;
-    if (idempotencyKeys.has(key)) return idempotencyKeys.get(key);
-    return null;
-  }
-
-  function storeIdempotency(key, response) {
-    idempotencyKeys.set(key, response);
-  }
-
-  function json(req, res, data, statusCode = 200, headers = {}) {
-    return jsonResponse(res, data, statusCode, { ...corsHeaders(req), ...headers }, req);
-  }
-
-  function html(req, res, body, statusCode = 200, headers = {}) {
-    return htmlResponse(res, body, statusCode, { ...corsHeaders(req), ...headers });
-  }
-
+  // Keep the exported compatibility facade on the same policy implementation
+  // as the actual Gateway. Resolve lazily to avoid module initialization cycles.
+  const guards = require('./gateway-http-guards');
+  const ctx = {
+    token: config.token ?? null,
+    authHeader: config.authHeader || 'authorization',
+    allowedOrigins: config.allowedOrigins || '',
+    rateLimiter: config.rateLimiter,
+    idempotencyKeys: config.idempotencyKeys || new Map(),
+    _isSameGatewayOrigin: guards.isSameGatewayOrigin,
+    _resolveTaskIdempotency: () => null
+  };
+  const corsHeaders = req => guards.corsHeaders(ctx, req);
   return {
     corsHeaders,
-    authenticate,
-    checkOrigin,
-    isSameGatewayOrigin,
-    checkRateLimit,
-    checkIdempotency,
-    storeIdempotency,
+    authenticate: req => guards.authenticate(ctx, req),
+    checkOrigin: req => guards.checkOrigin(ctx, req),
+    isSameGatewayOrigin: guards.isSameGatewayOrigin,
+    checkRateLimit: req => ctx.rateLimiter.check(resolveRateLimitKey(req)),
+    checkIdempotency: req => guards.checkIdempotency(ctx, req),
+    storeIdempotency: (key, response) => guards.storeIdempotency(ctx, key, response),
     resolveRateLimitKey,
-    json,
-    html,
+    json: (req, res, data, code = 200, headers = {}) => jsonResponse(res, data, code, { ...corsHeaders(req), ...headers }, req),
+    html: (req, res, data, code = 200, headers = {}) => htmlResponse(res, data, code, { ...corsHeaders(req), ...headers })
   };
 }
 
@@ -366,6 +460,7 @@ module.exports = {
   redactUrl,
   secureCompare,
   parseBody,
+  discardUnreadBody,
   jsonResponse,
   htmlResponse,
   staticResponse,

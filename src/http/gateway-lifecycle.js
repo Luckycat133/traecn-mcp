@@ -86,6 +86,7 @@ async function gracefulShutdownGateway(gateway, httpShutdownGraceMs) {
     }
     try {
       gateway._clearAllTimers?.();
+      gateway.responseIdempotency?.close();
     } catch (e) {
       console.error('[Gateway] Error clearing timers:', e?.message || e);
     }

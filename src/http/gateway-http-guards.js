@@ -10,11 +10,11 @@ const { URL } = require('url');
 const { buildConfirmationPlan } = require('../shared/operation-confirmation');
 const requestContext = require('../shared/request-context');
 const { globalMetrics } = require('../shared/metrics');
-const { redactUrl, secureCompare } = require('./request-gate');
+const { redactUrl, secureCompare, resolveRateLimitKey } = require('./request-gate');
+const { MAX_IDEMPOTENCY_ENTRIES, RESPONSE_TTL_MS, normalizeIdempotencyKey } = require('./response-idempotency');
 
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
-const IDEMPOTENCY_KEY_PATTERN = /^[\x21-\x7e]{1,256}$/;
-const MAX_IDEMPOTENCY_ENTRIES = 1024;
+const legacyExpirations = new WeakMap();
 const BEARER_TOKEN_PATTERN = /^\s*Bearer\s+(\S+)\s*$/i;
 
 function parseAllowedOrigins(rawAllowed) {
@@ -29,13 +29,6 @@ function parseAllowedOrigins(rawAllowed) {
     .split(',')
     .map((o) => o.trim())
     .filter(Boolean);
-}
-
-function normalizeIdempotencyKey(rawKey) {
-  if (typeof rawKey !== 'string') return null;
-  const trimmed = rawKey.trim();
-  if (!trimmed || !IDEMPOTENCY_KEY_PATTERN.test(trimmed)) return null;
-  return trimmed;
 }
 
 function isSameGatewayOrigin(req, origin) {
@@ -81,41 +74,54 @@ function checkOrigin(ctx, req) {
 
 function authenticate(ctx, req) {
   if (!ctx.token) return true;
-  const headerName =
-    typeof ctx.authHeader === 'string' && ctx.authHeader
-      ? ctx.authHeader.toLowerCase()
-      : 'authorization';
-  const authHeader = req?.headers?.[headerName];
-  if (typeof authHeader === 'string') {
-    const match = BEARER_TOKEN_PATTERN.exec(authHeader);
-    if (match) {
-      return secureCompare(match[1], ctx.token);
+  const headerName = typeof ctx.authHeader === 'string' && ctx.authHeader
+    ? ctx.authHeader.toLowerCase() : 'authorization';
+  const customName = 'x-traecn-token';
+  const credentialNames = new Set([headerName, customName]);
+  if (Array.isArray(req?.rawHeaders)) {
+    const seen = new Set();
+    for (let i = 0; i < req.rawHeaders.length; i += 2) {
+      const name = String(req.rawHeaders[i]).toLowerCase();
+      if (!credentialNames.has(name)) continue;
+      if (seen.has(name)) return false;
+      seen.add(name);
     }
   }
-  const customToken = req?.headers?.['x-traecn-token'];
-  if (typeof customToken === 'string' && customToken.length > 0) {
-    return secureCompare(customToken, ctx.token);
+  const credentials = [];
+  const authHeader = req?.headers?.[headerName];
+  if (authHeader !== undefined && typeof authHeader !== 'string') return false;
+  const bearer = typeof authHeader === 'string' && BEARER_TOKEN_PATTERN.exec(authHeader);
+  if (bearer) credentials.push(bearer[1]);
+  const custom = req?.headers?.[customName];
+  if (custom !== undefined) {
+    if (typeof custom !== 'string' || !custom) return false;
+    // A configured custom header can use either existing representation,
+    // but must not be treated as two contradictory credentials.
+    if (headerName !== customName || !bearer) credentials.push(custom);
   }
-  return false;
+  return credentials.length > 0 && credentials.every(value => secureCompare(value, ctx.token));
 }
 
-function resolveRateLimitKey(req) {
-  try {
-    const authKeyId = requestContext.get('authKeyId');
-    if (authKeyId && typeof authKeyId === 'string') {
-      return `key:${authKeyId}`;
+// This raw-map helper is retained for direct compatibility callers only.
+// HTTP dispatch uses ResponseIdempotencyRegistry with route+body identity.
+function pruneLegacyIdempotency(ctx) {
+  const map = ctx.idempotencyKeys;
+  const expires = map && legacyExpirations.get(map);
+  if (!expires) return;
+  const now = Date.now();
+  for (const [key, expiration] of expires) {
+    if (expiration <= now || !map.has(key)) {
+      if (expiration <= now) map.delete(key);
+      expires.delete(key);
     }
-  } catch {
-    /* no active context — fall through */
   }
-  const ip = req?.socket?.remoteAddress;
-  return ip ? `ip:${ip}` : 'anonymous';
 }
 
 function checkIdempotency(ctx, req) {
   const key = normalizeIdempotencyKey(req?.headers?.['idempotency-key']);
   if (!key) return null;
-  if (ctx.idempotencyKeys.has(key)) {
+  pruneLegacyIdempotency(ctx);
+  if (ctx.idempotencyKeys?.has(key)) {
     return ctx.idempotencyKeys.get(key);
   }
   return ctx._resolveTaskIdempotency(key);
@@ -151,21 +157,19 @@ function resolveTaskIdempotency(ctx, key, request = null) {
 
 function storeIdempotency(ctx, key, response) {
   const normalizedKey = normalizeIdempotencyKey(key);
-  if (!normalizedKey || !ctx.idempotencyKeys) return;
-  if (ctx.idempotencyKeys.has(normalizedKey)) {
-    ctx.idempotencyKeys.delete(normalizedKey);
-  } else if (ctx.idempotencyKeys.size >= MAX_IDEMPOTENCY_ENTRIES) {
-    const oldestKey = ctx.idempotencyKeys.keys().next().value;
-    if (oldestKey !== undefined) {
-      ctx.idempotencyKeys.delete(oldestKey);
-    }
+  const map = ctx.idempotencyKeys;
+  if (!normalizedKey || !map) return;
+  pruneLegacyIdempotency(ctx);
+  let expires = legacyExpirations.get(map);
+  if (!expires) legacyExpirations.set(map, expires = new Map());
+  if (map.has(normalizedKey)) map.delete(normalizedKey);
+  else if (map.size >= MAX_IDEMPOTENCY_ENTRIES) {
+    const oldestKey = map.keys().next().value;
+    map.delete(oldestKey);
+    expires.delete(oldestKey);
   }
-  ctx.idempotencyKeys.set(normalizedKey, response);
-  ctx._setTimeout(() => {
-    if (ctx.idempotencyKeys.get(normalizedKey) === response) {
-      ctx.idempotencyKeys.delete(normalizedKey);
-    }
-  }, 300000);
+  map.set(normalizedKey, response);
+  expires.set(normalizedKey, Date.now() + RESPONSE_TTL_MS);
 }
 
 function confirmationFailure(ctx, req, body, command, params) {
@@ -222,25 +226,38 @@ function measureChunkByteLength(chunk, encoding) {
 function instrumentResponseForMetrics(req, res) {
   if (res.__metricsInstrumented) return;
   res.__metricsInstrumented = true;
-  const originalEnd = res.end.bind(res);
-  res.end = (chunk, encoding, callback) => {
+  let recorded = false;
+  let responseSize = 0;
+  const finish = (statusCode) => {
+    if (recorded) return;
+    recorded = true;
     try {
-      const duration = Date.now() - (req._requestStart || Date.now());
-      const statusCode = res.statusCode || 200;
-      const responseSize = measureChunkByteLength(chunk, encoding);
       globalMetrics.recordHttpRequest(
         req.method,
-        req.url,
+        req._metricsRoute || '/unmatched',
         statusCode,
-        duration,
-        parseInt(req?.headers?.['content-length'] || '0', 10) || 0,
+        Date.now() - (req._requestStart || Date.now()),
+        req._requestBodyBytes ?? (parseInt(req?.headers?.['content-length'] || '0', 10) || 0),
         responseSize
       );
     } catch (err) {
       console.error('[Metrics] recordHttpRequest failed:', err.message);
     }
-    return originalEnd(chunk, encoding, callback);
   };
+  if (typeof res.write === 'function') {
+    const originalWrite = res.write.bind(res);
+    res.write = (...args) => {
+      responseSize += measureChunkByteLength(args[0], args[1]);
+      return originalWrite(...args);
+    };
+  }
+  const originalEnd = res.end.bind(res);
+  res.end = (...args) => {
+    if (!recorded) responseSize += measureChunkByteLength(args[0], args[1]);
+    finish(res.statusCode || 200);
+    return originalEnd(...args);
+  };
+  res.once?.('close', () => finish(res.writableFinished ? (res.statusCode || 200) : 499));
 }
 
 function resolveRequestId(req) {

@@ -2,6 +2,7 @@
 
 const {
   authedOp,
+  retryKey,
   cleanupQueuePath,
   completionChecksSchema,
   descResponses,
@@ -9,7 +10,6 @@ const {
   jsonObjectResponse,
   objectSchema,
   pathParam,
-  taskResultResponses,
 } = require('./builders');
 
 const AUTO_APPROVE_SCHEMA = {
@@ -39,10 +39,38 @@ function buildFallbackModelProperties() {
   };
 }
 
+const LEGACY_TASK_RETRY = 'Stable key for one legacy task intent; accepted tracked tasks retain their identity across restart. Synchronous responses and uncertain direct sends before tracked acceptance are protected for five minutes in the running gateway. Use /api/tasks/submit for fully durable managed submission.';
+const LEGACY_RETRY_ERRORS = {
+  '400': 'Invalid request body or Idempotency-Key',
+  '409': 'Different intent, original request in progress, or original result unavailable; do not resend with another key',
+  '503': 'Retry registry at capacity or task ownership cannot be confirmed',
+};
+
+function legacyTaskResultResponses() {
+  return {
+    '200': jsonObjectResponse('Synchronous result or authoritative terminal task replay', {
+      taskId: { type: 'string' },
+      status: { type: 'string' },
+      text: { type: 'string' },
+      stable: { type: 'boolean' },
+      elapsedMs: { type: 'number' },
+      timedOut: { type: 'boolean' },
+      processText: { type: 'string' },
+      result: {},
+      error: { type: 'string', nullable: true },
+    }),
+    ...descResponses({
+      '202': 'Tracked task accepted (taskId supplied), or retryable queue advice without a task identity',
+      ...LEGACY_RETRY_ERRORS,
+    }),
+  };
+}
+
 function buildDelegationAndSoloPaths() {
   return {
     '/api/sessions': {
       post: authedOp('Create a new chat session', 'createSession', {
+        parameters: [retryKey('Session creation retry key, scoped to the exact request and retained for five minutes in the running gateway.')],
         requestBody: jsonObjectBody({
           projectPath: {
             type: 'string',
@@ -55,6 +83,7 @@ function buildDelegationAndSoloPaths() {
             sessionId: { type: 'string' },
             createdAt: { type: 'string' },
           }),
+          ...descResponses(LEGACY_RETRY_ERRORS),
         },
       }),
       get: authedOp('List all sessions', 'listSessions', {
@@ -83,7 +112,7 @@ function buildDelegationAndSoloPaths() {
     },
     '/api/sessions/{sessionId}/delegate': {
       post: authedOp('Delegate a task to TraeCN', 'delegateTask', {
-        parameters: [pathParam('sessionId')],
+        parameters: [pathParam('sessionId'), retryKey(LEGACY_TASK_RETRY)],
         requestBody: jsonObjectBody(
           {
             task: { type: 'string', description: 'The task to delegate' },
@@ -106,21 +135,12 @@ function buildDelegationAndSoloPaths() {
           },
           { requiredFields: ['task'], requiredBody: true }
         ),
-        responses: taskResultResponses(),
+        responses: legacyTaskResultResponses(),
       }),
     },
     '/api/tasks/submit': {
       post: authedOp('Submit gateway-managed work for TraeCN', 'submitManagedTask', {
-        parameters: [
-          {
-            in: 'header',
-            name: 'Idempotency-Key',
-            required: false,
-            schema: { type: 'string', maxLength: 256 },
-            description:
-              'Stable retry key retained with active work and terminal results for the configured 24-hour default TTL.',
-          },
-        ],
+        parameters: [retryKey('Stable retry key retained with active work and terminal results for the configured 24-hour default TTL.')],
         requestBody: jsonObjectBody(
           {
             message: { type: 'string', maxLength: 100000 },
@@ -150,7 +170,7 @@ function buildDelegationAndSoloPaths() {
             taskId: { type: 'string' },
             status: { type: 'string', enum: ['accepted'] },
           }),
-          '400': 'Invalid task payload or Idempotency-Key longer than 256 characters',
+          '400': 'Invalid task payload or malformed Idempotency-Key',
           '409': 'Idempotency-Key was already used for different semantic work',
           '503': 'TaskStore is unwritable or owned by another gateway; no task was accepted',
         }),
@@ -228,6 +248,7 @@ function buildDelegationAndSoloPaths() {
     },
     '/api/delegate': {
       post: authedOp('Delegate a task (auto-creates session)', 'delegate', {
+        parameters: [retryKey(LEGACY_TASK_RETRY)],
         requestBody: jsonObjectBody(
           {
             task: { type: 'string', description: 'The task to delegate', maxLength: 100000 },
@@ -248,11 +269,12 @@ function buildDelegationAndSoloPaths() {
           },
           { requiredFields: ['task'], requiredBody: true }
         ),
-        responses: taskResultResponses(),
+        responses: legacyTaskResultResponses(),
       }),
     },
     '/api/delegate-async': {
       post: authedOp('Delegate a task asynchronously', 'delegateAsync', {
+        parameters: [retryKey(LEGACY_TASK_RETRY)],
         requestBody: jsonObjectBody(
           {
             task: { type: 'string', description: 'The task to delegate', maxLength: 100000 },
@@ -326,12 +348,7 @@ function buildDelegationAndSoloPaths() {
           },
           { requiredFields: ['task'], requiredBody: true }
         ),
-        responses: {
-          '202': jsonObjectResponse('Task accepted for async processing', {
-            taskId: { type: 'string' },
-            status: { type: 'string', enum: ['queued', 'running'] },
-          }),
-        },
+        responses: legacyTaskResultResponses(),
       }),
     },
     '/api/new-chat': {
@@ -395,6 +412,7 @@ function buildDelegationAndSoloPaths() {
         'Submit a task into a real Solo-mode conversation and track it for queued-result collection',
         'submitSoloChatTask',
         {
+          parameters: [retryKey(LEGACY_TASK_RETRY)],
           requestBody: jsonObjectBody(
             {
               task: { type: 'string' },
@@ -423,10 +441,10 @@ function buildDelegationAndSoloPaths() {
           ),
           responses: descResponses({
             '202': 'Submitted task tracking result',
-            '400': 'Invalid task payload',
+            ...LEGACY_RETRY_ERRORS,
             '404': 'Requested Solo chat not found',
-            '409': 'projectPath does not match the project folder open in TraeCN',
-            '503': 'The open TraeCN workspace could not be identified',
+            '409': 'Workspace mismatch, key collision, original request in progress or unavailable result',
+            '503': 'Workspace or task ownership unavailable, or retry registry at capacity',
           }),
         }
       ),

@@ -2,12 +2,13 @@
 
 const { findTask } = require('../task-lookup');
 const { parseBody } = require('../request-gate');
+const { readIdempotencyKey } = require('../response-idempotency');
 const { isGenericQueueProbeTask } = require('../../shared/utils');
 const { TraeCNAutomationError } = require('../../cdp/errors');
 const { isKnownStandaloneAgentVersion } = require('../../trae-adapters/registry');
 
 const ROUTES = [
-  { method: 'POST', path: '/api/tasks/submit', handler: '_handleUnifiedSubmit', requiresAuth: true, requiresRateLimit: true, requiresBody: true },
+  { method: 'POST', path: '/api/tasks/submit', handler: '_handleUnifiedSubmit', idempotency: 'durable-task', requiresAuth: true, requiresRateLimit: true, requiresBody: true },
   { method: 'GET', path: '/api/models', handler: '_handleListModels', requiresAuth: true, requiresRateLimit: true, requiresBody: false },
   { method: 'GET', path: '/api/conversations', handler: '_handleListConversations', requiresAuth: true, requiresRateLimit: true, requiresBody: false },
   { method: 'POST', path: '/api/conversations/manage', handler: '_handleManageConversation', requiresAuth: true, requiresRateLimit: true, requiresBody: true },
@@ -114,13 +115,9 @@ function normalizeSteps(steps) {
 
 async function handleSubmit(req, res, ctx) {
   const body = await parseBody(req);
-  const idempotencyKey = String(req.headers?.['idempotency-key'] || '').trim();
-  if (idempotencyKey.length > 256) {
-    return ctx._json(req, res, {
-      error: 'Idempotency-Key exceeds 256 characters',
-      code: 'INVALID_IDEMPOTENCY_KEY'
-    }, 400);
-  }
+  let idempotencyKey;
+  try { idempotencyKey = readIdempotencyKey(req); }
+  catch (error) { return ctx._json(req, res, { error: error.message, code: error.code }, error.statusCode); }
   const message = typeof body.message === 'string' ? body.message.trim() : '';
   if (!message) return ctx._json(req, res, { error: 'message is required' }, 400);
   if (message.length > 100000) return ctx._json(req, res, { error: 'message exceeds 100000 characters' }, 400);

@@ -113,6 +113,21 @@ HTTP task submissions may carry a stable `Idempotency-Key`. Active retries
 reuse the durable task, and terminal retries replay the original terminal
 status/result across restart for a configurable 24-hour default TTL. Reusing a
 key for different meaningful input is rejected before TraeCN is contacted.
+The compatibility delegate aliases and direct Solo submission bind a retry
+key to their exact operation, target and canonical JSON payload. Tracked
+legacy tasks keep the same durable key; synchronous results, direct sends
+before tracked acceptance, session creation and batch groups have a bounded
+five-minute retry registry in the running gateway. Concurrent
+equivalent requests cannot enter the native operation twice. An advisory
+queue response without a task ID does not mean work was accepted, and a
+lost response after native submission must be retried with the same key,
+not a new one. Without a durable tracked task, the process-local registry
+cannot guarantee replay after a gateway restart. Prefer managed
+`/api/tasks/submit` for restart-safe ownership. Old task records without a
+verifiable fingerprint expose their original task ID as a conflict instead
+of returning a different request's result.
+A retry header on a read, cancellation, approval or an unrelated operation
+cannot substitute a cached submission response for that operation.
 
 Legacy initialization-based clients receive compact MCP logging notifications.
 The first connection for a client ID durably baselines the log's captured

@@ -6,15 +6,16 @@
  */
 
 const { parseBody } = require('../request-gate');
+const { legacyTaskBody, markIdempotencyEffect } = require('../response-idempotency');
 const { isGenericQueueProbeTask } = require('../../shared/utils');
 const discovery = require('../../cdp/discovery');
 const { notifyOpenClaw, formatResult } = require('../task-notify');
 const { TraeCNAutomationError } = require('../../cdp/errors');
 
 const ROUTES = [
-  { method: 'POST', path: '/api/tasks/delegate', handler: '_handleDelegateAsync', requiresAuth: true, requiresRateLimit: true, requiresBody: true },
-  { method: 'POST', path: '/api/delegate', handler: '_handleDelegateAsync', requiresAuth: true, requiresRateLimit: true, requiresBody: true },
-  { method: 'POST', path: '/api/delegate-async', handler: '_handleDelegateAsync', requiresAuth: true, requiresRateLimit: true, requiresBody: true },
+  { method: 'POST', path: '/api/tasks/delegate', handler: '_handleDelegateAsync', idempotency: 'legacy-task', requiresAuth: true, requiresRateLimit: true, requiresBody: true },
+  { method: 'POST', path: '/api/delegate', handler: '_handleDelegateAsync', idempotency: 'legacy-task', requiresAuth: true, requiresRateLimit: true, requiresBody: true },
+  { method: 'POST', path: '/api/delegate-async', handler: '_handleDelegateAsync', idempotency: 'legacy-task', requiresAuth: true, requiresRateLimit: true, requiresBody: true },
 ];
 
 function buildFallbackQueuedTaskBody(
@@ -23,6 +24,7 @@ function buildFallbackQueuedTaskBody(
 ) {
   return {
     task: body.task,
+    ...(body.idempotencyKey ? { idempotencyKey: body.idempotencyKey, idempotencyFingerprint: body.idempotencyFingerprint } : {}),
     sessionId: body.sessionId,
     projectPath: body.projectPath,
     reviewRequired: body.reviewRequired === true,
@@ -51,7 +53,7 @@ async function handleDelegateAsync(req, res, ctx) {
   const ensureActive = () => {
     if (ctx._shutdownInProgress) throw TraeCNAutomationError.cdpDisconnected('Gateway is shutting down');
   };
-  const body = await parseBody(req);
+  const body = legacyTaskBody(req, await parseBody(req));
   ensureActive();
   if (isGenericQueueProbeTask(body && body.task)) {
     return ctx._json(req, res, {
@@ -228,6 +230,7 @@ async function handleDelegateAsync(req, res, ctx) {
     const timeoutPromise = new Promise((_, reject) => {
       timeoutId = ctx._setTimeout(() => reject(new Error('delegate timeout (' + syncTimeout + 'ms)')), syncTimeout, reject);
     });
+    markIdempotencyEffect(req);
     delegatePromise = ctx.driver.delegate(body.task);
     result = await Promise.race([delegatePromise, timeoutPromise]);
   } catch (e) {
@@ -395,7 +398,6 @@ async function handleDelegateAsync(req, res, ctx) {
     responseData.processText = result.processText;
   }
 
-  ctx._storeIdempotency(req.headers['idempotency-key'], { data: responseData, statusCode: 200 });
   ctx._json(req, res, responseData);
 }
 

@@ -168,6 +168,38 @@ test('TaskOrchestrator rejects an idempotency key reused for different work', ()
   assert.strictEqual(dependencies.taskQueue.size, 1);
 });
 
+test('explicit retry intent cannot replay an old record lacking a verifiable fingerprint', () => {
+  const dependencies=createDependencies();
+  const orchestrator=createOrchestrator(dependencies);
+  const task=orchestrator.createQueuedTask({task:'original',idempotencyKey:'unverified'});
+  delete task.idempotencyFingerprint;
+  assert.strictEqual(orchestrator.resolveIdempotentTask('unverified',{task:'different intent'}).statusCode,409);
+  // The direct identity-only compatibility lookup is still usable.
+  assert.strictEqual(orchestrator.resolveIdempotentTask('unverified').taskId,task.taskId);
+  dependencies.taskQueue.clear();
+  dependencies.queueService.getTerminalReplay=()=>({taskId:task.taskId,status:'done',fingerprint:null,result:{text:'old result'}});
+  assert.strictEqual(orchestrator.resolveIdempotentTask('unverified',{task:'different intent'}).statusCode,409);
+});
+
+test('acceptance rejects an already owned key before creating another history or queue identity', () => {
+  const dependencies=createDependencies();
+  const orchestrator=createOrchestrator(dependencies);
+  const task=orchestrator.createQueuedTask({task:'first',idempotencyKey:'owned'});
+  assert.throws(()=>orchestrator.createQueuedTask({task:'second',idempotencyKey:'owned'}),
+    error=>error.statusCode===409 && error.code==='IDEMPOTENCY_KEY_CONFLICT');
+  assert.strictEqual(dependencies.history.created.length,1);
+  assert.strictEqual(dependencies.taskQueue.get(task.taskId),task);
+  assert.strictEqual(dependencies.queueService.persisted,1);
+});
+
+test('ambiguous live ownership cannot return the first matching task as a successful replay', () => {
+  const dependencies=createDependencies();
+  const orchestrator=createOrchestrator(dependencies);
+  const task=orchestrator.createQueuedTask({task:'first',idempotencyKey:'ambiguous'});
+  dependencies.taskQueue.set('other-id',{...task,taskId:'other-id',task:'other'});
+  assert.strictEqual(orchestrator.resolveIdempotentTask('ambiguous').statusCode,409);
+});
+
 test('TaskOrchestrator fingerprints every supported conversation target alias', () => {
   const dependencies = createDependencies();
   const orchestrator = createOrchestrator(dependencies, {

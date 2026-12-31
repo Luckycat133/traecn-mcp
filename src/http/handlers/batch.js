@@ -2,6 +2,7 @@
 
 const crypto = require('crypto');
 const { parseBody } = require('../request-gate');
+const { markIdempotencyEffect } = require('../response-idempotency');
 const { isGenericQueueProbeTask, withoutTaskTrace } = require('../../shared/utils');
 const { rejectBadRequest } = require('./helpers');
 
@@ -18,6 +19,7 @@ const ROUTES = [
       "method": "POST",
       "path": "/api/tasks/batch",
       "handler": "_handleBatchSubmit",
+      "idempotency": "legacy-response",
       "requiresAuth": true,
       "requiresRateLimit": true,
       "requiresBody": true
@@ -115,6 +117,7 @@ async function handleBatchSubmit(req, res, ctx) {
     results: []
   };
 
+  markIdempotencyEffect(req);
   ctx.batchTasks.set(batchId, batch);
   ctx._startBatchExecution(batchId);
 

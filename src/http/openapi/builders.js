@@ -83,6 +83,16 @@ function queryParam(name, schema = { type: 'string' }, extra = {}) {
   };
 }
 
+function retryKey(description) {
+  return {
+    in: 'header',
+    name: 'Idempotency-Key',
+    required: false,
+    schema: { type: 'string', minLength: 1, maxLength: 256, pattern: '^[!-~]+$' },
+    description,
+  };
+}
+
 function authedOp(summary, operationId, extra = {}) {
   return {
     summary,
@@ -175,6 +185,7 @@ module.exports = {
   pathParam,
   queryParam,
   authedOp,
+  retryKey,
   driverActionPath,
   cleanupQueuePath,
   taskResultResponses,

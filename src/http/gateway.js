@@ -25,19 +25,20 @@ const { WebSocketHandler } = require('./websocket-handler');
 const { CDPHealthWatcher } = require('../cdp/health-watcher');
 const { AuditLogger } = require('../shared/audit-logger');
 const { detectTraeEnvironment, selectTraeAdapter } = require('../trae-adapters');
-const { normalizeUrl, jsonResponse, htmlResponse, RateLimiter } = require('./request-gate');
+const { normalizeUrl, parseBody, discardUnreadBody, jsonResponse, htmlResponse, RateLimiter } = require('./request-gate');
 const { TaskQueueService } = require('./task-queue-service');
 const { TaskOrchestrator } = require('./task-orchestrator');
 const { resolveTaskStorePath } = require('./task-store');
 const { TraeControl } = require('../cdp/trae-control');
 const { TraeCNAutomationError } = require('../cdp/errors');
-const { matchRoute, resolveHandler } = require('./route-table');
+const { ROUTES, matchRoute, resolveHandler } = require('./route-table');
 const { CompletionSignal } = require('./completion-signal');
 const {
   DEFAULT_QUEUE_FLICKER_GRACE_MS,
   isTerminalGatewayTaskStatus,
 } = require('./queue-wait-policy');
 const httpGuards = require('./gateway-http-guards');
+const { ResponseIdempotencyRegistry, readIdempotencyKey, recordIdempotentResponse, finishIdempotentRequest } = require('./response-idempotency');
 const soloOwnership = require('./solo-ownership');
 const cdpConnectionManager = require('./cdp-connection-manager');
 const gatewayLifecycle = require('./gateway-lifecycle');
@@ -112,7 +113,8 @@ class Gateway {
     this.server = null;
     this.wsHandler = null;
     this.sessions = new Map();
-    this.idempotencyKeys = new Map();
+    this.idempotencyKeys = new Map(); // direct compatibility helper only
+    this.responseIdempotency = new ResponseIdempotencyRegistry();
     this.taskQueue = new Map();
     this.batchTasks = new Map();
     this.pollingTimer = null;
@@ -364,6 +366,10 @@ class Gateway {
   }
 
   _json(req, res, data, statusCode = 200, headers = {}) {
+    // Capture the resolved operation before any transport error or compression
+    // delay. A lost response is not permission to execute a second time.
+    recordIdempotentResponse(req, data, statusCode);
+    if (statusCode >= 400) discardUnreadBody(req);
     return jsonResponse(res, data, statusCode, { ...this._corsHeaders(req), ...headers }, req);
   }
 
@@ -375,6 +381,7 @@ class Gateway {
     const requestId = httpGuards.resolveRequestId(req);
     req._requestId = requestId;
     req._requestStart = Date.now();
+    req._metricsRoute = '/unmatched';
     try {
       res.setHeader('X-Request-ID', requestId);
     } catch {
@@ -386,8 +393,9 @@ class Gateway {
 
   async _handleRequestImpl(req, res) {
     let parsedUrl;
-    const normalizedUrl = normalizeUrl(req.url);
+    let normalizedUrl;
     try {
+      normalizedUrl = normalizeUrl(req.url);
       parsedUrl = new URL(normalizedUrl, `http://${req.headers.host}`);
     } catch (e) {
       httpGuards.finishRequestLog(req, 400);
@@ -398,11 +406,17 @@ class Gateway {
     const method = req.method;
 
     if (method === 'OPTIONS') {
+      req._metricsRoute = '/preflight';
+      const allowedHeaders = ['Content-Type', 'Authorization', 'X-TraeCN-Token',
+        'Idempotency-Key', 'X-Request-ID', 'X-TraeCN-Confirmation-ID'];
+      if (typeof this.authHeader === 'string' && /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(this.authHeader) &&
+          !allowedHeaders.some(header => header.toLowerCase() === this.authHeader.toLowerCase())) {
+        allowedHeaders.push(this.authHeader);
+      }
       res.writeHead(204, {
         ...this._corsHeaders(req),
-        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-        'Access-Control-Allow-Headers':
-          'Content-Type, Authorization, X-TraeCN-Token, Idempotency-Key, X-Request-ID',
+        'Access-Control-Allow-Methods': [...new Set([...ROUTES.map(route => route.method), 'OPTIONS'])].join(', '),
+        'Access-Control-Allow-Headers': allowedHeaders.join(', '),
         'Access-Control-Max-Age': '86400',
       });
       res.end();
@@ -422,6 +436,7 @@ class Gateway {
     }
 
     const { route, params } = match;
+    req._metricsRoute = route.path;
 
     if (route.requiresAuth && !this._authenticate(req)) {
       httpGuards.finishRequestLog(req, 401);
@@ -441,11 +456,40 @@ class Gateway {
     try {
       if (this._shutdownInProgress && method !== 'GET' && method !== 'HEAD') throw this._shutdownError();
 
-      if (route.requiresAuth && route.handler !== '_handleUnifiedSubmit') {
-        const idempotencyResponse = this._checkIdempotency(req);
-        if (idempotencyResponse) {
-          httpGuards.finishRequestLog(req, idempotencyResponse.statusCode);
-          return this._json(req, res, idempotencyResponse.data, idempotencyResponse.statusCode);
+      // Idempotency is an explicit route contract. Headers on reads,
+      // cancellation, approvals and unrelated mutations are not replay
+      // selectors. Unified submit retains its own durable semantic lookup.
+      if (route.idempotency === 'durable-task') {
+        const key = readIdempotencyKey(req);
+        if (key) {
+          const reservation = this.responseIdempotency.beginDurable(req, key);
+          if (reservation.response) return this._json(req, res, reservation.response.data,
+            reservation.response.statusCode, reservation.retry ? { 'Retry-After': '1' } : {});
+        }
+      } else if (route.idempotency === 'legacy-response' || route.idempotency === 'legacy-task') {
+        const key = readIdempotencyKey(req);
+        if (key) {
+          const body = await parseBody(req);
+          if (this._shutdownInProgress) throw this._shutdownError();
+          const claim = this.responseIdempotency.begin(req, key, route, params, body);
+          if (claim.response) {
+            if (claim.checkDurable && claim.durableKey) {
+              const owned = this._resolveTaskIdempotency(claim.durableKey, claim.fingerprint);
+              if (owned) return this._json(req, res, owned.data, owned.statusCode);
+            }
+            httpGuards.finishRequestLog(req, claim.response.statusCode);
+            return this._json(req, res, claim.response.data, claim.response.statusCode,
+              claim.retry ? { 'Retry-After': '1' } : {});
+          }
+          const replay = this._resolveTaskIdempotency(key, claim.fingerprint);
+          if (replay) {
+            if (claim.durableKey) return this._json(req, res, replay.data, replay.statusCode);
+            return this._json(req, res, {
+              error: 'Idempotency-Key belongs to an existing task',
+              code: 'IDEMPOTENCY_KEY_CONFLICT',
+              ...(replay.data.taskId ? { taskId: replay.data.taskId } : {})
+            }, 409);
+          }
         }
       }
 
@@ -454,6 +498,7 @@ class Gateway {
         httpGuards.finishRequestLog(req, 501);
         return this._json(req, res, { error: 'Handler not implemented' }, 501);
       }
+      if (req.aborted || res.destroyed) return;
       const positionalParams = (route.pathParams || []).map((name) => params[name]);
       return await handler(req, res, ...positionalParams);
     } catch (err) {
@@ -464,6 +509,8 @@ class Gateway {
       const statusCode = errorToHttpStatus(err);
       httpGuards.finishRequestLog(req, statusCode);
       return this._json(req, res, errorToBody(err), statusCode);
+    } finally {
+      finishIdempotentRequest(req);
     }
   }
 

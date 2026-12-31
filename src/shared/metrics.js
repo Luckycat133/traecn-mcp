@@ -22,7 +22,9 @@ function labelKey(names, labels) {
   if (names.length === 0) return '_total';
   const parts = [];
   for (const name of names) {
-    parts.push(`${name}="${labels[name] || 'unknown'}"`);
+    const value = String(labels[name] ?? 'unknown')
+      .replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n');
+    parts.push(`${name}="${value}"`);
   }
   return parts.join(',');
 }
@@ -295,8 +297,9 @@ class MetricsCollector {
     if (!this.enabled) return;
 
     const normalizedPath = this._normalizePath(path);
-    this.httpRequestsTotal.inc({ method, path: normalizedPath, status: statusCode });
-    this.httpRequestDuration.observe(durationMs, { method, path: normalizedPath });
+    const normalizedMethod = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'].includes(method) ? method : 'OTHER';
+    this.httpRequestsTotal.inc({ method: normalizedMethod, path: normalizedPath, status: statusCode });
+    this.httpRequestDuration.observe(durationMs, { method: normalizedMethod, path: normalizedPath });
     if (requestSize > 0) {
       this.httpRequestSize.observe(requestSize);
     }
@@ -354,9 +357,10 @@ class MetricsCollector {
   }
 
   _normalizePath(path) {
-    return path
+    return String(path || '/unmatched').split(/[?#]/, 1)[0]
       .replace(/\/api\/sessions\/[^/]+/g, '/api/sessions/:id')
-      .replace(/\/api\/task\/[^/]+/g, '/api/task/:id');
+      .replace(/\/api\/task\/[^/]+/g, '/api/task/:id')
+      .replace(/\/api\/tasks\/batch\/[^/:]+/g, '/api/tasks/batch/:id');
   }
 
   getMetrics() {

@@ -2,6 +2,7 @@
 
 const crypto = require('crypto');
 const { parseBody } = require('../request-gate');
+const { legacyTaskIdentity, markIdempotencyEffect } = require('../response-idempotency');
 const { isGenericQueueProbeTask } = require('../../shared/utils');
 const { rejectBadRequest, hasDriverCapability } = require('./helpers');
 
@@ -22,6 +23,7 @@ const ROUTES = [
       "method": "POST",
       "path": "/api/sessions",
       "handler": "_handleCreateSession",
+      "idempotency": "legacy-response",
       "requiresAuth": true,
       "requiresRateLimit": true,
       "requiresBody": true
@@ -49,6 +51,7 @@ const ROUTES = [
       "method": "POST",
       "path": "/api/sessions/:sessionId/delegate",
       "handler": "_handleDelegate",
+      "idempotency": "legacy-task",
       "requiresAuth": true,
       "requiresRateLimit": true,
       "requiresBody": true,
@@ -72,10 +75,10 @@ async function handleCreateSession(req, res, ctx) {
     messages: []
   };
 
+  markIdempotencyEffect(req);
   ctx.sessions.set(sessionId, session);
 
   const responseData = { sessionId, createdAt: session.createdAt };
-  ctx._storeIdempotency(req.headers['idempotency-key'], { data: responseData, statusCode: 201 });
   ctx._json(req, res, responseData, 201);
 }
 function handleListSessions(req, res, ctx) {
@@ -112,10 +115,6 @@ async function handleDelegate(req, res, ctx, sessionId) {
 
   const session = ctx.sessions.get(sessionId);
   await ctx._assertProjectWorkspace(body.projectPath || session?.projectPath);
-  if (session) {
-    ctx._appendSessionMessage(sessionId, { role: 'user', content: body.task });
-  }
-
   const queueStatus = hasDriverCapability(ctx, 'checkQueueStatus')
     ? await ctx.driver.checkQueueStatus()
     : { queued: false, running: false, canSubmit: true };
@@ -133,6 +132,7 @@ async function handleDelegate(req, res, ctx, sessionId) {
 
     const task = ctx._createQueuedTask({
       task: body.task,
+      ...legacyTaskIdentity(req),
       projectPath: body.projectPath,
       reviewRequired: body.reviewRequired === true,
       autoContinue: body.autoContinue === true,
@@ -154,6 +154,7 @@ async function handleDelegate(req, res, ctx, sessionId) {
         textIncludes: body.soloChatTextIncludes
       }
     }, queueStatus);
+    if (session) ctx._appendSessionMessage(sessionId, { role: 'user', content: body.task });
     ctx._ensureBackgroundPolling();
     return ctx._json(req, res, {
       taskId: task.taskId,
@@ -167,6 +168,8 @@ async function handleDelegate(req, res, ctx, sessionId) {
     }, 202);
   }
 
+  markIdempotencyEffect(req);
+  if (session) ctx._appendSessionMessage(sessionId, { role: 'user', content: body.task });
   const result = await ctx.driver.delegate(body.task);
 
   if (session) {
@@ -184,7 +187,6 @@ async function handleDelegate(req, res, ctx, sessionId) {
     responseData.processText = result.text;
   }
 
-  ctx._storeIdempotency(req.headers['idempotency-key'], { data: responseData, statusCode: 200 });
   ctx._json(req, res, responseData);
 }
 
