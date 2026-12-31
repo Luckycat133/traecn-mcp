@@ -31,6 +31,7 @@ class DomDriver {
     this.config = config || getConfig();
     this.traeAdapter = options.traeAdapter || null;
     this._activateWindow = typeof options.activateWindow === 'function' ? options.activateWindow : null;
+    this._responseClock = options.responseClock;
     this._lastTaskText = '';
     this._pendingUserTask = '';
     this._preSendSnapshot = ''; // body text snapshot before sending task
@@ -292,7 +293,7 @@ class DomDriver {
       if (completed) return completed;
       throw error;
     }
-    return responseModule.collectResponse(this, options);
+    return responseModule.collectResponse(this, options, this._responseClock);
   }
 
 

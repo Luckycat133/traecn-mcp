@@ -17,10 +17,11 @@ const {
  * @param {string} traecnKey TraeCN environment variable name.
  * @param {string} traeKey Fallback environment variable name.
  * @param {*} defaultValue Default value.
+ * @param {object} env Environment snapshot (defaults to the process environment).
  * @returns {*}
  */
-function getEnvWithFallback(traecnKey, traeKey, defaultValue) {
-  return process.env[traecnKey] ?? process.env[traeKey] ?? defaultValue;
+function getEnvWithFallback(traecnKey, traeKey, defaultValue, env = process.env) {
+  return env[traecnKey] ?? env[traeKey] ?? defaultValue;
 }
 
 /**
@@ -30,7 +31,7 @@ function getEnvWithFallback(traecnKey, traeKey, defaultValue) {
  * @returns {string[]}
  */
 function parseSelectors(envValue, defaults) {
-  if (!envValue) return defaults;
+  if (!envValue) return Array.isArray(defaults) ? [...defaults] : defaults;
   return envValue.split(',')
     .map(s => s.trim())
     .filter(Boolean);

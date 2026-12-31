@@ -1,5 +1,5 @@
 'use strict';
-const { assert, DomDriver, getConfig, cleanAssistantResultText, NATIVE_TURN_OWNERSHIP, _normalizeModelName, capturedFinishSummary, capturedResponseFixture, interruptedResponseFixture } = require('./helpers');
+const { assert, DomDriver, getConfig, responseClockFixture, cleanAssistantResultText, NATIVE_TURN_OWNERSHIP, _normalizeModelName, capturedFinishSummary, capturedResponseFixture, interruptedResponseFixture } = require('./helpers');
 
 function register(runner) {
   const { test, asyncTest } = runner;
@@ -132,8 +132,14 @@ asyncTest('standalone Agent rejects missing or ambiguous native session and a me
 });
 
 asyncTest('standalone Agent never captures another session’s dialog or renderer log as task output', async () => {
-  const { driver } = capturedResponseFixture({ standalone: true, sessionIds: ['session-b'], prompt: 'Inspect this fixture.' });
+  const clock = responseClockFixture();
+  const { driver } = capturedResponseFixture({
+    standalone: true, sessionIds: ['session-b'], prompt: 'Inspect this fixture.', responseClock: clock
+  });
   driver.config.timeoutMs = 80;
+  let polls = 0;
+  const originalPoll = driver._pollResponseState.bind(driver);
+  driver._pollResponseState = options => { polls++; return originalPoll(options); };
   driver.client.on = (event, callback) => {
     if (event === 'Log.entryAdded') callback({ entry: { type: 'log', text: 'Other session log' } });
   };
@@ -142,6 +148,8 @@ asyncTest('standalone Agent never captures another session’s dialog or rendere
   assert.strictEqual(result.timedOut, true);
   assert.strictEqual(result.text, '');
   assert.strictEqual(result[NATIVE_TURN_OWNERSHIP], undefined);
+  assert.strictEqual(result.elapsedMs, 80);
+  assert.ok(polls > 0, 'prove the native ownership guard was actually polled');
 });
 
 asyncTest('standalone Agent does not reuse an old finish summary across turns', async () => {
@@ -181,7 +189,9 @@ asyncTest('standalone Agent preserves the unfinished turn and a pending native a
 
 asyncTest('bound native turn detects approval on the next response poll', async () => {
   const prompt = 'Inspect this fixture.';
-  const { driver } = capturedResponseFixture({ standalone: true, finish: false, sessionIds: ['session-a'], prompt });
+  const { driver } = capturedResponseFixture({
+    standalone: true, finish: false, sessionIds: ['session-a'], prompt, responseClock: responseClockFixture()
+  });
   driver.config.pollIntervalMs = 5;
   driver.config.approvalPollIntervalMs = 3000;
   driver.config.timeoutMs = 800;
@@ -195,6 +205,7 @@ asyncTest('bound native turn detects approval on the next response poll', async 
   assert.strictEqual(result.needsApproval, true);
   assert.strictEqual(result.command, 'echo fixture');
   assert.strictEqual(polls, 2);
+  assert.strictEqual(result.elapsedMs, 55);
 });
 
 asyncTest('standalone Agent preserves line breaks and leading role words in the native final text', async () => {
@@ -302,6 +313,224 @@ asyncTest('collectResponse exits a cancelled empty turn and removes its CDP list
   assert.strictEqual(polls, 1);
   assert.strictEqual(listeners.size, 0);
   assert.ok(Date.now() - start < 1000, 'cancelled collection must not wait for the response timeout');
+});
+
+// A collector may survive failures in optional log setup, and its
+// finally block must release listeners on the exact client it acquired.
+const responseLifecycleDriver = client => {
+  const driver = new DomDriver(client, { ...getConfig(), timeoutMs: 5000, pollIntervalMs: 10 }, {
+    responseClock: responseClockFixture()
+  });
+  driver.detectMode = async () => ({ mode: 'ide' });
+  driver.checkForApprovalDialog = async () => ({ needsApproval: false });
+  driver.checkTaskReviewGate = async () => ({ awaitingReview: false, taskCompleted: false });
+  driver._pollResponseState = async () => ({
+    taskText: 'Agent\nThe fixture is complete.\n任务完成',
+    taskComplete: true, taskInProgress: false, responseText: ''
+  });
+  return driver;
+};
+
+asyncTest('collectResponse releases partially registered listeners when the second subscription throws', async () => {
+  const listeners = new Map();
+  const removed = [];
+  const driver = responseLifecycleDriver({
+    send: async () => ({}),
+    on(event, handler) {
+      listeners.set(event, handler);
+      if (event === 'Runtime.consoleAPICalled') throw new Error('partial registration');
+    },
+    off(event, handler) {
+      assert.strictEqual(listeners.get(event), handler);
+      removed.push(event);
+      listeners.delete(event);
+    }
+  });
+  const result = await driver.collectResponse();
+  assert.strictEqual(result.stable, true);
+  assert.strictEqual(listeners.size, 0);
+  assert.deepStrictEqual(removed, ['Log.entryAdded', 'Runtime.consoleAPICalled']);
+});
+
+asyncTest('collectResponse retries a failed removal without skipping the other subscription', async () => {
+  const listeners = new Map();
+  const attempts = [];
+  let firstRemovalFailed = false;
+  const driver = responseLifecycleDriver({
+    send: async () => ({}),
+    on(event, handler) { listeners.set(event, handler); },
+    off(event, handler) {
+      assert.strictEqual(listeners.get(event), handler);
+      attempts.push(event);
+      if (event === 'Log.entryAdded' && !firstRemovalFailed) {
+        firstRemovalFailed = true;
+        throw new Error('transient transport failure during removal');
+      }
+      listeners.delete(event);
+    }
+  });
+  const result = await driver.collectResponse();
+  assert.strictEqual(result.stable, true);
+  assert.strictEqual(listeners.size, 0);
+  assert.deepStrictEqual(attempts, ['Log.entryAdded', 'Runtime.consoleAPICalled', 'Log.entryAdded']);
+});
+
+asyncTest('an unremovable listener cannot accumulate late log data after collection ends', async () => {
+  const listeners = new Map();
+  const attempts = [];
+  const driver = responseLifecycleDriver({
+    send: async () => ({}),
+    on(event, handler) { listeners.set(event, handler); },
+    off(event) {
+      attempts.push(event);
+      if (event === 'Log.entryAdded') throw new Error('persistent transport failure');
+      listeners.delete(event);
+    }
+  });
+  const result = await driver.collectResponse();
+  assert.strictEqual(result.stable, true);
+  // The broken adapter refused the bounded removal retry; its stale callback
+  // must become inert, with no reads/appends from later events.
+  let read = 0;
+  listeners.get('Log.entryAdded')({ get entry() { read++; return { type: 'log', text: 'late' }; } });
+  assert.strictEqual(read, 0);
+  assert.deepStrictEqual(attempts, ['Log.entryAdded', 'Runtime.consoleAPICalled', 'Log.entryAdded']);
+  assert.strictEqual(listeners.size, 1);
+});
+
+asyncTest('collectResponse releases subscriptions on their original client after a driver swap', async () => {
+  const listeners = new Map();
+  const original = {
+    send: async () => ({}),
+    on(event, handler) { listeners.set(event, handler); },
+    off(event, handler) {
+      assert.strictEqual(listeners.get(event), handler);
+      listeners.delete(event);
+    }
+  };
+  const driver = responseLifecycleDriver(original);
+  const poll = driver._pollResponseState;
+  let wrongClientRemovals = 0;
+  driver._pollResponseState = async () => {
+    driver.client = { off() { wrongClientRemovals++; } };
+    return poll();
+  };
+  const result = await driver.collectResponse();
+  assert.strictEqual(result.stable, true);
+  assert.strictEqual(listeners.size, 0);
+  assert.strictEqual(wrongClientRemovals, 0);
+});
+
+asyncTest('collectResponse cancellation while enabling Log does not attach new subscriptions', async () => {
+  const enableStarted = Promise.withResolvers();
+  const enable = Promise.withResolvers();
+  let cancelled = false;
+  let attached = 0;
+  const driver = responseLifecycleDriver({
+    send(method) {
+      assert.strictEqual(method, 'Log.enable');
+      enableStarted.resolve();
+      return enable.promise;
+    },
+    on() { attached++; },
+    off() {}
+  });
+  driver._pollResponseState = async () => assert.fail('a cancelled collection must not poll response state');
+  const collecting = driver.collectResponse({ shouldStop: () => cancelled });
+  await enableStarted.promise;
+  cancelled = true;
+  enable.resolve({});
+  const result = await collecting;
+  assert.strictEqual(result.cancelled, true);
+  assert.strictEqual(attached, 0);
+});
+
+asyncTest('a transient initial approval probe invalidates a recent cached check', async () => {
+  const driver = responseLifecycleDriver({ send: async () => ({}), on() {}, off() {} });
+  driver.config.timeoutMs = 200;
+  driver._lastApprovalCheckAt = driver._responseClock.now();
+  let checks = 0;
+  driver.checkForApprovalDialog = async () => ++checks === 1
+    ? { needsApproval: false, transient: true, error: 'temporary UI failure' }
+    : { needsApproval: true, question: 'Review this command?', dialogType: 'command_execution' };
+  const result = await driver.collectResponse();
+  assert.strictEqual(result.needsApproval, true);
+  assert.strictEqual(result.stable, false);
+  assert.strictEqual(checks, 2);
+  assert.strictEqual(result.elapsedMs, 50);
+});
+
+asyncTest('a transient approval observation cannot be throttled into legacy completion', async () => {
+  const driver = responseLifecycleDriver({ send: async () => ({}), on() {}, off() {} });
+  driver.config.timeoutMs = 200;
+  driver.config.approvalPollIntervalMs = 3000;
+  let checks = 0;
+  driver.checkForApprovalDialog = async () => {
+    checks++;
+    if (checks === 1) return { needsApproval: false };
+    if (checks === 2) return { needsApproval: false, transient: true, error: 'temporary UI failure' };
+    return { needsApproval: true, question: 'Review this command?', dialogType: 'command_execution' };
+  };
+  const result = await driver.collectResponse();
+  assert.strictEqual(result.needsApproval, true);
+  assert.strictEqual(result.stable, false);
+  assert.strictEqual(checks, 3);
+  assert.strictEqual(result.elapsedMs, 60);
+});
+
+asyncTest('bound native transient approvals yield at the normal poll interval before retrying', async () => {
+  const driver = responseLifecycleDriver({ send: async () => ({}), on() {}, off() {} });
+  driver.traeAdapter = { environment: { target: { workspaceKind: 'agent' } } };
+  driver.config.timeoutMs = 200;
+  let checks = 0;
+  driver.checkForApprovalDialog = async () => ++checks <= 2
+    ? { needsApproval: false, transient: true, error: 'temporary UI failure' }
+    : { needsApproval: false };
+  const result = await driver.collectResponse({ expectedSessionId: 'owned-session' });
+  assert.strictEqual(result.stable, true);
+  assert.strictEqual(checks, 3);
+  assert.strictEqual(result.elapsedMs, 70);
+  assert.deepStrictEqual(driver._responseClock.waits, [50, 10, 10]);
+});
+
+asyncTest('cancellation at the final poll deadline prevails over a timeout result', async () => {
+  const driver = responseLifecycleDriver({ send: async () => ({}), on() {}, off() {} });
+  driver.config.timeoutMs = 60;
+  driver._pollResponseState = async () => ({ nativeOwnershipPending: true });
+  let cancelled = false;
+  const sleep = driver._responseClock.sleep.bind(driver._responseClock);
+  driver._responseClock.sleep = async ms => {
+    await sleep(ms);
+    if (ms === 10) cancelled = true;
+  };
+  const result = await driver.collectResponse({ shouldStop: () => cancelled });
+  assert.strictEqual(result.cancelled, true);
+  assert.strictEqual(result.timedOut, undefined);
+  assert.strictEqual(result.elapsedMs, 60);
+});
+
+asyncTest('collector respects the exact logical timeout and releases every listener on expiry', async () => {
+  const clock = responseClockFixture();
+  const listeners = new Map();
+  const driver = new DomDriver({
+    send: async () => ({}),
+    on(event, handler) { listeners.set(event, handler); },
+    off(event, handler) {
+      assert.strictEqual(listeners.get(event), handler);
+      listeners.delete(event);
+    }
+  }, { ...getConfig(), timeoutMs: 80, pollIntervalMs: 10 }, { responseClock: clock });
+  driver.detectMode = async () => ({ mode: 'solo' });
+  driver.checkForApprovalDialog = async () => ({ needsApproval: false });
+  let polls = 0;
+  driver._pollResponseState = async () => { polls++; return { nativeOwnershipPending: true }; };
+  const result = await driver.collectResponse();
+  assert.strictEqual(result.timedOut, true);
+  assert.strictEqual(result.stable, false);
+  assert.strictEqual(result.elapsedMs, 80);
+  assert.deepStrictEqual(clock.waits, [50, 10, 10, 10]);
+  assert.strictEqual(polls, 3);
+  assert.strictEqual(listeners.size, 0);
 });
 
 asyncTest('response polling carries the trace and final summary from the same captured assistant', async () => {

@@ -65,12 +65,28 @@ test('getEnvWithFallback falls back to default', () => {
   assert.strictEqual(getEnvWithFallback('TEST_TRAECN_KEY3', 'TEST_TRAE_KEY3', 'default'), 'default');
 });
 
+test('getEnvWithFallback reads only the provided environment snapshot', () => {
+  const read = env => getEnvWithFallback('PATH', 'HOME', 'fallback', env);
+  assert.strictEqual(read({ PATH: 'primary', HOME: 'legacy' }), 'primary');
+  assert.strictEqual(read({ HOME: 'legacy' }), 'legacy');
+  assert.strictEqual(read({ PATH: '', HOME: 'legacy' }), '');
+  assert.strictEqual(read({}), 'fallback');
+});
+
 test('parseSelectors returns defaults when envValue is empty', () => {
   assert.deepStrictEqual(parseSelectors('', ['.a', '.b']), ['.a', '.b']);
 });
 
 test('parseSelectors returns defaults when envValue is null', () => {
   assert.deepStrictEqual(parseSelectors(null, ['.a', '.b']), ['.a', '.b']);
+});
+
+test('parseSelectors gives each config its own default selector array', () => {
+  const defaults = ['.a', '.b'];
+  const first = parseSelectors('', defaults);
+  first.push('.fixture-only');
+  assert.deepStrictEqual(parseSelectors('', defaults), ['.a', '.b']);
+  assert.deepStrictEqual(defaults, ['.a', '.b']);
 });
 
 test('parseSelectors parses comma-separated selectors', () => {

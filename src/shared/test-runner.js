@@ -27,6 +27,12 @@
  *     summary();
  *     if (r.failed > 0) process.exit(1);
  *
+ * Suites that depend on isolated globals/fixtures or short wall-clock
+ * deadlines opt into createRunner(name, { serial: true }). Registration
+ * then queues both test() and asyncTest() bodies in declaration order;
+ * even synchronous bodies wait for the previous async test's cleanup.
+ * Default eager execution remains unchanged for existing consumers.
+ *
  * The runner intentionally does NOT call process.exit(). A handful of
  * test files (e.g. scripts/system-test.js) exit via their own cleanup,
  * and `npm test` runs every file in sequence with `&&`, so each file
@@ -49,15 +55,17 @@ process.on('exit', () => {
   if (unsettledAsyncTests.size > 0) process.exitCode = 1;
 });
 
-function createRunner(suiteName) {
+function createRunner(suiteName, { serial = false } = {}) {
   let passed = 0;
   let failed = 0;
   // Queue of async test tasks. Some test files push promises directly
   // and `await Promise.all(_pendingAsync)`; others call the higher-level
   // `asyncTest()` helper. We support both shapes.
   const _pendingAsync = [];
+  let serialTail = Promise.resolve();
 
   function test(name, fn) {
+    if (serial) return asyncTest(name, fn);
     try {
       const r = fn();
       if (r && typeof r.then === 'function') {
@@ -72,13 +80,11 @@ function createRunner(suiteName) {
   }
 
   async function asyncTest(name, fn) {
-    // Run inline (await the body) AND record the promise in the queue so
-    // callers can either `await asyncTest(...)` for sequential ordering
-    // or `await pendingAsyncTests()` to drain after queuing — both styles
-    // are used in this repo's test files.
+    // Record registration before starting so even queued serial bodies are
+    // tracked by the exit guard. Both direct await and final drain work.
     const pending = { suiteName, name, fail: () => { failed++; } };
     unsettledAsyncTests.add(pending);
-    const task = (async () => {
+    const run = async () => {
       try {
         await fn();
         passed++;
@@ -90,7 +96,9 @@ function createRunner(suiteName) {
       } finally {
         unsettledAsyncTests.delete(pending);
       }
-    })();
+    };
+    const task = serial ? serialTail.then(run) : run();
+    if (serial) serialTail = task;
     _pendingAsync.push(task);
     return task;
   }

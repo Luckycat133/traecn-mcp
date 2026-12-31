@@ -1,5 +1,5 @@
 'use strict';
-const { assert, DomDriver, getConfig, _normalizeModelName, capturedWorkbenchNoise, capturedFinishSummary, capturedResponseFixture } = require('./helpers');
+const { assert, DomDriver, getConfig, responseClockFixture, _normalizeModelName, capturedWorkbenchNoise, capturedFinishSummary, capturedResponseFixture } = require('./helpers');
 
 function register(runner) {
   const { test, asyncTest } = runner;
@@ -279,7 +279,7 @@ test('collectResponse returns mid-stream approval without currentText initializa
     send: async () => {},
     on: () => {},
     off: () => {}
-  }, config);
+  }, config, { responseClock: responseClockFixture() });
   let approvalChecks = 0;
   driver.detectMode = async () => ({ mode: 'solo', confidence: 0.9, indicators: [] });
   driver._pollResponseState = async () => ({
@@ -311,6 +311,7 @@ test('collectResponse returns mid-stream approval without currentText initializa
   assert.strictEqual(result.needsApproval, true);
   assert.strictEqual(result.dialogType, 'command_execution');
   assert.strictEqual(result.approvalDecision, 'agent_review');
+  assert.strictEqual(result.elapsedMs, 50);
   assert.strictEqual(result.commandRisk, 'high');
   assert.deepStrictEqual(result.riskReasons, ['git_write_or_remote']);
   assert.strictEqual(result.command, 'git push origin main');
@@ -349,7 +350,7 @@ test('collectResponse never auto-approves a command card from legacy adapter met
     send: async () => {},
     on: () => {},
     off: () => {}
-  }, config);
+  }, config, { responseClock: responseClockFixture() });
   let approveCalls = 0;
   let approvalChecks = 0;
   driver.detectMode = async () => ({ mode: 'solo', confidence: 0.9, indicators: [] });
@@ -385,6 +386,7 @@ test('collectResponse never auto-approves a command card from legacy adapter met
   const result = await driver.collectResponse();
   assert.strictEqual(approveCalls, 0);
   assert.strictEqual(result.needsApproval, true);
+  assert.strictEqual(result.elapsedMs, 50);
   assert.strictEqual(result.command, 'cat .env');
 });
 
@@ -397,7 +399,7 @@ test('collectResponse strips IDE role and completion wrappers', async () => {
     send: async () => {},
     on: () => {},
     off: () => {}
-  }, config);
+  }, config, { responseClock: responseClockFixture() });
   driver.detectMode = async () => ({ mode: 'ide', confidence: 0.9, indicators: ['ide'] });
   driver._pollResponseState = async () => ({
     taskComplete: true,
@@ -411,6 +413,7 @@ test('collectResponse strips IDE role and completion wrappers', async () => {
   const result = await driver.collectResponse();
   assert.strictEqual(result.stable, true);
   assert.strictEqual(result.text, 'TRAECN_REAL_UAT_OK_20260612B');
+  assert.strictEqual(result.elapsedMs, 50);
 });
 
 test('collectResponse extracts final report from completed GLM process transcript', async () => {
@@ -422,7 +425,7 @@ test('collectResponse extracts final report from completed GLM process transcrip
     send: async () => {},
     on: () => {},
     off: () => {}
-  }, config);
+  }, config, { responseClock: responseClockFixture() });
   driver.detectMode = async () => ({ mode: 'ide', confidence: 0.9, indicators: ['ide'] });
   driver._pollResponseState = async () => ({
     taskComplete: true,
@@ -456,6 +459,7 @@ test('collectResponse extracts final report from completed GLM process transcrip
   assert.ok(!result.text.includes('调用技能'));
   assert.ok(!result.text.includes('ThoughtNow'));
   assert.ok(!result.text.endsWith('任务完成'));
+  assert.strictEqual(result.elapsedMs, 50);
 });
 
 test('collectResponse waits past IDE prompt echo before final assistant text', async () => {
@@ -467,7 +471,7 @@ test('collectResponse waits past IDE prompt echo before final assistant text', a
     send: async () => {},
     on: () => {},
     off: () => {}
-  }, config);
+  }, config, { responseClock: responseClockFixture() });
   let polls = 0;
   driver.detectMode = async () => ({ mode: 'ide', confidence: 0.9, indicators: ['ide'] });
   driver._pollResponseState = async () => {
@@ -493,6 +497,8 @@ test('collectResponse waits past IDE prompt echo before final assistant text', a
   const result = await driver.collectResponse();
   assert.strictEqual(result.stable, true);
   assert.strictEqual(result.text, 'TRAECN_DEMO_OK_20260613');
+  assert.strictEqual(polls, 2);
+  assert.strictEqual(result.elapsedMs, 60);
 });
 
 test('stopGeneration clicks visible stop button', async () => {

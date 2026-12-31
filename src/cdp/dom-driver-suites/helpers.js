@@ -1,9 +1,29 @@
 'use strict';
 const assert = require('assert');
 const vm = require('vm');
-const { DomDriver, getConfig, sanitizeActivityText, isTruncationSignal, DEFAULT_COMPOSER_SELECTORS, DEFAULT_SEND_BUTTON_SELECTORS, DEFAULT_RESPONSE_SELECTORS } = require('../dom-driver');
+const { DomDriver, getConfig: runtimeConfig, sanitizeActivityText, isTruncationSignal, DEFAULT_COMPOSER_SELECTORS, DEFAULT_SEND_BUTTON_SELECTORS, DEFAULT_RESPONSE_SELECTORS } = require('../dom-driver');
 const { cleanAssistantResultText, NATIVE_TURN_OWNERSHIP } = require('../dom-handlers/response-collection');
 const { _normalizeModelName } = require('../dom-handlers/model');
+
+// Test fixtures start with clean driver settings instead of inheriting a
+// developer's TRAECN_* overrides or mutating process.env during registration.
+const getConfig = (env = {}) => runtimeConfig(env);
+
+// Logical poll time advances only when the real collector requests a wait;
+// no process-wide mocked Date or timers and no inflated timeout values.
+function responseClockFixture() {
+  let elapsed = 0;
+  const waits = [];
+  return {
+    now: () => 1000000 + elapsed,
+    async sleep(ms) {
+      assert.ok(Number.isFinite(ms) && ms > 0 && ms <= 250);
+      waits.push(ms);
+      elapsed += ms;
+    },
+    waits
+  };
+}
 
 function windowVisibilityFixture({ state = 'visible', activated = true, remainsHidden = false } = {}) {
   let current = state;
@@ -114,7 +134,7 @@ function responseDomMatches(element, selector) {
 
 function capturedResponseFixture({
   finish = true, running = false, newUser = false, empty = false, panelSelectors = null, standalone = false,
-  summaryText = capturedFinishSummary, sessionIds = [],
+  summaryText = capturedFinishSummary, sessionIds = [], responseClock,
   prompt = '请修复 calculator.js，并运行 calculator.test.js，返回实际修改和测试结果。'
 } = {}) {
   const node = responseDomElement;
@@ -165,7 +185,7 @@ function capturedResponseFixture({
       const value = vm.runInNewContext(payload.expression, { document });
       return { result: { value: JSON.parse(JSON.stringify(value)) } };
     }, on() {}, off() {}
-  }, config);
+  }, config, { responseClock });
   driver.detectMode = async () => ({ mode: standalone ? 'solo' : 'ide' });
   if (standalone) driver.traeAdapter = { environment: { target: { workspaceKind: 'agent' } } };
   driver.checkForApprovalDialog = async () => ({ needsApproval: false });
@@ -462,4 +482,4 @@ const DELETE_CANDIDATE = {
 };
 
 
-module.exports = { assert, vm, DomDriver, getConfig, sanitizeActivityText, isTruncationSignal, DEFAULT_COMPOSER_SELECTORS, DEFAULT_SEND_BUTTON_SELECTORS, DEFAULT_RESPONSE_SELECTORS, cleanAssistantResultText, NATIVE_TURN_OWNERSHIP, _normalizeModelName, windowVisibilityFixture, workspaceFixture, capturedWorkbenchNoise, capturedFinishSummary, responseDomElement, responseDomMatches, capturedResponseFixture, capturedInterruptedPartial, interruptedResponseFixture, nativeSoloSidebarFixture, soloSidebarRafFixture, withinSidebarDeadline, fractionalSoloSidebarFixture, createDeleteHappyPathDriver, DELETE_CANDIDATE };
+module.exports = { assert, vm, DomDriver, getConfig, responseClockFixture, sanitizeActivityText, isTruncationSignal, DEFAULT_COMPOSER_SELECTORS, DEFAULT_SEND_BUTTON_SELECTORS, DEFAULT_RESPONSE_SELECTORS, cleanAssistantResultText, NATIVE_TURN_OWNERSHIP, _normalizeModelName, windowVisibilityFixture, workspaceFixture, capturedWorkbenchNoise, capturedFinishSummary, responseDomElement, responseDomMatches, capturedResponseFixture, capturedInterruptedPartial, interruptedResponseFixture, nativeSoloSidebarFixture, soloSidebarRafFixture, withinSidebarDeadline, fractionalSoloSidebarFixture, createDeleteHappyPathDriver, DELETE_CANDIDATE };

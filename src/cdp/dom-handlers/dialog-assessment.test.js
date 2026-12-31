@@ -1,19 +1,24 @@
 'use strict';
 
 const assert = require('assert');
+const vm = require('vm');
 const { createRunner } = require('../../shared/test-runner');
 const {
   inspectNativeCommandPanel,
+  nativeApprovalVisible,
+  EXCLUDED_PANEL_CLOSEST_SELECTOR,
   _assessCommandApproval
 } = require('./dialog-assessment');
 
-const { asyncTest, pendingAsyncTests, summary, failed } = createRunner('dom-handlers/dialog-assessment.test.js');
+const runner = createRunner('dom-handlers/dialog-assessment.test.js', { serial: true });
+const { asyncTest, pendingAsyncTests, summary } = runner;
 
 function makeNode({ tag = 'div', cls = '', text = '', attrs = {}, children = [], rect = { width: 200, height: 40, top: 10, bottom: 50 }, display = 'block', visibility = 'visible', offsetParent = {}, closestMatch = false } = {}) {
   const node = {
     tagName: tag.toUpperCase(),
     className: cls,
     textContent: text,
+    computedStyle: { display, visibility },
     disabled: Boolean(attrs.disabled),
     offsetParent,
     parentElement: null,
@@ -44,14 +49,13 @@ function makeNode({ tag = 'div', cls = '', text = '', attrs = {}, children = [],
     get offsetParent() { return offsetParent; },
     parentElement: null
   };
-  global.getComputedStyle = () => ({ display, visibility });
-  global.window = { innerHeight: 900 };
+  for (const child of children) child.parentElement = node;
   return node;
 }
 
-function makePanel({ question = '是否允许运行这个命令？', warning = '检测到高风险命令', command = 'git status', runDisabled = false, skipDisabled = false, busy = false, excluded = false } = {}) {
-  const cmdText = makeNode({ cls: 'commandText-rHrSgO', text: command });
-  const cmdBlock = makeNode({ cls: 'commandBlock-FOjqqZ', children: [cmdText] });
+function makePanel({ question = '是否允许运行这个命令？', warning = '检测到高风险命令', command = 'git status', runDisabled = false, skipDisabled = false, busy = false, excluded = false, commandVisibility = 'visible', blockDisplay = 'block' } = {}) {
+  const cmdText = makeNode({ cls: 'commandText-rHrSgO', text: command, visibility: commandVisibility });
+  const cmdBlock = makeNode({ cls: 'commandBlock-FOjqqZ', children: [cmdText], display: blockDisplay });
   cmdBlock.querySelector = sel => (sel === '.commandText-rHrSgO' ? cmdText : null);
   const runLabel = makeNode({ cls: 'confirmActionLabel-FBOWQC', text: '运行' });
   const runItem = makeNode({ cls: 'confirmActionItem-R9PwIE', attrs: runDisabled ? { disabled: 'true', 'aria-disabled': 'true' } : {}, children: [runLabel] });
@@ -67,6 +71,20 @@ function makePanel({ question = '是否允许运行这个命令？', warning = '
   panel.querySelectorAll = sel => (sel === '.confirmActionItem-R9PwIE' ? [runItem, skipItem] : []);
   if (busy) runItem.getAttribute = name => (name === 'aria-busy' ? 'true' : null);
   return panel;
+}
+
+// Evaluate the same serialized helpers as Runtime.evaluate, rather than
+// exposing a fake DOM on Node's global object.
+function inspectPanel(panel) {
+  return vm.runInNewContext(`(() => {
+    const nativeApprovalVisible = ${nativeApprovalVisible.toString()};
+    return (${inspectNativeCommandPanel.toString()})(panel, excludedSelector, null);
+  })()`, {
+    panel,
+    excludedSelector: EXCLUDED_PANEL_CLOSEST_SELECTOR,
+    window: { innerHeight: 900 },
+    getComputedStyle: node => node.computedStyle || { display: 'block', visibility: 'visible' }
+  });
 }
 
 asyncTest('_assessCommandApproval classifies high-risk rules accurately', async () => {
@@ -91,18 +109,31 @@ asyncTest('_assessCommandApproval checks shell redirection, expansion, and read-
 
 asyncTest('inspectNativeCommandPanel filters excluded, busy, and disabled panels', async () => {
   const valid = makePanel({ command: 'git status --short' });
-  const inspected = inspectNativeCommandPanel(valid);
+  const inspected = inspectPanel(valid);
   assert.strictEqual(inspected.command, 'git status --short');
   assert.strictEqual(inspected.actions.length, 2);
 
-  assert.strictEqual(inspectNativeCommandPanel(makePanel({ excluded: true })), null);
-  assert.strictEqual(inspectNativeCommandPanel(makePanel({ busy: true })), null);
-  assert.strictEqual(inspectNativeCommandPanel(makePanel({ runDisabled: true, skipDisabled: true })), null);
-  assert.strictEqual(inspectNativeCommandPanel(makePanel({ warning: '普通提示' })), null);
-  assert.strictEqual(inspectNativeCommandPanel(makePanel({ question: '其他问题？' })), null);
+  assert.strictEqual(inspectPanel(makePanel({ excluded: true })), null);
+  assert.strictEqual(inspectPanel(makePanel({ busy: true })), null);
+  assert.strictEqual(inspectPanel(makePanel({ runDisabled: true, skipDisabled: true })), null);
+  assert.strictEqual(inspectPanel(makePanel({ warning: '普通提示' })), null);
+  assert.strictEqual(inspectPanel(makePanel({ question: '其他问题？' })), null);
+});
+
+asyncTest('command panel fixtures isolate visibility and never replace host globals', async () => {
+  const previousWindow = global.window;
+  const previousStyle = global.getComputedStyle;
+  assert.ok(inspectPanel(makePanel()));
+  assert.strictEqual(inspectPanel(makePanel({ commandVisibility: 'hidden' })), null);
+  assert.strictEqual(inspectPanel(makePanel({ blockDisplay: 'none' })), null);
+  assert.strictEqual(global.window, previousWindow);
+  assert.strictEqual(global.getComputedStyle, previousStyle);
 });
 
 pendingAsyncTests().then(() => {
   summary();
-  if (failed > 0) process.exit(1);
+  process.exitCode = runner.failed > 0 ? 1 : 0;
+}).catch(error => {
+  console.error(error);
+  process.exitCode = 1;
 });

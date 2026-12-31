@@ -219,14 +219,17 @@ async function _pollResponseState(driver, options = {}) {
  * In legacy SOLO mode: reads the sidebar and uses text heuristics.
  * In IDE mode: reads chat panel messages + body text diff.
  */
-async function collectResponse(driver, options = {}) {
-  const startTime = Date.now();
+async function collectResponse(driver, options = {}, clock = { now: Date.now, sleep }) {
+  const now = () => clock.now();
+  const startTime = now();
   const shouldStop = typeof options.shouldStop === 'function' ? options.shouldStop : () => false;
-  const stoppedResult = text => ({ text: text || '', stable: false, cancelled: true, elapsedMs: Date.now() - startTime });
+  const stoppedResult = text => ({ text: text || '', stable: false, cancelled: true, elapsedMs: now() - startTime });
   const pause = async ms => {
-    const deadline = Date.now() + ms;
-    while (!shouldStop() && Date.now() < deadline) {
-      await sleep(Math.min(250, deadline - Date.now()));
+    const deadline = now() + ms;
+    while (!shouldStop()) {
+      const remaining = deadline - now();
+      if (remaining <= 0) break;
+      await clock.sleep(Math.min(250, remaining));
     }
   };
   const pollOptions = { expectedTask: options.expectedTask, expectedSessionId: options.expectedSessionId };
@@ -235,6 +238,7 @@ async function collectResponse(driver, options = {}) {
   if (shouldStop()) return stoppedResult('');
   const dialog = requiresNativeSession ? null : await driver.checkForApprovalDialog();
   if (shouldStop()) return stoppedResult('');
+  if (dialog?.transient) driver._lastApprovalCheckAt = undefined;
   if (dialog?.needsApproval) {
     return {
       text: '',
@@ -253,6 +257,7 @@ async function collectResponse(driver, options = {}) {
   }
 
   const modeInfo = await driver.detectMode();
+  if (shouldStop()) return stoppedResult('');
   const isIdeMode = modeInfo.mode === 'ide';
 
   const warmupMs = 3000;
@@ -269,10 +274,12 @@ async function collectResponse(driver, options = {}) {
   let hasCheckedInitialSnapshot = false;
 
   const streamingBuffer = [];
+  let collectingLogs = true;
   let streamingGrowthFrames = 0;
   const STREAMING_GROWTH_THRESHOLD = 3;
 
   const logHandler = (params) => {
+    if (!collectingLogs) return;
     if (params.entry && params.entry.type === 'log' && params.entry.text) {
       const text = params.entry.text.trim();
       if (text.length > 0 && text.length < 10000) {
@@ -282,6 +289,7 @@ async function collectResponse(driver, options = {}) {
   };
 
   const consoleHandler = (params) => {
+    if (!collectingLogs) return;
     if (params.type === 'log' || params.type === 'debug') {
       const args = params.args || [];
       for (const arg of args) {
@@ -295,30 +303,28 @@ async function collectResponse(driver, options = {}) {
     }
   };
 
-  let listenersRegistered = false;
-  try {
-    await driver.client.send('Log.enable', {});
-    driver.client.on('Log.entryAdded', logHandler);
-    driver.client.on('Runtime.consoleAPICalled', consoleHandler);
-    listenersRegistered = true;
-    await pause(50);
-  } catch {
-    // Log enable failed
-  }
-
-  const cleanup = () => {
-    if (!listenersRegistered) return;
-    try {
-      driver.client.off('Log.entryAdded', logHandler);
-      driver.client.off('Runtime.consoleAPICalled', consoleHandler);
-      listenersRegistered = false;
-    } catch {
-      // Listener cleanup is best-effort across CDP client implementations.
-    }
+  // Retain the transport and each subscription independently. Optional log
+  // setup may fail after registering one (or even after adding the failing
+  // listener), and later recovery may replace driver.client.
+  const client = driver.client;
+  const subscriptions = [];
+  const subscribe = (event, handler) => {
+    subscriptions.push([event, handler]);
+    client.on(event, handler);
   };
 
   try {
-    while (Date.now() - startTime < driver.config.timeoutMs) {
+    try {
+      await client.send('Log.enable', {});
+      if (shouldStop()) return stoppedResult('');
+      subscribe('Log.entryAdded', logHandler);
+      subscribe('Runtime.consoleAPICalled', consoleHandler);
+      await pause(50);
+    } catch {
+      // Optional log collection must not prevent native response polling.
+    }
+
+    while (now() - startTime < driver.config.timeoutMs) {
       if (shouldStop()) return stoppedResult(lastText);
       const state = await driver._pollResponseState(pollOptions);
       if (shouldStop()) return stoppedResult(lastText);
@@ -334,7 +340,7 @@ async function collectResponse(driver, options = {}) {
           stable: false,
           interrupted: true,
           error: 'Trae task output was interrupted before completion',
-          elapsedMs: Date.now() - startTime
+          elapsedMs: now() - startTime
         };
       }
       if (state.awaitingAssistant) {
@@ -354,11 +360,10 @@ async function collectResponse(driver, options = {}) {
       if (reviewGate?.awaitingReview && !completionLooksStale && hasTaskText && state.taskComplete === true) {
         const gateResolution = await driver.resolveTaskReviewGate(chooseReviewGateAction(state));
         if (gateResolution?.success !== true) {
-          cleanup();
           return addNativeTurnOwnership({
             text: completionCandidate,
             stable: false,
-            elapsedMs: Date.now() - startTime,
+            elapsedMs: now() - startTime,
             timedOut: false,
             needsApproval: false,
             reviewGatePending: true
@@ -371,27 +376,30 @@ async function collectResponse(driver, options = {}) {
       // Once the native turn is verified, release the UI lock promptly for its pending interaction.
       const approvalCheckInterval = driver.config.approvalPollIntervalMs || 3000;
       if (requiresNativeSession || driver._lastApprovalCheckAt === undefined
-        || (Date.now() - driver._lastApprovalCheckAt) >= approvalCheckInterval) {
+        || (now() - driver._lastApprovalCheckAt) >= approvalCheckInterval) {
         const approvalDialog = await driver.checkForApprovalDialog();
         if (shouldStop()) return stoppedResult(lastText);
-        driver._lastApprovalCheckAt = Date.now();
         if (approvalDialog.transient) {
+          // Failure to observe is not approval absence. Retry on the next
+          // regular poll instead of throttling it as a successful check.
+          driver._lastApprovalCheckAt = undefined;
+          await pause(pollInterval);
           continue;
         }
+        driver._lastApprovalCheckAt = now();
         if (approvalDialog.needsApproval) {
-          const approvalDuration = Date.now() - (driver._approvalDialogFirstSeenAt || Date.now());
+          const approvalDuration = now() - (driver._approvalDialogFirstSeenAt || now());
           if (driver._approvalDialogFirstSeenAt === undefined) {
-            driver._approvalDialogFirstSeenAt = Date.now();
+            driver._approvalDialogFirstSeenAt = now();
           }
           const approvalTimeoutMs = driver.config.approvalTimeoutMs || 120000;
           if (approvalDuration >= approvalTimeoutMs) {
             driver._approvalDialogFirstSeenAt = undefined;
             driver._lastApprovalCheckAt = undefined;
-            cleanup();
             return {
               text: currentText || '',
               stable: false,
-              elapsedMs: Date.now() - startTime,
+              elapsedMs: now() - startTime,
               needsApproval: true,
               question: approvalDialog.question,
               dialogType: approvalDialog.dialogType,
@@ -404,11 +412,10 @@ async function collectResponse(driver, options = {}) {
           }
           driver._approvalDialogFirstSeenAt = undefined;
           driver._lastApprovalCheckAt = undefined;
-          cleanup();
           return {
             text: currentText || '',
             stable: false,
-            elapsedMs: Date.now() - startTime,
+            elapsedMs: now() - startTime,
             needsApproval: true,
             question: approvalDialog.question,
             dialogType: approvalDialog.dialogType,
@@ -429,15 +436,13 @@ async function collectResponse(driver, options = {}) {
       if (!completionLooksStale && hasTaskText && state.taskComplete === true) {
         const text = completionCandidate;
         if (!state.nativeFinalReply && driver._isModelErrorResponseText(text)) {
-          cleanup();
-          return { text, stable: false, elapsedMs: Date.now() - startTime, modelError: true, error: 'Trae model request failed' };
+          return { text, stable: false, elapsedMs: now() - startTime, modelError: true, error: 'Trae model request failed' };
         }
         if (text && (state.nativeFinalReply || !driver._isIncompleteResponseText(text))) {
-          cleanup();
           return addNativeTurnOwnership({
             text,
             stable: true,
-            elapsedMs: Date.now() - startTime,
+            elapsedMs: now() - startTime,
             ...(state.traceText ? { traceText: state.traceText } : {})
           }, state);
         }
@@ -481,7 +486,7 @@ async function collectResponse(driver, options = {}) {
 
       if (warmingUp) {
         if (currentText !== initialText) { lastText = currentText; stableCount = 0; }
-        if (Date.now() - startTime >= warmupMs) { warmingUp = false; lastText = currentText; }
+        if (now() - startTime >= warmupMs) { warmingUp = false; lastText = currentText; }
         await pause(pollInterval);
         continue;
       }
@@ -506,7 +511,7 @@ async function collectResponse(driver, options = {}) {
       );
 
       if (isQueued) {
-        if (!inQueueSince) inQueueSince = Date.now();
+        if (!inQueueSince) inQueueSince = now();
         // Wait indefinitely until queue clears - no timeout on queue
         // The point is to persist until the request goes through
         lastText = currentText; await pause(queuePollInterval); continue;
@@ -515,10 +520,9 @@ async function collectResponse(driver, options = {}) {
       inQueueSince = null;
 
       if (isTruncationSignal(currentText)) {
-        if (!truncationSince) truncationSince = Date.now();
-        if (Date.now() - truncationSince > truncationTimeout) {
-          cleanup();
-          return { text: currentText, stable: false, elapsedMs: Date.now() - startTime, truncated: true, timedOut: false };
+        if (!truncationSince) truncationSince = now();
+        if (now() - truncationSince > truncationTimeout) {
+          return { text: currentText, stable: false, elapsedMs: now() - startTime, truncated: true, timedOut: false };
         }
         lastText = currentText; await pause(pollInterval); continue;
       }
@@ -535,12 +539,11 @@ async function collectResponse(driver, options = {}) {
       if (isGrowing) {
         streamingGrowthFrames++;
         if (streamingGrowthFrames >= STREAMING_GROWTH_THRESHOLD && currentText.length >= 50) {
-          cleanup();
           return {
             text: currentText,
             stable: false,
             streaming: true,
-            elapsedMs: Date.now() - startTime
+            elapsedMs: now() - startTime
           };
         }
       } else {
@@ -551,12 +554,10 @@ async function collectResponse(driver, options = {}) {
       if (isStable) {
         stableCount++;
         if (stableCount >= effectiveRequiredStable && driver._isModelErrorResponseText(currentText)) {
-          cleanup();
-          return { text: currentText, stable: false, elapsedMs: Date.now() - startTime, modelError: true, error: 'Trae model request failed' };
+          return { text: currentText, stable: false, elapsedMs: now() - startTime, modelError: true, error: 'Trae model request failed' };
         }
         if (stableCount >= effectiveRequiredStable && !driver._isIncompleteResponseText(currentText)) {
-          cleanup();
-          return { text: currentText, stable: true, elapsedMs: Date.now() - startTime };
+          return { text: currentText, stable: true, elapsedMs: now() - startTime };
         }
       } else {
         stableCount = 0;
@@ -565,16 +566,29 @@ async function collectResponse(driver, options = {}) {
       await pause(pollInterval);
     }
 
+    if (shouldStop()) return stoppedResult(lastText);
     const finalText = lastText || (!requiresNativeSession ? streamingBuffer.join(' ') : '');
     driver._pendingUserTask = '';
-    cleanup();
-    return { text: finalText, stable: false, elapsedMs: Date.now() - startTime, timedOut: true };
+    return { text: finalText, stable: false, elapsedMs: now() - startTime, timedOut: true };
   } catch (err) {
     driver._pendingUserTask = '';
-    cleanup();
     throw err;
   } finally {
-    cleanup();
+    // Even an adapter that permanently refuses removal must not keep a
+    // retired collector accumulating logs or retaining their text.
+    collectingLogs = false;
+    streamingBuffer.length = 0;
+    const detach = ([event, handler]) => {
+      try {
+        client.off(event, handler);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const failed = subscriptions.filter(subscription => !detach(subscription));
+    // Retry each failure once, after every other subscription was attempted.
+    for (const subscription of failed) detach(subscription);
   }
 }
 

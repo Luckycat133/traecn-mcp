@@ -70,23 +70,53 @@ asyncTest('switchMode waits for a newly advertised IDE window to mount', async (
   assert.strictEqual(tabProbes, 1);
 });
 
+test('DOM fixtures use isolated environment snapshots without changing runtime overrides', () => {
+  const { getConfig: runtimeConfig } = require('../driver-config');
+  const key = 'TRAECN_COMPOSER_SELECTORS';
+  const legacy = 'TRAE_COMPOSER_SELECTORS';
+  const previous = { [key]: process.env[key], [legacy]: process.env[legacy] };
+  try {
+    process.env[key] = '.runtime-composer';
+    process.env[legacy] = '.runtime-legacy';
+    assert.deepStrictEqual(runtimeConfig().composerSelectors, ['.runtime-composer']);
+    assert.deepStrictEqual(getConfig().composerSelectors, DEFAULT_COMPOSER_SELECTORS);
+    assert.deepStrictEqual(getConfig({ [key]: '.fixture-composer' }).composerSelectors, ['.fixture-composer']);
+    assert.deepStrictEqual(getConfig({ [legacy]: '.fixture-legacy' }).composerSelectors, ['.fixture-legacy']);
+    assert.strictEqual(process.env[key], '.runtime-composer');
+    assert.strictEqual(process.env[legacy], '.runtime-legacy');
+  } finally {
+    for (const [name, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+});
+
 test('getConfig returns default composer selectors', () => {
-  delete process.env.TRAECN_COMPOSER_SELECTORS;
-  delete process.env.TRAE_COMPOSER_SELECTORS;
   const config = getConfig();
   assert.deepStrictEqual(config.composerSelectors, DEFAULT_COMPOSER_SELECTORS);
 });
 
+test('getConfig default selector arrays do not leak mutations between driver fixtures', () => {
+  const baseline = DEFAULT_COMPOSER_SELECTORS.slice();
+  const selectors = getConfig().composerSelectors;
+  try {
+    selectors.push('.fixture-private-selector');
+    assert.deepStrictEqual(getConfig().composerSelectors, baseline);
+    assert.deepStrictEqual(DEFAULT_COMPOSER_SELECTORS, baseline);
+  } finally {
+    // Keep the fault isolated even when running this regression on the old
+    // shared-array implementation.
+    if (selectors === DEFAULT_COMPOSER_SELECTORS) selectors.splice(0, selectors.length, ...baseline);
+  }
+});
+
 test('getConfig returns default send button selectors', () => {
-  delete process.env.TRAECN_SEND_BUTTON_SELECTORS;
-  delete process.env.TRAE_SEND_BUTTON_SELECTORS;
   const config = getConfig();
   assert.deepStrictEqual(config.sendButtonSelectors, DEFAULT_SEND_BUTTON_SELECTORS);
 });
 
 test('getConfig returns default response selectors', () => {
-  delete process.env.TRAECN_RESPONSE_SELECTORS;
-  delete process.env.TRAE_RESPONSE_SELECTORS;
   const config = getConfig();
   assert.deepStrictEqual(config.responseSelectors, DEFAULT_RESPONSE_SELECTORS);
 });
@@ -287,37 +317,15 @@ asyncTest('getWorkspaceContext accepts an observed root named like the applicati
 });
 
 test('getConfig leaves queueMaxWaitMs unset by default', () => {
-  delete process.env.TRAECN_QUEUE_MAX_WAIT_MS;
-  delete process.env.TRAE_QUEUE_MAX_WAIT_MS;
-  try {
-    const config = getConfig();
-    assert.strictEqual(config.queueMaxWaitMs, null);
-  } finally {
-    delete process.env.TRAECN_QUEUE_MAX_WAIT_MS;
-    delete process.env.TRAE_QUEUE_MAX_WAIT_MS;
-  }
+  assert.strictEqual(getConfig().queueMaxWaitMs, null);
 });
 
 test('getConfig parses explicit queueMaxWaitMs', () => {
-  process.env.TRAECN_QUEUE_MAX_WAIT_MS = '12345';
-  try {
-    const config = getConfig();
-    assert.strictEqual(config.queueMaxWaitMs, 12345);
-  } finally {
-    delete process.env.TRAECN_QUEUE_MAX_WAIT_MS;
-  }
+  assert.strictEqual(getConfig({ TRAECN_QUEUE_MAX_WAIT_MS: '12345' }).queueMaxWaitMs, 12345);
 });
 
 test('getConfig sendTrigger defaults to button', () => {
-  delete process.env.TRAECN_SEND_TRIGGER;
-  delete process.env.TRAE_SEND_TRIGGER;
-  try {
-    const config = getConfig();
-    assert.strictEqual(config.sendTrigger, 'button');
-  } finally {
-    delete process.env.TRAECN_SEND_TRIGGER;
-    delete process.env.TRAE_SEND_TRIGGER;
-  }
+  assert.strictEqual(getConfig().sendTrigger, 'button');
 });
 
 asyncTest('sendMessage verifies debug prompts containing angle brackets and arrows', async () => {
@@ -555,24 +563,13 @@ asyncTest('Settings operations reject a hidden window before changing preference
 });
 
 test('getConfig respects TRAECN_COMPOSER_SELECTORS env var', () => {
-  process.env.TRAECN_COMPOSER_SELECTORS = '.custom-input,textarea';
-  try {
-    const config = getConfig();
-    assert.deepStrictEqual(config.composerSelectors, ['.custom-input', 'textarea']);
-  } finally {
-    delete process.env.TRAECN_COMPOSER_SELECTORS;
-  }
+  const config = getConfig({ TRAECN_COMPOSER_SELECTORS: '.custom-input,textarea', TRAE_COMPOSER_SELECTORS: '.legacy' });
+  assert.deepStrictEqual(config.composerSelectors, ['.custom-input', 'textarea']);
 });
 
 test('getConfig falls back to TRAE_COMPOSER_SELECTORS', () => {
-  delete process.env.TRAECN_COMPOSER_SELECTORS;
-  process.env.TRAE_COMPOSER_SELECTORS = '.trae-input';
-  try {
-    const config = getConfig();
-    assert.deepStrictEqual(config.composerSelectors, ['.trae-input']);
-  } finally {
-    delete process.env.TRAE_COMPOSER_SELECTORS;
-  }
+  const config = getConfig({ TRAE_COMPOSER_SELECTORS: '.trae-input' });
+  assert.deepStrictEqual(config.composerSelectors, ['.trae-input']);
 });
 }
 

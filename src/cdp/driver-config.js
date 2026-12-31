@@ -183,89 +183,90 @@ const DEFAULT_SOLO_INDICATOR_SELECTORS = [
   '.soloaisidebar'
 ];
 
-function getConfig() {
-  const projectPath = getEnvWithFallback('TRAECN_PROJECT_PATH', 'TRAE_PROJECT_PATH', '');
-  const configuredFileRoots = parsePathList(getEnvWithFallback('TRAECN_FILE_ALLOWED_ROOTS', 'TRAE_FILE_ALLOWED_ROOTS', ''));
+function getConfig(env = process.env) {
+  const readEnv = (name, legacy, fallback) => getEnvWithFallback(name, legacy, fallback, env);
+  const projectPath = readEnv('TRAECN_PROJECT_PATH', 'TRAE_PROJECT_PATH', '');
+  const configuredFileRoots = parsePathList(readEnv('TRAECN_FILE_ALLOWED_ROOTS', 'TRAE_FILE_ALLOWED_ROOTS', ''));
   const fileAllowedRoots = configuredFileRoots.length > 0
     ? configuredFileRoots
     : [projectPath, process.cwd()].filter(Boolean);
 
   return {
     composerSelectors: parseSelectors(
-      getEnvWithFallback('TRAECN_COMPOSER_SELECTORS', 'TRAE_COMPOSER_SELECTORS'),
+      readEnv('TRAECN_COMPOSER_SELECTORS', 'TRAE_COMPOSER_SELECTORS'),
       DEFAULT_COMPOSER_SELECTORS
     ),
     sendButtonSelectors: parseSelectors(
-      getEnvWithFallback('TRAECN_SEND_BUTTON_SELECTORS', 'TRAE_SEND_BUTTON_SELECTORS'),
+      readEnv('TRAECN_SEND_BUTTON_SELECTORS', 'TRAE_SEND_BUTTON_SELECTORS'),
       DEFAULT_SEND_BUTTON_SELECTORS
     ),
     responseSelectors: parseSelectors(
-      getEnvWithFallback('TRAECN_RESPONSE_SELECTORS', 'TRAE_RESPONSE_SELECTORS'),
+      readEnv('TRAECN_RESPONSE_SELECTORS', 'TRAE_RESPONSE_SELECTORS'),
       DEFAULT_RESPONSE_SELECTORS
     ),
     activitySelectors: parseSelectors(
-      getEnvWithFallback('TRAECN_ACTIVITY_SELECTORS', 'TRAE_ACTIVITY_SELECTORS'),
+      readEnv('TRAECN_ACTIVITY_SELECTORS', 'TRAE_ACTIVITY_SELECTORS'),
       DEFAULT_ACTIVITY_SELECTORS
     ),
     newChatSelectors: parseSelectors(
-      getEnvWithFallback('TRAECN_NEW_CHAT_SELECTORS', 'TRAE_NEW_CHAT_SELECTORS'),
+      readEnv('TRAECN_NEW_CHAT_SELECTORS', 'TRAE_NEW_CHAT_SELECTORS'),
       DEFAULT_NEW_CHAT_SELECTORS
     ),
     modeTabSelectors: parseSelectors(
-      getEnvWithFallback('TRAECN_MODE_TAB_SELECTORS', 'TRAE_MODE_TAB_SELECTORS'),
+      readEnv('TRAECN_MODE_TAB_SELECTORS', 'TRAE_MODE_TAB_SELECTORS'),
       DEFAULT_MODE_TAB_SELECTORS
     ),
     // ── Dual UI / IDE mode additions ────────────────────────────────────
     ideTaskPanelSelectors: parseSelectors(
-      getEnvWithFallback('TRAECN_IDE_TASK_PANEL_SELECTORS', 'TRAE_IDE_TASK_PANEL_SELECTORS'),
+      readEnv('TRAECN_IDE_TASK_PANEL_SELECTORS', 'TRAE_IDE_TASK_PANEL_SELECTORS'),
       DEFAULT_IDE_TASK_PANEL_SELECTORS
     ),
     ideResponseSelectors: parseSelectors(
-      getEnvWithFallback('TRAECN_IDE_RESPONSE_SELECTORS', 'TRAE_IDE_RESPONSE_SELECTORS'),
+      readEnv('TRAECN_IDE_RESPONSE_SELECTORS', 'TRAE_IDE_RESPONSE_SELECTORS'),
       DEFAULT_IDE_RESPONSE_SELECTORS
     ),
     ideNewChatSelectors: parseSelectors(
-      getEnvWithFallback('TRAECN_IDE_NEW_CHAT_SELECTORS', 'TRAE_IDE_NEW_CHAT_SELECTORS'),
+      readEnv('TRAECN_IDE_NEW_CHAT_SELECTORS', 'TRAE_IDE_NEW_CHAT_SELECTORS'),
       DEFAULT_IDE_NEW_CHAT_SELECTORS
     ),
     ideIndicatorSelectors: parseSelectors(
-      getEnvWithFallback('TRAECN_IDE_INDICATOR_SELECTORS', 'TRAE_IDE_INDICATOR_SELECTORS'),
+      readEnv('TRAECN_IDE_INDICATOR_SELECTORS', 'TRAE_IDE_INDICATOR_SELECTORS'),
       DEFAULT_IDE_INDICATOR_SELECTORS
     ),
     soloIndicatorSelectors: parseSelectors(
-      getEnvWithFallback('TRAECN_SOLO_INDICATOR_SELECTORS', 'TRAE_SOLO_INDICATOR_SELECTORS'),
+      readEnv('TRAECN_SOLO_INDICATOR_SELECTORS', 'TRAE_SOLO_INDICATOR_SELECTORS'),
       DEFAULT_SOLO_INDICATOR_SELECTORS
     ),
-    defaultMode: getEnvWithFallback('TRAECN_DEFAULT_MODE', 'TRAE_DEFAULT_MODE', 'solo'),
+    defaultMode: readEnv('TRAECN_DEFAULT_MODE', 'TRAE_DEFAULT_MODE', 'solo'),
     modeSwitchWaitMs: parsePositiveInt(
-      getEnvWithFallback('TRAECN_MODE_SWITCH_WAIT_MS', 'TRAE_MODE_SWITCH_WAIT_MS', '2000'), 2000
+      readEnv('TRAECN_MODE_SWITCH_WAIT_MS', 'TRAE_MODE_SWITCH_WAIT_MS', '2000'), 2000
     ),
     // ── End dual UI additions ───────────────────────────────────────────
-    sendTrigger: getEnvWithFallback('TRAECN_SEND_TRIGGER', 'TRAE_SEND_TRIGGER', 'button'),
-    pollIntervalMs: parsePositiveInt(getEnvWithFallback('TRAECN_RESPONSE_POLL_INTERVAL_MS', 'TRAE_RESPONSE_POLL_INTERVAL_MS', '350'), 350),
-    idleMs: parsePositiveInt(getEnvWithFallback('TRAECN_RESPONSE_IDLE_MS', 'TRAE_RESPONSE_IDLE_MS', '1200'), 1200),
+    sendTrigger: readEnv('TRAECN_SEND_TRIGGER', 'TRAE_SEND_TRIGGER', 'button'),
+    pollIntervalMs: parsePositiveInt(readEnv('TRAECN_RESPONSE_POLL_INTERVAL_MS', 'TRAE_RESPONSE_POLL_INTERVAL_MS', '350'), 350),
+    idleMs: parsePositiveInt(readEnv('TRAECN_RESPONSE_IDLE_MS', 'TRAE_RESPONSE_IDLE_MS', '1200'), 1200),
     timeoutMs: parsePositiveInt(
-      getEnvWithFallback('TRAECN_RESPONSE_TIMEOUT_MS', 'TRAE_RESPONSE_TIMEOUT_MS', runtimeDefault('TRAECN_RESPONSE_TIMEOUT_MS')),
+      readEnv('TRAECN_RESPONSE_TIMEOUT_MS', 'TRAE_RESPONSE_TIMEOUT_MS', runtimeDefault('TRAECN_RESPONSE_TIMEOUT_MS')),
       Number(runtimeDefault('TRAECN_RESPONSE_TIMEOUT_MS'))
     ),
-    postActionDelayMs: parsePositiveInt(getEnvWithFallback('TRAECN_POST_ACTION_DELAY_MS', 'TRAE_POST_ACTION_DELAY_MS', '350'), 350),
-    sessionPrepareTimeoutMs: parsePositiveInt(getEnvWithFallback('TRAECN_SESSION_PREPARE_TIMEOUT_MS', 'TRAE_SESSION_PREPARE_TIMEOUT_MS', '5000'), 5000),
-    queuePollIntervalMs: parsePositiveInt(getEnvWithFallback('TRAECN_QUEUE_POLL_INTERVAL_MS', 'TRAE_QUEUE_POLL_INTERVAL_MS', '15000'), 15000),
+    postActionDelayMs: parsePositiveInt(readEnv('TRAECN_POST_ACTION_DELAY_MS', 'TRAE_POST_ACTION_DELAY_MS', '350'), 350),
+    sessionPrepareTimeoutMs: parsePositiveInt(readEnv('TRAECN_SESSION_PREPARE_TIMEOUT_MS', 'TRAE_SESSION_PREPARE_TIMEOUT_MS', '5000'), 5000),
+    queuePollIntervalMs: parsePositiveInt(readEnv('TRAECN_QUEUE_POLL_INTERVAL_MS', 'TRAE_QUEUE_POLL_INTERVAL_MS', '15000'), 15000),
     queueWaitTimeoutMs: parsePositiveInt(
-      getEnvWithFallback('TRAECN_QUEUE_WAIT_TIMEOUT_MS', 'TRAE_QUEUE_WAIT_TIMEOUT_MS', runtimeDefault('TRAECN_QUEUE_WAIT_TIMEOUT_MS')),
+      readEnv('TRAECN_QUEUE_WAIT_TIMEOUT_MS', 'TRAE_QUEUE_WAIT_TIMEOUT_MS', runtimeDefault('TRAECN_QUEUE_WAIT_TIMEOUT_MS')),
       Number(runtimeDefault('TRAECN_QUEUE_WAIT_TIMEOUT_MS'))
     ),
     queuePerTaskTimeoutMs: parsePositiveInt(
-      getEnvWithFallback('TRAECN_QUEUE_PER_TASK_TIMEOUT_MS', 'TRAE_QUEUE_PER_TASK_TIMEOUT_MS', runtimeDefault('TRAECN_QUEUE_PER_TASK_TIMEOUT_MS')),
+      readEnv('TRAECN_QUEUE_PER_TASK_TIMEOUT_MS', 'TRAE_QUEUE_PER_TASK_TIMEOUT_MS', runtimeDefault('TRAECN_QUEUE_PER_TASK_TIMEOUT_MS')),
       Number(runtimeDefault('TRAECN_QUEUE_PER_TASK_TIMEOUT_MS'))
     ),
-    queueTimeoutExtensionMs: parsePositiveInt(getEnvWithFallback('TRAECN_QUEUE_TIMEOUT_EXTENSION_MS', 'TRAE_QUEUE_TIMEOUT_EXTENSION_MS', '600000'), 600000),
-    queueMaxWaitMs: parseOptionalPositiveInt(getEnvWithFallback('TRAECN_QUEUE_MAX_WAIT_MS', 'TRAE_QUEUE_MAX_WAIT_MS')),
+    queueTimeoutExtensionMs: parsePositiveInt(readEnv('TRAECN_QUEUE_TIMEOUT_EXTENSION_MS', 'TRAE_QUEUE_TIMEOUT_EXTENSION_MS', '600000'), 600000),
+    queueMaxWaitMs: parseOptionalPositiveInt(readEnv('TRAECN_QUEUE_MAX_WAIT_MS', 'TRAE_QUEUE_MAX_WAIT_MS')),
     fileAllowedRoots,
-    allowUnsafeDiskAccess: getEnvWithFallback('TRAECN_FILE_ALLOW_UNSAFE_DISK_ACCESS', 'TRAE_FILE_ALLOW_UNSAFE_DISK_ACCESS', '0') === '1',
+    allowUnsafeDiskAccess: readEnv('TRAECN_FILE_ALLOW_UNSAFE_DISK_ACCESS', 'TRAE_FILE_ALLOW_UNSAFE_DISK_ACCESS', '0') === '1',
     // Approval / dialog handling
-    approvalTimeoutMs: parsePositiveInt(getEnvWithFallback('TRAECN_APPROVAL_TIMEOUT_MS', 'TRAE_APPROVAL_TIMEOUT_MS', '120000'), 120000),
-    approvalPollIntervalMs: parsePositiveInt(getEnvWithFallback('TRAECN_APPROVAL_POLL_INTERVAL_MS', 'TRAE_APPROVAL_POLL_INTERVAL_MS', '3000'), 3000)
+    approvalTimeoutMs: parsePositiveInt(readEnv('TRAECN_APPROVAL_TIMEOUT_MS', 'TRAE_APPROVAL_TIMEOUT_MS', '120000'), 120000),
+    approvalPollIntervalMs: parsePositiveInt(readEnv('TRAECN_APPROVAL_POLL_INTERVAL_MS', 'TRAE_APPROVAL_POLL_INTERVAL_MS', '3000'), 3000)
   };
 }
 

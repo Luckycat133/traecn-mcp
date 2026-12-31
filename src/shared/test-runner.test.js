@@ -83,11 +83,78 @@ const { test, asyncTest, pendingAsyncTests, summary } = r;
     }
   });
 
+  await asyncTest('serial runner defers both sync and async bodies until earlier cleanup finishes', async () => {
+    const probe = createRunner('serial-order', { serial: true });
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const order = [];
+    probe.asyncTest('first', async () => {
+      order.push('first:start');
+      entered.resolve();
+      try {
+        await release.promise;
+      } finally {
+        order.push('first:cleanup');
+      }
+    });
+    probe.test('second, synchronous', () => { order.push('second'); });
+    probe.asyncTest('third', async () => { order.push('third'); });
+    try {
+      await entered.promise;
+      assert.deepStrictEqual(order, ['first:start'], 'registered tests must not run concurrently');
+      assert.strictEqual(probe.passed, 0);
+    } finally {
+      release.resolve();
+      await probe.pendingAsyncTests();
+    }
+    assert.deepStrictEqual(order, ['first:start', 'first:cleanup', 'second', 'third']);
+    assert.strictEqual(probe.passed, 3);
+    assert.strictEqual(probe.failed, 0);
+  });
+
+  await asyncTest('serial runner records failures then continues, including direct asyncTest awaits', async () => {
+    const probe = createRunner('serial-failures', { serial: true });
+    const log = console.log;
+    const error = console.error;
+    const messages = [];
+    try {
+      console.log = message => messages.push(message);
+      console.error = message => messages.push(message);
+      probe.test('sync throw', () => { throw new Error('expected'); });
+      probe.test('async rejection', async () => { throw new Error('expected'); });
+      await probe.asyncTest('awaited successor', async () => {});
+      await probe.pendingAsyncTests();
+    } finally {
+      console.log = log;
+      console.error = error;
+    }
+    assert.strictEqual(probe.passed, 1);
+    assert.strictEqual(probe.failed, 2);
+    assert.deepStrictEqual(messages.filter(message => /PASS:|FAIL:/.test(message)).map(message => message.trim()), [
+      'FAIL: sync throw: expected', 'FAIL: async rejection: expected', 'PASS: awaited successor'
+    ]);
+  });
+
+  test('serial exit reports queued bodies that never got a chance to start', () => {
+    const source = [
+      `const { createRunner } = require(${JSON.stringify(require.resolve('./test-runner'))});`,
+      "const probe = createRunner('serial-exit', { serial: true });",
+      "probe.asyncTest('blocked body', () => new Promise(() => {}));",
+      "probe.test('queued successor', () => console.log('UNEXPECTED BODY'));"
+    ].join('\n');
+    const result = spawnSync(process.execPath, ['-e', source], { encoding: 'utf8', timeout: 2000 });
+    assert.strictEqual(result.error, undefined);
+    assert.strictEqual(result.status, 1);
+    assert.doesNotMatch(result.stdout, /UNEXPECTED BODY|PASS: queued successor/);
+    assert.match(result.stderr, /serial-exit.*blocked body/);
+    assert.match(result.stderr, /serial-exit.*queued successor/);
+  });
+
   await pendingAsyncTests();
 
   summary();
 
-  assert.strictEqual(r.passed, 6, 'expected 6 passing self-tests');
+  assert.strictEqual(r.passed, 9, 'expected 9 passing self-tests');
   assert.strictEqual(r.failed, 0, 'expected no failing self-tests');
 
   process.exit(0);
