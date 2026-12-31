@@ -525,7 +525,7 @@ class WebSocketHandler {
 
   _buildTaskUpdate(taskId, task) {
     if (!task) return { type: 'taskUpdate', taskId, status: 'not_found', message: 'Task not found in queue' };
-    const { status, ...flags } = taskStatusProjection(task);
+    const { status, ...flags } = taskStatusProjection(task, this.gateway);
     const message = {
       type: 'taskUpdate',
       taskId,

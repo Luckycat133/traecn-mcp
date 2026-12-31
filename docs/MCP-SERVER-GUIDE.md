@@ -116,7 +116,7 @@ key for different meaningful input is rejected before TraeCN is contacted.
 The compatibility delegate aliases and direct Solo submission bind a retry
 key to their exact operation, target and canonical JSON payload. Tracked
 legacy tasks keep the same durable key; synchronous results, direct sends
-before tracked acceptance, session creation and batch groups have a bounded
+before tracked acceptance and session creation have a bounded
 five-minute retry registry in the running gateway. Concurrent
 equivalent requests cannot enter the native operation twice. An advisory
 queue response without a task ID does not mean work was accepted, and a
@@ -126,6 +126,22 @@ cannot guarantee replay after a gateway restart. Prefer managed
 `/api/tasks/submit` for restart-safe ownership. Old task records without a
 verifiable fingerprint expose their original task ID as a conflict instead
 of returning a different request's result.
+The compatibility REST batch endpoint also accepts a stable retry key.
+The full group, including items outside the initial concurrency window, is
+written before acceptance. Each original item has a reserved child identity
+that is committed with the queue record before native work begins. A valid
+primary snapshot restores the same batch and pending items; a backup or
+temporary recovery cannot prove which later items were dispatched and freezes
+that group for inspection instead of resending. Batch cancellation writes the
+group intention before stopping any child, distinguishes a logically cancelled
+task from an unconfirmed native stop, and retains terminal groups for 24 hours.
+Completion callbacks use a durable dispatch checkpoint and stable idempotency
+header; uncertain delivery is not repeated. Older v3 task-store readers can
+still read ordinary task records, but do not downgrade while a durable batch
+is active because old writers do not preserve the batch extension. A damaged
+extension blocks batch recovery/new uncertain keyed acceptance without
+discarding valid ordinary task records.
+
 A retry header on a read, cancellation, approval or an unrelated operation
 cannot substitute a cached submission response for that operation.
 

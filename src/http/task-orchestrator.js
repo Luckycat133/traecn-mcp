@@ -5,6 +5,7 @@ const completionChecksPolicy = require('./completion-checks');
 const { isGenericQueueProbeTask, withoutTaskTrace } = require('../shared/utils');
 const { TraeCNAutomationError } = require('../cdp/errors');
 const { resolveQueueWaitDeadlines } = require('./queue-wait-policy');
+const { batchChildTaskId } = require('./batch-state');
 
 /**
  * Owns construction and durable acceptance of a background task.
@@ -55,7 +56,7 @@ class TaskOrchestrator {
     this.taskStoreUnavailable = taskStoreUnavailable;
   }
 
-  createQueuedTask(body = {}, queueStatus = {}, { deferPersistence = false } = {}) {
+  createQueuedTask(body = {}, queueStatus = {}, { deferPersistence = false, batchOwner = null } = {}) {
     if (this.isGenericQueueProbeTask(body && body.task)) {
       throw TraeCNAutomationError.invalidInput(
         'task',
@@ -87,18 +88,33 @@ class TaskOrchestrator {
       typeof body.projectPath === 'string' && body.projectPath.trim()
         ? body.projectPath.trim()
         : null;
-    const historyTaskId = this.taskHistoryStore.createTask(null, body.task, {
-      metadata: {
-        source: 'delegate_async',
-        projectPath,
-        reviewRequired,
-        autoContinue,
-        followupCount: followupTasks.length,
-        notifyUrl: body.notifyUrl || null,
-        autoApproveDialog,
-        fallbackModels,
-      },
-    });
+    const metadata = {
+      source: 'delegate_async', projectPath, reviewRequired, autoContinue,
+      followupCount: followupTasks.length, notifyUrl: body.notifyUrl || null,
+      autoApproveDialog, fallbackModels,
+      ...(batchOwner ? { batchOwner } : {})
+    };
+    let historyTaskId, existingHistory;
+    if (batchOwner) {
+      // Only the internal batch scheduler supplies this option. A reserved
+      // deterministic ID remains stable even if the process crashes before
+      // this first child mapping can be committed.
+      if (typeof batchOwner.batchId !== 'string' || !batchOwner.batchId ||
+          typeof batchOwner.itemId !== 'string' || !batchOwner.itemId || !deferPersistence) {
+        throw Object.assign(new Error('Invalid batch child ownership'), { code:'INVALID_BATCH_CHILD' });
+      }
+      historyTaskId = batchChildTaskId(batchOwner);
+      if (this.taskQueue.has(historyTaskId)) throw Object.assign(new Error('Batch child identity already exists'), { code:'BATCH_CHILD_IDENTITY_CONFLICT' });
+      existingHistory = this.taskHistoryStore.getTask?.(historyTaskId);
+      if (existingHistory && (existingHistory.metadata?.batchOwner?.batchId !== batchOwner.batchId ||
+          existingHistory.metadata?.batchOwner?.itemId !== batchOwner.itemId ||
+          !['running','queued'].includes(existingHistory.status))) {
+        throw Object.assign(new Error('Batch child history identity could not be verified'), { code:'BATCH_CHILD_IDENTITY_CONFLICT' });
+      }
+      this.taskHistoryStore.ensureTask(historyTaskId, body.task, { status:'queued', metadata });
+    } else {
+      historyTaskId = this.taskHistoryStore.createTask(null, body.task, { metadata });
+    }
 
     const driverConfig = this.getDriverConfig() || {};
     const now = this.now();
@@ -130,6 +146,7 @@ class TaskOrchestrator {
       desiredMode:
         body.desiredMode === 'solo' || body.desiredMode === 'ide' ? body.desiredMode : null,
       newConversation: body.newConversation !== false,
+      ...(batchOwner ? { batchOwner: { ...batchOwner } } : {}),
       status: 'queued',
       createdAt: now,
       deadline,
@@ -162,7 +179,7 @@ class TaskOrchestrator {
       nextTaskId: null,
     };
 
-    this.taskHistoryStore.recordStep(historyTaskId, 'queued', {
+    if (!existingHistory?.steps?.some(step=>step.action==='queued')) this.taskHistoryStore.recordStep(historyTaskId, 'queued', {
       details: {
         queueState: task.queueState,
         queuePosition: queueStatus.queuePosition || queueStatus.position || null,

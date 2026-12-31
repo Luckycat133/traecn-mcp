@@ -300,7 +300,7 @@ const COMMAND_DEFINITIONS = Object.freeze([
     command: COMMANDS.BATCH_SUBMIT,
     summary: '提交批量任务',
     required: ['tasks'],
-    optional: ['strategy', 'maxConcurrency', 'onComplete']
+    optional: ['strategy', 'maxConcurrency', 'onComplete', 'idempotencyKey']
   },
   {
     command: COMMANDS.BATCH_STATUS,

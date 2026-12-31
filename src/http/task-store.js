@@ -8,6 +8,7 @@ const { SnapshotStore } = require('../shared/snapshot-store');
 const { getEnvWithFallback, isGenericQueueProbeTask, parsePositiveInt } = require('../shared/utils');
 const { runtimeDefault } = require('../config/runtime-schema');
 const { isTerminalGatewayTaskStatus } = require('./queue-wait-policy');
+const { encodeBatchState, decodeBatchState, BATCH_RETENTION_MS } = require('./batch-state');
 
 const TASK_STORE_SCHEMA_VERSION = 3;
 const CHECKSUM_ALGORITHM = 'sha256';
@@ -42,7 +43,8 @@ class TaskStore extends SnapshotStore {
     isTerminalStatus = () => false,
     onWritePhase = null,
     terminalReplayTtlMs = DEFAULT_TERMINAL_REPLAY_TTL_MS,
-    now = () => Date.now()
+    now = () => Date.now(),
+    batchTasks = null
   } = {}) {
     super({ label: 'TaskStore', logger, onWritePhase, trackPrimaryRevision: true });
     this.persistencePath = resolveTaskStorePath(persistencePath || '');
@@ -52,6 +54,10 @@ class TaskStore extends SnapshotStore {
     this.terminalReplayTtlMs = parsePositiveInt(terminalReplayTtlMs, DEFAULT_TERMINAL_REPLAY_TTL_MS);
     this.now = typeof now === 'function' ? now : () => Date.now();
     this.terminalReplays = new Map();
+    this.batchTasks = batchTasks instanceof Map ? batchTasks : new Map();
+    this.batchRecoveryRequired = false;
+    this.lastBatchRecoveryError = null;
+    this._unverifiedBatchState = null;
     this.taskStoreWritable = null;
     this.lastSuccessfulPersistAt = null;
     this.lastPersistError = null;
@@ -201,7 +207,9 @@ class TaskStore extends SnapshotStore {
       lastSuccessfulPersistAt: this.lastSuccessfulPersistAt,
       lastPersistError: this.lastPersistError ? { ...this.lastPersistError } : null,
       recoveryRequired: this._restoreBlocked,
-      durabilityDegraded: this._restoreBlocked || this.taskStoreWritable === false || this.lastPersistError !== null,
+      durabilityDegraded: this._restoreBlocked || this.batchRecoveryRequired || this.taskStoreWritable === false || this.lastPersistError !== null,
+      batchRecoveryRequired: this.batchRecoveryRequired,
+      lastBatchRecoveryError: this.lastBatchRecoveryError ? { ...this.lastBatchRecoveryError } : null,
       lastLoadError: this.lastLoadError ? { ...this.lastLoadError } : null,
       lastRecovery: this.lastRecovery ? { ...this.lastRecovery } : null,
       terminalReplayCount: this.terminalReplays.size,
@@ -252,6 +260,10 @@ class TaskStore extends SnapshotStore {
       if (!present && !this._hasQuarantinedSnapshots(primaryPath)) {
         this._restoreBlocked = false;
         this._expectedPrimaryRevision = null;
+        this.batchTasks.clear();
+        this.batchRecoveryRequired = false;
+        this.lastBatchRecoveryError = null;
+        this._unverifiedBatchState = null;
         return null;
       }
       // Recovery can remove temporary files or quarantine a snapshot. Claim
@@ -279,6 +291,23 @@ class TaskStore extends SnapshotStore {
     const primary = this._loadCandidate(primaryPath, 'primary');
     if (primary) {
       this._restoreBlocked = false;
+      if (!this.batchRecoveryRequired && !Array.from(this.batchTasks.values()).some(batch=>batch.durable)) {
+        // An older writer can read the v3 core but does not know the batch
+        // extension. If its immediately preceding backup still proves a
+        // retained group existed, preserve that evidence and do not replay
+        // a stale set of pending items or silently accept its key again.
+        const previous = this._readCandidate(backupPath);
+        if (previous.ok && previous.document.batchState) {
+          const decoded = decodeBatchState(previous.document.batchState, previous.document.checksum?.digest,
+            previous.document.tasks, previous.document.terminalReplays || []);
+          if (decoded.ok && decoded.groups.some(group=>group.status==='running' ||
+              !Number.isFinite(group.completedAt) || this.now()-group.completedAt < BATCH_RETENTION_MS)) {
+            this.batchRecoveryRequired = true;
+            this.lastBatchRecoveryError = { code:'BATCH_EXTENSION_MISSING', at:new Date().toISOString() };
+            this._unverifiedBatchState = structuredClone(previous.document.batchState);
+          }
+        }
+      }
       this._removeIfExists(tempPath);
       this._removeIfExists(`${backupPath}.tmp`);
       return primary;
@@ -316,17 +345,52 @@ class TaskStore extends SnapshotStore {
     if (candidate.code === 'ENOENT') return null;
     if (candidate.ok) {
       this._replaceTerminalReplays(candidate.document.terminalReplays || []);
+      const batchChanged = this._loadBatchState(candidate.document, source);
       return {
         tasks: candidate.document.tasks,
         terminalReplays: candidate.document.terminalReplays || [],
         source,
         legacy: candidate.legacy,
-        needsRewrite: candidate.legacy
+        needsRewrite: candidate.legacy || batchChanged
       };
     }
     this.lastLoadError = { source, code: candidate.code || 'INVALID_SNAPSHOT', message: 'Active task queue snapshot could not be validated', at: new Date().toISOString() };
     if (!candidate.unreadable) this._quarantine(filePath, candidate.error);
     return null;
+  }
+
+  _loadBatchState(document, source) {
+    const extension = decodeBatchState(document.batchState, document.checksum?.digest,
+      document.tasks, document.terminalReplays || []);
+    for (const [id,batch] of this.batchTasks) if (batch.durable === true) this.batchTasks.delete(id);
+    this.batchRecoveryRequired = !extension.ok;
+    this.lastBatchRecoveryError = extension.ok ? null : { code: extension.reason, at: new Date().toISOString() };
+    this._unverifiedBatchState = extension.ok ? null : structuredClone(document.batchState || {
+      schemaVersion: 1, recoveryRequired: true, reason: extension.reason
+    });
+    if (!extension.ok) {
+      this.logger.warn('[TaskStore] Batch extension needs recovery; ordinary task records remain readable.');
+      return false;
+    }
+    let changed = false;
+    for (const batch of extension.groups) {
+      if (source !== 'primary' && batch.status === 'running') {
+        // A backup or temporary snapshot cannot prove that a formerly
+        // pending item was never dispatched by the lost primary.
+        batch.recoveryRequired = true;
+        batch.recoveryReason = 'BATCH_SNAPSHOT_RECOVERY_UNCERTAIN';
+        changed = true;
+      }
+      if (batch.notificationState === 'dispatching' ||
+          (source !== 'primary' && batch.status === 'completed' && batch.onComplete && batch.notificationState === 'pending')) {
+        batch.notificationState = 'uncertain';
+        batch.notificationError = 'Completion callback outcome could not be confirmed after restart.';
+        changed = true;
+      }
+      if (batch.cancellationRequested && batch.status === 'running') batch.recoveredCancellationIntent = true;
+      this.batchTasks.set(batch.batchId, batch);
+    }
+    return changed;
   }
 
   _createDocument(tasks) {
@@ -336,13 +400,14 @@ class TaskStore extends SnapshotStore {
       tasks,
       terminalReplays: Array.from(this.terminalReplays.values())
     };
-    return {
-      ...payload,
-      checksum: {
-        algorithm: CHECKSUM_ALGORITHM,
-        digest: this._checksum(payload)
-      }
-    };
+    const checksum = { algorithm: CHECKSUM_ALGORITHM, digest: this._checksum(payload) };
+    // Keep the existing v3 core checksum exactly readable by earlier
+    // versions. The separately checksummed extension is bound to this
+    // queue digest; a damaged extension is retained rather than erased.
+    const batchState = this.batchRecoveryRequired
+      ? this._unverifiedBatchState
+      : encodeBatchState(this.batchTasks, checksum.digest, tasks, payload.terminalReplays);
+    return { ...payload, checksum, ...(batchState ? { batchState } : {}) };
   }
 
   _readCandidate(filePath) {

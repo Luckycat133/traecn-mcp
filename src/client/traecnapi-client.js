@@ -311,7 +311,7 @@ class TraeCNApiClient {
       const data = response.data || {};
       const status = response.status === 404 ? 'not_found' : (data.status || 'unknown');
       const persistencePending = Boolean(data.statePersistencePending || data.cancelPersistencePending ||
-        data.acceptancePersistencePending || data.submissionPending || data.interactionResolutionPending);
+        data.acceptancePersistencePending || data.submissionPending || data.interactionResolutionPending || data.batchControlPending);
       const elapsedMs = Date.now() - startedAt;
       lastSnapshot = data;
       lastStatus = status;
@@ -525,7 +525,7 @@ class TraeCNApiClient {
     if (options.strategy) body.strategy = options.strategy;
     if (options.maxConcurrency !== undefined) body.maxConcurrency = options.maxConcurrency;
     if (options.onComplete) body.onComplete = options.onComplete;
-    return this._request('POST', '/api/tasks/batch', body);
+    return this._request('POST', '/api/tasks/batch', body, { idempotencyKey:options.idempotencyKey });
   }
 
   async getBatchStatus(batchId) {

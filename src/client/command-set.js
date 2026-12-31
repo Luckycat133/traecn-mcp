@@ -360,7 +360,8 @@ async function executeCommand(client, command, params = {}) {
       return client.submitBatch(params.tasks, {
         strategy: params.strategy,
         maxConcurrency: params.maxConcurrency,
-        onComplete: params.onComplete
+        onComplete: params.onComplete,
+        ...(params.idempotencyKey !== undefined ? { idempotencyKey:params.idempotencyKey } : {})
       });
     case COMMANDS.BATCH_STATUS:
       requireParam(params, 'batchId');

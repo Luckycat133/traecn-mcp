@@ -270,8 +270,14 @@ async function commitBackgroundTaskState(ctx, taskId, task, status, payload = {}
   if (ctx.wsHandler) {
     ctx.wsHandler.notifyTaskStatusChange(taskId, task);
   }
+  // Carry a confirmed terminal child projection in the same snapshot that
+  // removes its active queue record. Scheduling the next item is a separate
+  // step, and must not get ahead of this batch checkpoint.
+  const affectedBatches = ctx._syncBatchTasksForGatewayTask?.(taskId, { deferScheduling:true });
   ctx._persistActiveQueue();
-  ctx._syncBatchTasksForGatewayTask(taskId);
+  if (Array.isArray(affectedBatches)) {
+    for (const batchId of affectedBatches) ctx._checkBatchCompletion?.(batchId);
+  }
   return true;
 }
 

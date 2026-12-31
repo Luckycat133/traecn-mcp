@@ -2,16 +2,17 @@
 
 const crypto = require('crypto');
 const { parseBody } = require('../request-gate');
-const { markIdempotencyEffect } = require('../response-idempotency');
+const { readIdempotencyKey } = require('../response-idempotency');
 const { isGenericQueueProbeTask, withoutTaskTrace } = require('../../shared/utils');
 const { rejectBadRequest } = require('./helpers');
 
-const MAX_BATCH_TASKS = 100;
-const MAX_TASK_TEXT_LENGTH = 100000;
+const { MAX_BATCH_TASKS, MAX_TASK_TEXT_LENGTH, MAX_BATCH_GROUPS, FLAGS, normalizeCallback,
+  batchFingerprint, findBatchByKey, batchResponse, pruneBatches, projectCounts,
+  batchStoreBlocked, persistBatchState, batchStoreError } = require('../batch-state');
 
 /**
- * REST batch compatibility handlers. Groups retain their original in-memory
- * identities; dispatched items use the gateway's durable task lifecycle.
+ * REST batch compatibility handlers. Group acceptance and each canonical
+ * child identity share the existing durable task-store snapshot.
  */
 
 const ROUTES = [
@@ -19,7 +20,7 @@ const ROUTES = [
       "method": "POST",
       "path": "/api/tasks/batch",
       "handler": "_handleBatchSubmit",
-      "idempotency": "legacy-response",
+      "idempotency": "durable-batch",
       "requiresAuth": true,
       "requiresRateLimit": true,
       "requiresBody": true
@@ -48,6 +49,13 @@ const ROUTES = [
     }
   ];
 
+async function wakeAcceptedBatch(ctx,batchId) {
+  try { await ctx._startBatchExecution(batchId); }
+  catch (error) { console.warn('[Batch] Durable group scheduling deferred:',error?.code || error?.name); }
+  try { ctx._ensureBackgroundPolling?.(); }
+  catch (error) { console.warn('[Batch] Durable group polling deferred:',error?.code || error?.name); }
+}
+
 async function handleBatchSubmit(req, res, ctx) {
   const body = await parseBody(req);
   if (!body || typeof body !== 'object' || !Array.isArray(body.tasks) || body.tasks.length === 0) {
@@ -58,7 +66,7 @@ async function handleBatchSubmit(req, res, ctx) {
   }
   for (let idx = 0; idx < body.tasks.length; idx++) {
     const item = body.tasks[idx];
-    if (!item || typeof item !== 'object' || !item.task || typeof item.task !== 'string') {
+    if (!item || typeof item !== 'object' || typeof item.task !== 'string' || !item.task.trim()) {
       return ctx._json(req, res, { error: 'Each task must have a task string' }, 400);
     }
     if (item.task.length > MAX_TASK_TEXT_LENGTH) {
@@ -70,6 +78,9 @@ async function handleBatchSubmit(req, res, ctx) {
         message: 'Batch contains a queue probe prompt. Use /api/queue-status, /api/preflight, or wait_task for local waiting.',
         offendingIndex: idx
       }, 400);
+    }
+    if (item.projectPath != null && (typeof item.projectPath !== 'string' || !item.projectPath.trim() || item.projectPath.length > 4096)) {
+      return ctx._json(req, res, { error: 'projectPath must be a non-empty string of at most 4096 characters', offendingIndex: idx }, 400);
     }
     if (item.priority !== undefined && (typeof item.priority !== 'number' || !Number.isFinite(item.priority))) {
       return ctx._json(req, res, { error: 'priority must be a finite number', offendingIndex: idx }, 400);
@@ -86,66 +97,96 @@ async function handleBatchSubmit(req, res, ctx) {
     return ctx._json(req, res, { error: 'maxConcurrency must be a finite integer' }, 400);
   }
   const maxConcurrency = Math.min(Math.max(body.maxConcurrency ?? 5, 1), 20);
-  const onComplete = body.onComplete || null;
+  let onComplete;
+  try { onComplete = normalizeCallback(body.onComplete); }
+  catch (error) { return ctx._json(req, res, { error: error.message }, 400); }
+  if (ctx._shutdownInProgress) throw ctx._shutdownError();
+  if (batchStoreBlocked(ctx)) throw batchStoreError(ctx, 'Batch snapshot recovery is required before accepting work.');
+  pruneBatches(ctx.batchTasks);
+
+  const idempotencyKey = readIdempotencyKey(req);
+  const fingerprint = batchFingerprint({ tasks: body.tasks.map(item => ({
+    task: item.task, priority: item.priority, projectPath: item.projectPath?.trim() || null
+  })), strategy, maxConcurrency, onComplete });
+  const existing = findBatchByKey(ctx.batchTasks, idempotencyKey);
+  if (existing) {
+    if (existing.conflict || existing.fingerprint !== fingerprint) {
+      return ctx._json(req, res, { error: 'Idempotency-Key belongs to a different batch', code: 'IDEMPOTENCY_KEY_CONFLICT', batchId: existing.batchId }, 409);
+    }
+    if (existing.acceptancePersistencePending) {
+      delete existing.acceptancePersistencePending;
+      if (!persistBatchState(ctx)) {
+        existing.acceptancePersistencePending = true;
+        throw batchStoreError(ctx, 'Original batch acceptance awaits storage confirmation.', existing.batchId);
+      }
+      await wakeAcceptedBatch(ctx,existing.batchId);
+    }
+    return ctx._json(req, res, batchResponse(existing), 202);
+  }
+  if (idempotencyKey && typeof ctx._resolveTaskIdempotency === 'function') {
+    const owned = ctx._resolveTaskIdempotency(idempotencyKey);
+    if (owned) return ctx._json(req, res, {
+      error: 'Idempotency-Key belongs to an existing operation', code: 'IDEMPOTENCY_KEY_CONFLICT',
+      ...(owned.data?.taskId ? { taskId: owned.data.taskId } : {})
+    }, 409);
+  }
+  if (ctx.batchTasks.size >= MAX_BATCH_GROUPS) {
+    return ctx._json(req, res, { error: 'Batch capacity reached; no work was accepted', code: 'BATCH_CAPACITY' }, 503);
+  }
 
   const batchId = `batch_${crypto.randomUUID()}`;
   const tasks = body.tasks.map((item, index) => ({
-    taskId: `${batchId}_${index}`,
-    task: item.task,
-    priority: item.priority ?? 5,
-    status: 'pending',
-    result: null,
-    error: null
+    taskId: `${batchId}_${index}`, task: item.task, projectPath: item.projectPath?.trim() || null,
+    priority: item.priority ?? 5, status: 'pending', result: null, error: null
   }));
+  if (strategy === 'priority') tasks.sort((a, b) => b.priority - a.priority);
+  const batch = projectCounts({
+    batchId, tasks, strategy, maxConcurrency, onComplete, durable: true,
+    idempotencyKey, fingerprint, status: 'running', createdAt: Date.now(),
+    ...(onComplete ? { notificationState: 'waiting' } : {})
+  });
 
-  if (strategy === 'priority') {
-    tasks.sort((a, b) => b.priority - a.priority);
-  }
-
-  const batch = {
-    batchId,
-    tasks,
-    strategy,
-    maxConcurrency,
-    onComplete,
-    status: 'running',
-    createdAt: Date.now(),
-    completedCount: 0,
-    failedCount: 0,
-    cancelledCount: 0,
-    totalCount: tasks.length,
-    results: []
-  };
-
-  markIdempotencyEffect(req);
+  // No child may be allocated until the complete group (including work
+  // outside the first concurrency window) survives an atomic snapshot.
   ctx.batchTasks.set(batchId, batch);
-  ctx._startBatchExecution(batchId);
-
-  return ctx._json(req, res, {
-    batchId,
-    status: 'running',
-    totalTasks: tasks.length,
-    strategy,
-    maxConcurrency,
-    message: `Batch submitted with ${tasks.length} tasks using ${strategy} strategy`
-  }, 202);
+  if (!persistBatchState(ctx)) {
+    if (ctx.taskQueueService?.getPersistenceHealth?.()?.lastPersistError?.snapshotCommitted) {
+      batch.acceptancePersistencePending = true;
+      ctx._ensureBackgroundPolling?.();
+      throw batchStoreError(ctx, 'Batch acceptance awaits storage confirmation; retry the same Idempotency-Key.', batchId);
+    }
+    ctx.batchTasks.delete(batchId);
+    throw batchStoreError(ctx, 'Batch could not be persisted; no child was dispatched.');
+  }
+  await wakeAcceptedBatch(ctx,batchId);
+  return ctx._json(req, res, batchResponse(batch), 202);
 }
+
 function handleBatchStatus(req, res, ctx, batchId) {
   const batch = ctx.batchTasks.get(batchId);
   if (!batch) {
+    if (batchStoreBlocked(ctx)) throw batchStoreError(ctx, 'Batch snapshot recovery is required before resolving this ID.');
     return ctx._json(req, res, { error: 'Batch not found' }, 404);
   }
   if (typeof ctx._refreshBatchState === 'function') ctx._refreshBatchState(batch);
 
   const response = {
     batchId: batch.batchId,
-    status: batch.status,
+    status: batch.terminalPersistencePending ? 'running' : batch.status,
+    ...(batch.acceptancePersistencePending ? { acceptancePersistencePending:true } : {}),
+    ...(batch.cancellationRequested ? { cancellationRequested:true } : {}),
+    ...(batch.cancellationPersistencePending ? { cancellationPersistencePending:true } : {}),
+    ...(batch.terminalPersistencePending || batch.projectionPersistencePending ? { statePersistencePending:true } : {}),
+    ...(batch.recoveryRequired ? { recoveryRequired:true, recoveryReason:batch.recoveryReason || null } : {}),
+    ...(batch.notificationState ? { notificationState:batch.notificationState } : {}),
+    ...(batch.notificationError ? { notificationError:batch.notificationError } : {}),
     strategy: batch.strategy,
     maxConcurrency: batch.maxConcurrency,
     totalCount: batch.totalCount,
     completedCount: batch.completedCount,
     failedCount: batch.failedCount,
     cancelledCount: batch.cancelledCount,
+    unconfirmedStopCount: batch.unconfirmedStopCount || 0,
     pendingCount: batch.tasks.filter(t => t.status === 'pending').length,
     executingCount: batch.tasks.filter(t => ['executing', 'approval_required', 'awaiting_review'].includes(t.status)).length,
     createdAt: batch.createdAt,
@@ -156,10 +197,9 @@ function handleBatchStatus(req, res, ctx, batchId) {
       status: t.status,
       result: withoutTaskTrace(t.result),
       error: t.error,
+      ...(t.stopResult ? { stopResult:t.stopResult } : {}),
       ...(t.interactionRequestId ? { interactionRequestId: t.interactionRequestId } : {}),
-      ...(t.statePersistencePending ? { statePersistencePending: true } : {}),
-      ...(t.cancelPersistencePending ? { cancelPersistencePending: true } : {}),
-      ...(t.interactionResolutionPending ? { interactionResolutionPending: true } : {})
+      ...Object.fromEntries(FLAGS.filter(flag=>t[flag]).map(flag=>[flag,true]))
     }))
   };
 
@@ -168,56 +208,26 @@ function handleBatchStatus(req, res, ctx, batchId) {
 async function handleBatchCancel(req, res, ctx, batchId) {
   const batch = ctx.batchTasks.get(batchId);
   if (!batch) {
+    if (batchStoreBlocked(ctx)) throw batchStoreError(ctx, 'Batch snapshot recovery is required before resolving this ID.');
     return ctx._json(req, res, { error: 'Batch not found' }, 404);
   }
-
-  if (batch.status === 'completed' || batch.status === 'cancelled') {
-    return ctx._json(req, res, {
-      error: 'Batch is already ' + batch.status,
-      status: batch.status
-    }, 400);
+  if (batch.status === 'completed' && !batch.terminalPersistencePending) {
+    return ctx._json(req, res, { error: 'Batch is already completed', status: 'completed' }, 400);
   }
-
-  // Freeze group scheduling while its existing durable tasks are cancelled.
-  // A storage failure leaves the same group and IDs available for retry.
-  batch._cancelling = true;
+  if (batch.recoveryRequired) {
+    return ctx._json(req, res, { error: 'Batch recovery requires inspection of the original child identities; no unknown child was cancelled.', code: 'BATCH_RECOVERY_REQUIRED' }, 409);
+  }
   if (!batch._cancelPromise) {
-    batch._cancelPromise = (async () => {
-      for (const item of batch.tasks) {
-        if (!item.gatewayTaskId) {
-          if (item.status === 'pending' || item.status === 'executing') item.status = 'cancelled';
-          continue;
-        }
-        const owned = ctx.taskQueue.get(item.gatewayTaskId);
-        if (!owned) continue; // Confirmed terminals remain readable in history.
-        if (owned.statePersistencePending && ctx._isTerminalTaskStatus(owned.status) && owned.status !== 'cancelled') {
-          await ctx._finalizeBackgroundTask(owned.taskId, owned, owned.statePersistencePending.status);
-          continue;
-        }
-        if (ctx._isTerminalTaskStatus(owned.status) && !owned.cancelPersistencePending && !owned.statePersistencePending) continue;
-        if (owned.cancelPersistencePending?.previousStatus === 'executing' && owned.submittedToTrae === true
-          && !Object.prototype.hasOwnProperty.call(owned, 'stopResult') && !ctx.driver) await ctx._ensureConnection();
-        await ctx._finalizeBackgroundTask(owned.taskId, owned, 'cancelled', {
-          error: null, cancelRequested: true, cancelledAt: Date.now()
-        });
-        ctx.taskLocks.delete(owned.taskId);
-      }
-      if (typeof ctx._refreshBatchState === 'function') ctx._refreshBatchState(batch);
-      batch.status = 'cancelled';
-      batch._cancelled = true;
-      ctx.batchTasks.delete(batchId);
-    })();
+    const executor = ctx.taskQueueService?.batchExecutor;
+    if (!executor) throw batchStoreError(ctx, 'Batch cancellation service is unavailable.');
+    batch._cancelPromise = executor.cancelBatch(ctx, batch);
   }
-  try {
-    await batch._cancelPromise;
-  } finally {
-    delete batch._cancelPromise;
-  }
-
-  ctx._json(req, res, {
-    batchId,
-    status: 'cancelled',
+  const claim = batch._cancelPromise;
+  try { await claim; }
+  finally { if (batch._cancelPromise === claim) delete batch._cancelPromise; }
+  return ctx._json(req, res, { batchId, status: 'cancelled',
     ...(Number.isFinite(batch.cancelledCount) ? { cancelledCount: batch.cancelledCount } : {}),
+    unconfirmedStopCount:batch.unconfirmedStopCount || 0,
     message: 'Batch cancelled'
   });
 }

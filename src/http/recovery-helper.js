@@ -151,6 +151,7 @@ class RecoveryHelper {
         submittedToTrae: task.submittedToTrae === true,
         submissionPending: task.submissionPending === true,
         interactionResolutionPending: Boolean(task.interactionResolutionPending),
+        ...(task.batchOwner ? { batchOwner: { ...task.batchOwner } } : {}),
         submittedAt: task.submittedAt || null,
         soloChat: task.soloChat || null,
         ...(typeof task.nextTaskId === 'string' && task.nextTaskId.trim() ? { nextTaskId: task.nextTaskId } : {}),

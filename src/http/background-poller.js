@@ -7,6 +7,7 @@
 const { isGenericQueueProbeTask } = require('../shared/utils');
 const { safeErrorMessage } = require('./error-mapping');
 const { reconcilePendingInteraction } = require('./interaction-checkpoint');
+const { batchExecutionBlocked } = require('./batch-state');
 const { isInactiveBackgroundTask, hardQueueDeadlineExpired, hasStableSubmissionBinding, hasUncertainSubmission } = require('./task-lifecycle-guards');
 
 const DEFAULT_BACKGROUND_POLL_INTERVAL_MS = 15000;
@@ -346,6 +347,8 @@ function ensureBackgroundPolling(ctx) {
     const stopped = () => ctx._shutdownInProgress || ctx._pollBackgroundOnce !== poll;
 
     try {
+      if (ctx.batchTasks?.size) await ctx.taskQueueService?.batchExecutor?.sweep?.(ctx);
+      if (stopped()) return;
       const now = Date.now();
       for (const [taskId, task] of ctx.taskQueue) {
         if (stopped()) break;
@@ -444,7 +447,7 @@ function ensureBackgroundPolling(ctx) {
           }
           continue;
         }
-        if (!ctx._workflowDependencyConfirmed(task)) continue;
+        if (batchExecutionBlocked(ctx, task) || !ctx._workflowDependencyConfirmed(task)) continue;
 
         if (isGenericQueueProbeTask(task && task.task)) {
           if (!ctx.taskQueueService.tryAcquire(taskId)) continue;

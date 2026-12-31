@@ -102,7 +102,7 @@ function gatewayToolResult(snapshot = {}) {
 }
 
 function hasPendingTaskPersistence(snapshot) {
-  return Boolean(snapshot?.statePersistencePending || snapshot?.cancelPersistencePending || snapshot?.acceptancePersistencePending || snapshot?.submissionPending || snapshot?.interactionResolutionPending);
+  return Boolean(snapshot?.statePersistencePending || snapshot?.cancelPersistencePending || snapshot?.acceptancePersistencePending || snapshot?.submissionPending || snapshot?.interactionResolutionPending || snapshot?.batchControlPending);
 }
 
 function taskInputDescriptor(snapshot = {}) {

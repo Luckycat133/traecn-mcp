@@ -36,6 +36,7 @@ class TaskQueueService {
     onWritePhase = null,
     terminalReplayTtlMs,
     now,
+    batchTasks = null,
   } = {}) {
     this.logger = logger;
     this.closed = false;
@@ -52,6 +53,7 @@ class TaskQueueService {
       onWritePhase,
       terminalReplayTtlMs,
       now,
+      batchTasks,
     });
     this.recoveryHelper = new RecoveryHelper({
       logger,

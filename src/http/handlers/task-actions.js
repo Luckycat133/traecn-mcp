@@ -1,6 +1,8 @@
 'use strict';
 
 const { parseBody } = require('../request-gate');
+const { batchExecutionBlocked } = require('../batch-state');
+const { taskStatusProjection } = require('../task-state-projection');
 const { hasDriverCapability } = require('./helpers');
 const { resolveInteractionBody } = require('./unified-agent');
 const checkpoints = require('../interaction-checkpoint');
@@ -92,7 +94,7 @@ async function handleTaskInteraction(req, res, ctx, taskId) {
   const resolve = async () => {
     const task = ctx.taskQueue.get(taskId);
     if (!task) return ctx._json(req, res, { error: 'Task not found' }, 404);
-    if (task.status !== 'approval_required' || checkpoints.blockedTask(task)) {
+    if (task.status !== 'approval_required' || checkpoints.blockedTask(task) || batchExecutionBlocked(ctx,task)) {
       return ctx._json(req, res, {
         error: 'task_interaction_conflict',
         message: 'The task is no longer awaiting this interaction.',
@@ -166,6 +168,13 @@ async function handleTaskStatus(req, res, ctx, taskId) {
         && !historyTask.statePersistencePending && !historyTask.cancelPersistencePending));
     }
     return ctx._json(req, res, { error: 'Task not found' }, 404);
+  }
+
+  if (batchExecutionBlocked(ctx,task)) {
+    return ctx._json(req,res,{
+      taskId, ...taskStatusProjection(task,ctx), result:null, createdAt:task.createdAt,
+      elapsed:Date.now()-task.createdAt, message:'批次取消或恢复待确认，请勿重复处理交互。'
+    });
   }
 
   if (task.interactionResolutionPending && !task.statePersistencePending && !task.cancelPersistencePending) {
@@ -346,7 +355,7 @@ async function handleTaskReview(req, res, ctx, taskId) {
   }
   const currentId = checkpoints.exactText(task.reviewInteractionRequestId || task.interactionRequestId);
   if (ctx.taskQueue.get(taskId) !== task || ctx._shutdownInProgress || task.cancelRequested ||
-      task.cancelPersistencePending || task.interactionResolutionPending ||
+      task.cancelPersistencePending || task.interactionResolutionPending || batchExecutionBlocked(ctx,task) ||
       (!task.statePersistencePending && task.status !== 'awaiting_review') ||
       (task.statePersistencePending && task.statePersistencePending.previousStatus !== 'awaiting_review') ||
       currentId !== originalId || (Object.hasOwn(body, 'interactionRequestId') && checkpoints.exactText(body.interactionRequestId) !== currentId) ||

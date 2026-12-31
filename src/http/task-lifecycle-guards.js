@@ -1,6 +1,7 @@
 'use strict';
 
 const { isTerminalGatewayTaskStatus } = require('./queue-wait-policy');
+const { batchExecutionBlocked } = require('./batch-state');
 
 /**
  * A delayed background operation must not mutate native or durable state once
@@ -9,7 +10,7 @@ const { isTerminalGatewayTaskStatus } = require('./queue-wait-policy');
  */
 function isInactiveBackgroundTask(ctx, task) {
   return !task ||
-    Boolean(ctx._shutdownInProgress) ||
+    Boolean(ctx._shutdownInProgress) || batchExecutionBlocked(ctx, task) ||
     Boolean(task.acceptancePersistencePending || task.cancelRequested || task.cancelPersistencePending || task.statePersistencePending || task.interactionResolutionPending) ||
     (typeof ctx._isTerminalTaskStatus === 'function'
       ? ctx._isTerminalTaskStatus(task.status)

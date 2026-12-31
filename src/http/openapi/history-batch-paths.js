@@ -74,10 +74,10 @@ function buildHistoryAndBatchPaths() {
       post: {
         summary: 'Submit a batch of tasks',
         description:
-          'Schedules existing gateway-managed tasks using the batch strategy. Batch groups remain in memory; created gatewayTaskId identities use the normal durable task lifecycle. Every item starts a new conversation when dispatched. Parallel and priority strategies cap outstanding tasks while all UI actions use the shared gateway lock.',
+          'Schedules existing gateway-managed tasks using the batch strategy. The full group and pending items are durably accepted before 202. Child mappings and queue records commit together before native dispatch. Every item starts a new conversation, and all UI actions use the shared gateway lock.',
         operationId: 'submitTaskBatch',
         security: [{ bearerAuth: [] }],
-        parameters: [retryKey('Batch group retry key retained for five minutes in the running gateway; batch groups themselves are process-local.')],
+        parameters: [retryKey('Stable batch key and normalized request fingerprint survive restart. Original acceptance is replayable while active and for 24 hours after terminal completion or cancellation; other operations cannot reuse the key.')],
         requestBody: jsonObjectBody(
           {
             tasks: {
@@ -85,6 +85,7 @@ function buildHistoryAndBatchPaths() {
               items: objectSchema(
                 {
                   task: { type: 'string' },
+                  projectPath: { type: 'string', description: 'Optional existing workspace guard for this item; never passed as part of the prompt.' },
                   priority: {
                     type: 'number',
                     description: 'Finite priority value; zero is retained. Defaults to 5.',
@@ -102,7 +103,7 @@ function buildHistoryAndBatchPaths() {
             onComplete: {
               type: 'string',
               description:
-                'Optional HTTP callback after every item reaches a confirmed terminal state; failed items are included without being counted as successful completions.',
+                'Optional HTTP(S) completion callback. Sent only after confirmed batch completion with a durable dispatch checkpoint and stable idempotency header. An uncertain delivery is not repeated.',
             },
           },
           { requiredFields: ['tasks'], requiredBody: true }
@@ -111,7 +112,7 @@ function buildHistoryAndBatchPaths() {
           '202': 'Batch accepted or original accepted batch replayed',
           '400': 'Invalid batch request or Idempotency-Key',
           '409': 'Key collision, original batch submission in progress, or unavailable original response',
-          '503': 'Retry registry at capacity or key ownership cannot be confirmed',
+          '503': 'Batch acceptance/storage or identity recovery is unavailable; no child starts before its durable mapping',
         }),
       },
     },
@@ -119,7 +120,7 @@ function buildHistoryAndBatchPaths() {
       get: {
         summary: 'Get batch task status',
         description:
-          'Original batch item IDs remain stable. Dispatched items expose gatewayTaskId for /api/task/{taskId} status, interaction and cancellation. Pending items have not been created in the durable queue. Approvals and incomplete results remain outstanding; captured partial results are retained. The group is unavailable after gateway restart, while previously created task IDs follow normal task recovery/history rules.',
+          'Original batch item IDs remain stable. Dispatched items expose gatewayTaskId for /api/task/{taskId} status, interaction and cancellation. Pending items are retained in the original group but have not yet entered the queue. Approvals and incomplete results remain outstanding; captured partial results are retained. Groups survive valid-primary restart. A backup/temporary recovery with uncertain child ownership freezes further dispatch; terminal groups remain queryable for 24 hours.',
         operationId: 'getBatchStatus',
         security: [{ bearerAuth: [] }],
         parameters: [pathParam('batchId')],
@@ -129,6 +130,15 @@ function buildHistoryAndBatchPaths() {
             {
               batchId: { type: 'string' },
               status: { type: 'string', enum: ['running', 'completed', 'cancelled'] },
+              acceptancePersistencePending: { type: 'boolean' },
+              cancellationRequested: { type: 'boolean' },
+              cancellationPersistencePending: { type: 'boolean' },
+              statePersistencePending: { type: 'boolean' },
+              recoveryRequired: { type: 'boolean' },
+              recoveryReason: { type: 'string', nullable:true },
+              notificationState: { type: 'string', enum:['waiting','pending','dispatching','delivered','failed','uncertain'] },
+              notificationError: { type:'string', nullable:true },
+              unconfirmedStopCount: { type:'integer', description:'Logically cancelled children whose native stop was not confirmed.' },
               completedCount: { type: 'integer' },
               failedCount: { type: 'integer' },
               cancelledCount: { type: 'integer' },
@@ -146,6 +156,8 @@ function buildHistoryAndBatchPaths() {
                   interactionRequestId: { type: 'string', description: 'Use the existing task interaction endpoint with gatewayTaskId; absent while state persistence is unconfirmed.' },
                   statePersistencePending: { type: 'boolean', description: 'True while state or completion-event persistence is unconfirmed. The item remains executing until storage recovers.' },
                   interactionResolutionPending: { type: 'boolean', description: 'The native interaction is awaiting durable outcome recovery; no actionable checkpoint is exposed.' },
+                  batchControlPending: { type:'boolean', description:'The group is cancelling or requires ownership recovery; no actionable input is exposed.' },
+                  stopResult: { type:'object', description:'Native stop confirmation, distinct from durable logical cancellation.' },
                   cancelPersistencePending: { type: 'boolean', description: 'True while cancellation persistence is unconfirmed; retry DELETE for the same batch after storage recovers.' },
                 }),
               },
@@ -157,13 +169,14 @@ function buildHistoryAndBatchPaths() {
       delete: {
         summary: 'Cancel a running batch',
         description:
-          'Cancels created tasks through the normal durable gateway finalizer and skips undispatched items. The group is removed only after all cancellations are confirmed. A storage failure retains the original group and task IDs for retry; a late model result cannot overwrite confirmed cancellation.',
+          'Cancels created tasks through the normal durable gateway finalizer and skips undispatched items. The cancellation intention is durably frozen before any child stop. The confirmed cancelled group remains queryable for 24 hours; retries return the same outcome. A storage failure retains the original group and child IDs; a late model result cannot overwrite cancellation.',
         operationId: 'cancelBatch',
         security: [{ bearerAuth: [] }],
         parameters: [pathParam('batchId')],
         responses: descResponses({
           '200': 'Batch cancelled',
           '400': 'Batch cannot be cancelled',
+          '409': 'Original batch or native child identity requires recovery before cancellation',
           '404': 'Batch not found',
           '503': 'Task or event storage is unavailable; retry cancellation with the same batchId after storage recovers.',
         }),

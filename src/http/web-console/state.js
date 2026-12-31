@@ -86,7 +86,7 @@
   function isPersistencePending(task) {
     return task?.statePersistencePending === true || task?.cancelPersistencePending === true ||
       task?.acceptancePersistencePending === true || task?.submissionPending === true ||
-      task?.interactionResolutionPending === true;
+      task?.interactionResolutionPending === true || task?.batchControlPending === true;
   }
 
   function normalizeOption(option) {
@@ -225,7 +225,9 @@
     const interactionRecoveryRequired = interactionResolutionPending &&
       (hasOwn(value, 'interactionRecoveryRequired') || snapshotUpdate
         ? value.interactionRecoveryRequired === true : prior.interactionRecoveryRequired === true);
-    const pending = statePersistencePending || cancelPersistencePending || acceptancePersistencePending || submissionPending || interactionResolutionPending;
+    const batchControlPending = hasOwn(value,'batchControlPending') || snapshotUpdate
+      ? value.batchControlPending === true : prior.batchControlPending === true;
+    const pending = statePersistencePending || cancelPersistencePending || acceptancePersistencePending || submissionPending || interactionResolutionPending || batchControlPending;
     let status = normalizeStatus(value.status, prior.status || 'unknown');
     if (pending && isTerminalStatus(status)) {
       status = isActiveStatus(prior.status) ? prior.status : 'executing';
@@ -273,6 +275,7 @@
       submissionPending,
       interactionResolutionPending,
       interactionRecoveryRequired,
+      batchControlPending,
       interactionRequestId,
       reviewRequired: value.reviewRequired === true || status === 'awaiting_review',
       context: normalizeContext(value, prior.context),

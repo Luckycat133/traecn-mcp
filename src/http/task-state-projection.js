@@ -1,18 +1,21 @@
 'use strict';
 
+const { batchExecutionBlocked } = require('./batch-state');
+
 const PERSISTENCE_FLAGS = [
   'statePersistencePending',
   'cancelPersistencePending',
   'acceptancePersistencePending',
   'submissionPending',
-  'interactionResolutionPending'
+  'interactionResolutionPending',
+  'batchControlPending'
 ];
 const ACTIVE_STATUSES = new Set(['queued', 'executing', 'approval_required', 'awaiting_review']);
 
 // Queue and socket snapshots are hints of the same task lifecycle. Until a
 // transition is durable, expose the last confirmed active state and flags,
 // never the provisional terminal/interaction payload.
-function taskStatusProjection(task) {
+function taskStatusProjection(task, ctx = null) {
   let status = task.status;
   if (task.statePersistencePending || task.cancelPersistencePending) {
     status = task.statePersistencePending?.previousStatus ||
@@ -23,6 +26,7 @@ function taskStatusProjection(task) {
   for (const flag of PERSISTENCE_FLAGS) {
     if (task[flag]) projection[flag] = true;
   }
+  if (ctx && batchExecutionBlocked(ctx,task)) projection.batchControlPending=true;
   if (task.interactionResolutionPending && !['applied', 'notDispatched'].includes(task.interactionResolutionPending.phase)) {
     projection.interactionRecoveryRequired = true;
   }

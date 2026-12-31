@@ -23,8 +23,8 @@ function fixture({ count = 1, strategy = 'sequential', maxConcurrency = 1, resul
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'traecnclaw-batch-lifecycle-'));
   const history = new TaskHistoryStore({ persistencePath: path.join(dir, 'history.json') });
   const events = new TaskEventStore({ persistencePath: path.join(dir, 'events.json') });
-  const queue = new Map();
-  const service = new TaskQueueService({ persistencePath: path.join(dir, 'queue.json'), taskHistoryStore: history, isTerminalStatus: terminal });
+  const queue = new Map(), groups = new Map();
+  const service = new TaskQueueService({ persistencePath: path.join(dir, 'queue.json'), taskHistoryStore: history, isTerminalStatus: terminal, batchTasks: groups });
   const driver = new MockDriver();
   const calls = { collect: 0, delegate: 0, stop: 0, newChat: 0 };
   let interval;
@@ -32,10 +32,11 @@ function fixture({ count = 1, strategy = 'sequential', maxConcurrency = 1, resul
     task: `Complete bounded offline fixture item ${index}`, priority: index + 1, status: 'pending', result: null, error: null }));
   const batch = { batchId: 'batch-fixture', tasks, strategy, maxConcurrency, status: 'running', createdAt: Date.now(),
     completedCount: 0, failedCount: 0, totalCount: count, results: [], onComplete: null };
+  groups.set(batch.batchId,batch);
   const gateway = Object.assign(Object.create(Gateway.prototype), {
     taskQueue: queue, taskHistoryStore: history, taskQueueService: service, taskLocks: service.taskLocks,
     taskEventStore: events, completionSignal: new CompletionSignal({ getTaskEventStore: () => events }),
-    batchTasks: new Map([[batch.batchId, batch]]), sessions: new Map(), wsHandler: null,
+    batchTasks: groups, sessions: new Map(), wsHandler: null,
     driver, mockBridge: true, activeTimers: new Set(), uiActionChain: Promise.resolve(),
     _ensureConnection: async () => {}, _assertProjectWorkspace: async () => {}, _ensureRequestedWorkspace: async () => {},
     _captureTaskSoloChat: async () => {},

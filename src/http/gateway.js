@@ -160,6 +160,7 @@ class Gateway {
       logger: console,
       persistencePath: this.activeQueuePersistencePath,
       taskHistoryStore: this.taskHistoryStore,
+      batchTasks: this.batchTasks,
       isMockBridge: () => this.mockBridge,
       isTerminalStatus: (status) => this._isTerminalTaskStatus(status),
       isCancellationConfirmed: (taskId) =>
@@ -459,7 +460,7 @@ class Gateway {
       // Idempotency is an explicit route contract. Headers on reads,
       // cancellation, approvals and unrelated mutations are not replay
       // selectors. Unified submit retains its own durable semantic lookup.
-      if (route.idempotency === 'durable-task') {
+      if (route.idempotency === 'durable-task' || route.idempotency === 'durable-batch') {
         const key = readIdempotencyKey(req);
         if (key) {
           const reservation = this.responseIdempotency.beginDurable(req, key);
@@ -485,9 +486,10 @@ class Gateway {
           if (replay) {
             if (claim.durableKey) return this._json(req, res, replay.data, replay.statusCode);
             return this._json(req, res, {
-              error: 'Idempotency-Key belongs to an existing task',
+              error: 'Idempotency-Key belongs to an existing operation',
               code: 'IDEMPOTENCY_KEY_CONFLICT',
-              ...(replay.data.taskId ? { taskId: replay.data.taskId } : {})
+              ...(replay.data.taskId ? { taskId: replay.data.taskId } : {}),
+              ...(replay.data.batchId ? { batchId: replay.data.batchId } : {})
             }, 409);
           }
         }
@@ -644,9 +646,9 @@ Object.assign(Gateway.prototype, {
   _executeBatchPriority(batchId) { return this.taskQueueService.batchExecutor.executeBatchPriority(this, batchId); },
   _executeSingleBatchTask(batchId, taskId) { return this.taskQueueService.batchExecutor.executeSingleBatchTask(this, batchId, taskId); },
   _refreshBatchState(batch) { return this.taskQueueService.batchExecutor.refreshBatchState(this, batch); },
-  _syncBatchTasksForGatewayTask(taskId) { return this.taskQueueService.batchExecutor.syncBatchTasksForGatewayTask(this, taskId); },
+  _syncBatchTasksForGatewayTask(taskId, options) { return this.taskQueueService.batchExecutor.syncBatchTasksForGatewayTask(this, taskId, options); },
   _checkBatchCompletion(batchId) { return this.taskQueueService.batchExecutor.checkBatchCompletion(this, batchId); },
-  _notifyBatchComplete(batch) { return this.taskQueueService.batchExecutor.notifyBatchComplete(batch); },
+  _notifyBatchComplete(batch) { return this.taskQueueService.batchExecutor.notifyBatchComplete(batch, this); },
   // Direct test compatibility handler shims
   _handleStatus(req, res) { return statusHandlers.handleStatus(req, res, this); },
   _handleTasksHistory(req, res) { return tasksHandlers.handleTasksHistory(req, res, this); },

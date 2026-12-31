@@ -42,7 +42,7 @@ function handleQueueStatusList(req, res, ctx) {
   const tasks = Array.from(ctx.taskQueue.entries())
     .map(([id, t]) => ({
     taskId: id,
-    ...taskStatusProjection(t),
+    ...taskStatusProjection(t, ctx),
     createdAt: t.createdAt,
     currentModel: t.currentModel || null,
     fallbackModels: t.fallbackModels || [],

@@ -90,6 +90,7 @@ function buildQueueAndTaskLifecyclePaths() {
                 description:
                   'Present and true only while cancellation state or its event requires persistence confirmation.',
               },
+              batchControlPending: { type:'boolean', description:'Parent batch is cancelling or requires identity recovery; native actions and input controls are suppressed.' },
               interactionResolutionPending: { type: 'boolean', description: 'A native interaction has an unconfirmed durable outcome. No actionable interactionRequestId is exposed.' },
               interactionRecoveryRequired: { type: 'boolean', description: 'Native dispatch may have occurred. Inspect the original conversation; never replay the click.' },
               interactionRequestId: { type: 'string', description: 'Exact current confirmed approval or review checkpoint.' },

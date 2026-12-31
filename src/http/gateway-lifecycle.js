@@ -72,6 +72,7 @@ async function gracefulShutdownGateway(gateway, httpShutdownGraceMs) {
 
     try {
       gateway._stopBackgroundPolling?.();
+      gateway.taskQueueService?.batchExecutor?.abortCallbacks?.();
     } catch (e) {
       console.error('[Gateway] Error stopping background polling:', e?.message || e);
     }

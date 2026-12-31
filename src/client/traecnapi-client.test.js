@@ -832,10 +832,11 @@ test('TraeCNApiClient constructor accepts custom options', () => {
       res.end(JSON.stringify({ batchId: 'batch_1', status: 'completed' }));
     });
     const client = new TraeCNApiClient({ port, timeout: 3000 });
-    const submit = await client.submitBatch([{ task: 'one' }], { strategy: 'sequential', maxConcurrency: 1 });
+    const submit = await client.submitBatch([{ task: 'one' }], { strategy: 'sequential', maxConcurrency: 1, idempotencyKey:'durable-batch-key' });
     assert.strictEqual(submit.data.batchId, 'batch_1');
     assert.strictEqual(lastRequest.url, '/api/tasks/batch');
     assert.strictEqual(lastRequest.body.strategy, 'sequential');
+    assert.strictEqual(lastRequest.headers['idempotency-key'], 'durable-batch-key');
 
     const status = await client.getBatchStatus('batch_1');
     assert.strictEqual(status.data.status, 'completed');
@@ -897,14 +898,14 @@ test('TraeCNApiClient constructor accepts custom options', () => {
       tasks: [{ task: 'alpha' }],
       strategy: 'parallel',
       maxConcurrency: 2,
-      onComplete: 'notify'
+      onComplete: 'notify', idempotencyKey:'batch-command-id'
     });
     assert.strictEqual(result.data.batchId, 'batch_cmd_1');
     assert.deepStrictEqual(receivedArgs.tasks, [{ task: 'alpha' }]);
     assert.deepStrictEqual(receivedArgs.options, {
       strategy: 'parallel',
       maxConcurrency: 2,
-      onComplete: 'notify'
+      onComplete: 'notify', idempotencyKey:'batch-command-id'
     });
   });
 

@@ -38,6 +38,7 @@
         if (task.cancelPersistencePending) return '取消等待确认';
         if (task.acceptancePersistencePending) return '任务接收等待确认';
         if (task.submissionPending) return '提交等待确认';
+        if (task.batchControlPending) return '批次取消或恢复待确认';
         if (task.interactionResolutionPending) return task.interactionRecoveryRequired ? '交互确认待恢复' : '交互等待存储确认';
         return '等待保存状态';
       }

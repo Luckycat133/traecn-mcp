@@ -566,4 +566,38 @@ asyncTest('a batch retry returns the original group rather than launching duplic
   }finally{await f.close();}
 });
 
+asyncTest('a restored batch key replays the original group and cannot be rebound to another route or task', async()=>{
+  const f=fixture();let restarted;
+  try{
+    const first=await f.call('/api/tasks/batch','POST',{tasks:[{task:'Durable batch first'},{task:'Durable batch second'}],strategy:'sequential'},'durable-batch-key');
+    assert.equal(first.status,202);
+    await f.close(false);restarted=fixture(f.root);
+    const same=await restarted.call('/api/tasks/batch','POST',{strategy:'sequential',tasks:[{task:'Durable batch first'},{task:'Durable batch second'}]},'durable-batch-key');
+    assert.deepEqual(same.data,first.data);
+    const taskConflict=await restarted.call('/api/tasks/submit','POST',{message:'Different managed task'},'durable-batch-key');
+    assert.equal(taskConflict.status,409);assert.equal(taskConflict.data.batchId,first.data.batchId);
+    const sessionConflict=await restarted.call('/api/sessions','POST',{},'durable-batch-key');
+    assert.equal(sessionConflict.status,409);
+    const task=await restarted.call('/api/tasks/submit','POST',{message:'Owned managed task'},'other-task-key');
+    assert.equal(task.status,202);
+    const batchConflict=await restarted.call('/api/tasks/batch','POST',{tasks:[{task:'Different group'}]},'other-task-key');
+    assert.equal(batchConflict.status,409);assert.equal(batchConflict.data.taskId,task.data.taskId);
+    assert.equal(restarted.gateway.batchTasks.size,1);
+  }finally{if(restarted)await restarted.close();else await f.close();}
+});
+
+asyncTest('an ambiguous batch acceptance returns the retained batch ID in the actual HTTP 503 response',async()=>{
+  const f=fixture();
+  try {
+    f.gateway.taskQueueService.taskStore.onWritePhase=phase=>{
+      if(phase==='primary_committed') throw Object.assign(new Error('synthetic lost confirmation'),{code:'EIO'});
+    };
+    const res=await f.call('/api/tasks/batch','POST',{tasks:[{task:'Synthetic uncertain response'}]});
+    assert.equal(res.status,503);assert.equal(res.data.code,'TASK_STORE_UNAVAILABLE');
+    const id=res.data.details.batchId;
+    assert.ok(id);assert.equal(f.gateway.batchTasks.get(id).acceptancePersistencePending,true);
+    assert.equal(f.gateway.taskQueue.size,0);
+  }finally{await f.close();}
+});
+
 (async()=>{await runner.pendingAsyncTests();runner.summary();if(runner.failed)process.exitCode=1;})();

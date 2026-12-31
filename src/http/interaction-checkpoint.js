@@ -2,6 +2,7 @@
 
 const crypto = require('node:crypto');
 const { HttpError } = require('./request-gate');
+const { batchExecutionBlocked } = require('./batch-state');
 
 const reviewClaims = new WeakSet();
 const ATTENTION_FLAGS = ['statePersistencePending', 'cancelPersistencePending',
@@ -111,7 +112,7 @@ function validMarker(owner, marker) {
 function currentTask(ctx, owner, marker = null) {
   const task = owner?.task;
   return Boolean(task && ctx.taskQueue?.get(owner.taskId) === task &&
-    !ctx._shutdownInProgress && !blockedTask(task) &&
+    !ctx._shutdownInProgress && !blockedTask(task) && !batchExecutionBlocked(ctx, task) &&
     task.status === 'approval_required' && fingerprint(task) === owner.fingerprint &&
     (marker ? task.interactionResolutionPending === marker && validMarker(owner, marker) : !task.interactionResolutionPending));
 }

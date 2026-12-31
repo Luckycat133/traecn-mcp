@@ -67,6 +67,8 @@ function buildObservabilityAndConfigPaths() {
               lastPersistError: { type: 'object', nullable: true },
               durabilityDegraded: { type: 'boolean' },
               recoveryRequired: { type: 'boolean' },
+              batchRecoveryRequired: { type:'boolean', description:'Only the durable batch extension is unverified; ordinary task records remain readable.' },
+              lastBatchRecoveryError: { type:'object', nullable:true },
               lastLoadError: { type: 'object', nullable: true },
               lastRecovery: { type: 'object', nullable: true },
               terminalReplayCount: { type: 'integer', minimum: 0 },

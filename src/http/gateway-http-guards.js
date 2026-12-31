@@ -12,6 +12,7 @@ const requestContext = require('../shared/request-context');
 const { globalMetrics } = require('../shared/metrics');
 const { redactUrl, secureCompare, resolveRateLimitKey } = require('./request-gate');
 const { MAX_IDEMPOTENCY_ENTRIES, RESPONSE_TTL_MS, normalizeIdempotencyKey } = require('./response-idempotency');
+const { findBatchByKey, batchStoreBlocked, batchStoreError } = require('./batch-state');
 
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const legacyExpirations = new WeakMap();
@@ -130,10 +131,15 @@ function checkIdempotency(ctx, req) {
 function resolveTaskIdempotency(ctx, key, request = null) {
   const normalizedKey = normalizeIdempotencyKey(key);
   if (!normalizedKey) return null;
+  const batch = findBatchByKey(ctx.batchTasks, normalizedKey);
+  if (batch) return { data: { error: 'Idempotency-Key belongs to an existing batch', code: 'IDEMPOTENCY_KEY_CONFLICT', batchId: batch.batchId }, statusCode:409 };
   ctx.taskOrchestrator.taskQueue = ctx.taskQueue;
   ctx.taskOrchestrator.isTerminalStatus = (status) => ctx._isTerminalTaskStatus(status);
   const owned = ctx.taskOrchestrator.resolveIdempotentTask(normalizedKey, request);
-  if (!owned) return null;
+  if (!owned) {
+    if (batchStoreBlocked(ctx)) throw batchStoreError(ctx, 'Cannot establish a new idempotency owner while batch recovery is required.');
+    return null;
+  }
   if (owned.conflict) {
     return {
       data: {
