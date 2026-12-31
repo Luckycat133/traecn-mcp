@@ -29,6 +29,8 @@ const {
 const {
   SERVER_INFO,
   SUPPORTED_PROTOCOL_VERSIONS,
+  MAX_SUBSCRIPTION_TASK_IDS,
+  MAX_SUBSCRIPTION_TASK_ID_BYTES,
   McpProtocolError,
   assertModernRequest,
   isModernRequest,
@@ -65,6 +67,7 @@ function authorizeTool(name, args, authContext) {
 }
 
 async function callTool(name, args = {}, context = envContext(), authContext = {}) {
+  authContext.signal?.throwIfAborted();
   if (typeof name !== 'string' || !name) {
     throw new McpProtocolError(-32602, 'Tool name must be a non-empty string');
   }
@@ -88,7 +91,7 @@ async function callTool(name, args = {}, context = envContext(), authContext = {
     };
   }
 
-  const client = new TraeCNApiClient(context);
+  const client = new TraeCNApiClient({ ...context, ...(authContext.signal ? { signal: authContext.signal } : {}) });
 
   switch (internalName) {
     case 'send_message':
@@ -236,13 +239,22 @@ function createMcpHandlers(context = envContext(), authContext = {}) {
       if (requested !== undefined && !Array.isArray(requested)) {
         throw new McpProtocolError(-32602, 'notifications.taskIds must be an array');
       }
+      if ((requested || []).length > MAX_SUBSCRIPTION_TASK_IDS) {
+        throw new McpProtocolError(-32602, 'Subscription taskIds exceed supported limits');
+      }
       if ((requested || []).some(value => typeof value !== 'string' || !value.trim())) {
         throw new McpProtocolError(-32602, 'notifications.taskIds must contain non-empty strings');
+      }
+      if ((requested || []).some(value => Buffer.byteLength(value.trim()) > MAX_SUBSCRIPTION_TASK_ID_BYTES)) {
+        throw new McpProtocolError(-32602, 'Subscription taskIds exceed supported limits');
       }
       const taskIds = [...new Set((requested || []).map(value => value.trim()))];
       return { taskIds };
     },
-    async handle(message) {
+    async handle(message, requestContext = {}) {
+      const signal = requestContext.signal || context.signal;
+      signal?.throwIfAborted();
+      const taskOptions = signal ? [{ signal }] : [];
       const { method, params = {} } = message;
       if (method === 'initialize') {
         return {
@@ -280,18 +292,18 @@ function createMcpHandlers(context = envContext(), authContext = {}) {
       }
       if (method === 'tasks/get') {
         assertAuthorized('traecn_get_task', { taskId: params.taskId });
-        return finish(await taskAdapter.get(params.taskId));
+        return finish(await taskAdapter.get(params.taskId, ...taskOptions));
       }
       if (method === 'tasks/update') {
         assertAuthorized('traecn_decide_approval');
         if (!params.inputResponses || typeof params.inputResponses !== 'object' || Array.isArray(params.inputResponses)) {
           throw new McpProtocolError(-32602, 'inputResponses must be an object');
         }
-        return finish(await taskAdapter.update(params.taskId, params.inputResponses));
+        return finish(await taskAdapter.update(params.taskId, params.inputResponses, ...taskOptions));
       }
       if (method === 'tasks/cancel') {
         assertAuthorized('traecn_cancel_task', { taskId: params.taskId });
-        return finish(await taskAdapter.cancel(params.taskId));
+        return finish(await taskAdapter.cancel(params.taskId, ...taskOptions));
       }
       if (method === 'tools/list') return finish({ tools: MCP_TOOLS }, { cacheable: true });
       if (method === 'tools/call') {
@@ -303,12 +315,12 @@ function createMcpHandlers(context = envContext(), authContext = {}) {
             params.name,
             params.arguments === undefined ? {} : params.arguments,
             context,
-            taskAugmented
-              ? { ...authContext, idempotencyKey: taskIdempotencyKey(message) }
-              : authContext
+            { ...authContext, ...(signal ? { signal } : {}),
+              ...(taskAugmented ? { idempotencyKey: taskIdempotencyKey(message) } : {}) }
           );
           if (taskAugmented && toolResult.isError !== true && toolResult.structuredContent?.taskId) {
-            return finish(await taskAdapter.create(toolResult.structuredContent));
+            signal?.throwIfAborted();
+            return finish(await taskAdapter.create(toolResult.structuredContent, ...taskOptions));
           }
           return finish(toolResult);
         } catch (error) {

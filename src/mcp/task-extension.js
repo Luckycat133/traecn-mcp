@@ -258,12 +258,13 @@ class McpTaskAdapter {
     }
   }
 
-  async create(submission = {}) {
+  async create(submission = {}, options = {}) {
+    options.signal?.throwIfAborted();
     const taskId = String(submission.taskId || '').trim();
     if (!taskId) {
       throw new McpProtocolError(-32603, 'Gateway did not return a durable task identifier');
     }
-    const task = await this.get(taskId);
+    const task = await this.get(taskId, options);
     const seed = Object.fromEntries(
       Object.entries(task).filter(([key]) => !['result', 'error', 'inputRequests'].includes(key))
     );
@@ -271,9 +272,11 @@ class McpTaskAdapter {
   }
 
   async _getGatewaySnapshot(taskId, options = {}) {
+    options.signal?.throwIfAborted();
     const normalizedTaskId = typeof taskId === 'string' ? taskId.trim() : '';
     if (!normalizedTaskId) throw new McpProtocolError(-32602, 'taskId is required');
     const response = await this._requestGateway('getTaskStatus', normalizedTaskId, ...(options.signal ? [{ signal: options.signal }] : []));
+    options.signal?.throwIfAborted();
     if (Number(response?.status) === 404) {
       throw new McpProtocolError(-32602, `Failed to retrieve task: ${normalizedTaskId} was not found`);
     }
@@ -300,8 +303,9 @@ class McpTaskAdapter {
     }
   }
 
-  async update(taskId, inputResponses = {}) {
-    const snapshot = await this._getGatewaySnapshot(taskId);
+  async update(taskId, inputResponses = {}, options = {}) {
+    const snapshot = await this._getGatewaySnapshot(taskId,options);
+    options.signal?.throwIfAborted();
     const input = taskInputDescriptor(snapshot);
     if (!input || !Object.prototype.hasOwnProperty.call(inputResponses, input.key)) return {};
 
@@ -321,9 +325,12 @@ class McpTaskAdapter {
     }
     let gatewayResponse;
     let verify = () => gatewayResponse?.data?.success === true;
-    const resolveInteraction = inputBody => this._requestGateway('resolveTaskInteraction', snapshot.taskId, {
-      ...inputBody, interactionRequestId: input.interactionId
-    });
+    const resolveInteraction = inputBody => {
+      options.signal?.throwIfAborted();
+      return this._requestGateway('resolveTaskInteraction', snapshot.taskId, {
+        ...inputBody, interactionRequestId: input.interactionId
+      }, ...(options.signal ? [{signal:options.signal}] : []));
+    };
 
     if (input.kind === 'commandApproval') {
       const decision = action === 'accept' ? String(content.decision || '').toLowerCase() : 'deny';
@@ -360,33 +367,38 @@ class McpTaskAdapter {
       if (!['approve', 'continue', 'reject'].includes(decision)) {
         throw new McpProtocolError(-32602, 'Review decision must be approve, continue, or reject');
       }
+      options.signal?.throwIfAborted();
       gatewayResponse = await this._requestGateway(
         'resolveTaskReview',
         snapshot.taskId,
         decision,
         content.notes || '',
-        { interactionRequestId: input.interactionId }
+        { interactionRequestId: input.interactionId, ...(options.signal ? {signal:options.signal} : {}) }
       );
       verify = () => gatewayResponse?.data?.taskId === snapshot.taskId &&
         gatewayResponse?.data?.reviewDecision === (decision === 'continue' ? 'approve' : decision);
     }
 
+    options.signal?.throwIfAborted();
     this._assertMutationSucceeded(gatewayResponse, 'apply task input', verify);
     return {};
   }
 
-  async cancel(taskId) {
-    const snapshot = await this._getGatewaySnapshot(taskId);
+  async cancel(taskId, options = {}) {
+    const snapshot = await this._getGatewaySnapshot(taskId,options);
+    options.signal?.throwIfAborted();
     const current = detailedTaskFromGateway(snapshot);
     // An unconfirmed task state must reach the gateway cancellation endpoint
     // before this cancellation request can be acknowledged.
     if (['completed', 'cancelled'].includes(current.status) && !hasPendingTaskPersistence(snapshot)) return {};
-    const response = await this._requestGateway('cancelTask', current.taskId);
+    const response = await this._requestGateway('cancelTask', current.taskId,...(options.signal ? [{signal:options.signal}] : []));
+    options.signal?.throwIfAborted();
     const statusCode = Number(response?.status);
     if (statusCode === 404) {
       throw new McpProtocolError(-32602, `Failed to cancel task: ${taskId} was not found`);
     }
-    if (statusCode >= 400 || response?.data?.success === false) {
+    if (statusCode !== 200 || response?.data?.success === false || response?.data?.status !== 'cancelled' ||
+        response?.data?.taskId !== current.taskId || hasPendingTaskPersistence(response?.data)) {
       const gatewayStatus = String(response?.data?.status || '').toLowerCase();
       if (statusCode === 400 && !hasPendingTaskPersistence(snapshot)
           && !hasPendingTaskPersistence(response?.data)

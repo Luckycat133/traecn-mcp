@@ -23,6 +23,42 @@ metadata does so.
 MCP contract version 5 names the frozen TraeCN MCP tool surface; it is separate
 from the date-based MCP protocol revision.
 
+### Stdio request lifetime and limits
+
+- Each frame must contain valid UTF-8 JSON; the maximum inbound frame payload is
+  16 MiB and a `Content-Length` header is limited to 8 KiB. A malformed
+  length that cannot identify a safe next frame closes the input rather
+  than interpreting arbitrary body bytes as another request.
+- A process accepts up to 8 active ordinary requests, 64 queued requests,
+  and 32 MiB of retained request payloads. Requests over these limits
+  receive the retryable JSON-RPC error data code `STDIO_REQUEST_CAPACITY`.
+  It serializes stdout writes and bounds the pending output to 128 frames
+  and 64 MiB; an individual response exceeding that budget returns an
+  internal error instead of blocking subsequent requests.
+- Request IDs must be safe integers or strings of at most 1,024 UTF-8
+  bytes. A request ID remains reserved until its response has been sent
+  or its cancelled handler has settled. Never reuse a still-active ID;
+  a duplicate receives an uncorrelated error instead of settling the original.
+  Send side-effecting tool requests with IDs, not as notifications.
+  A legacy connection waits for its first initialize response before
+  running later requests; a second initialize cannot change its identity.
+- At most 16 live task subscriptions, each with up to 128 task IDs of
+  at most 1,024 UTF-8 bytes, are accepted by one stdio process.
+  Closing a subscription holds its request ID until the final response
+  has been written.
+- An ordinary `notifications/cancelled` aborts local HTTP and suppresses
+  a response not yet dispatched to stdout. It is not a durable task
+  cancellation: a gateway task already accepted may continue. Query the
+  original task, and use the existing task cancellation method when
+  termination is intended; do not blindly submit a new task. For a modern
+  Tasks-extension submission, retry with the same request identity and arguments
+  to preserve its idempotency key.
+- On stdin EOF the server attempts to finish decoded ordinary requests
+  and flush their responses within five seconds. Explicit stop or broken
+  transport retires queued requests, aborts running requests and drains
+  bounded output for up to two seconds. A transport interrupted before
+  a response is observed cannot prove a native mutation was rolled back.
+
 ## Configure
 
 From a source checkout, validate server discovery and render a resolved Skill

@@ -60,10 +60,14 @@ class TraeCNApiClient {
     this.port = options.port || DEFAULT_PORT;
     this.token = options.token || '';
     this.timeout = options.timeout || DEFAULT_TIMEOUT;
+    this.signal = options.signal;
   }
 
   _request(method, path, body = null, options = {}) {
     return new Promise((resolve, reject) => {
+      const signal = options.signal && this.signal && options.signal !== this.signal
+        ? AbortSignal.any([options.signal, this.signal]) : options.signal || this.signal;
+      signal?.throwIfAborted();
       const data = body ? JSON.stringify(body) : null;
       const headers = {
         'Content-Type': 'application/json',
@@ -86,7 +90,7 @@ class TraeCNApiClient {
         method,
         headers,
         timeout: this.timeout,
-        signal: options.signal
+        signal
       }, async (res) => {
         try {
           const result = await readStreamWithLimit(res, {
@@ -238,8 +242,8 @@ class TraeCNApiClient {
     return this._request('POST', '/api/conversations/manage', input);
   }
 
-  async resolveTaskInteraction(taskId, input = {}) {
-    return this._request('POST', '/api/task/' + encodeURIComponent(taskId) + '/interaction', input);
+  async resolveTaskInteraction(taskId, input = {}, options = {}) {
+    return this._request('POST', '/api/task/' + encodeURIComponent(taskId) + '/interaction', input, options);
   }
 
   async resolveInteraction(input = {}) {
@@ -411,8 +415,8 @@ class TraeCNApiClient {
     return this._request('POST', '/api/task/adopt-current', body);
   }
 
-  async cancelTask(taskId) {
-    return this._request('POST', '/api/task/' + encodeURIComponent(taskId) + '/cancel');
+  async cancelTask(taskId, options = {}) {
+    return this._request('POST', '/api/task/' + encodeURIComponent(taskId) + '/cancel', null, options);
   }
 
   async resolveTaskReview(taskId, decision, notes = '', options = {}) {
@@ -420,7 +424,7 @@ class TraeCNApiClient {
       decision,
       notes,
       ...(options.interactionRequestId !== undefined ? { interactionRequestId: options.interactionRequestId } : {})
-    });
+    }, { signal: options.signal });
   }
 
   async stopGeneration(options = {}) {

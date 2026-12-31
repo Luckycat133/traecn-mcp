@@ -12,6 +12,8 @@ const PROTOCOL_VERSION_META_KEY = 'io.modelcontextprotocol/protocolVersion';
 const CLIENT_INFO_META_KEY = 'io.modelcontextprotocol/clientInfo';
 const CLIENT_CAPABILITIES_META_KEY = 'io.modelcontextprotocol/clientCapabilities';
 const SERVER_INFO_META_KEY = 'io.modelcontextprotocol/serverInfo';
+const MAX_SUBSCRIPTION_TASK_IDS = 128;
+const MAX_SUBSCRIPTION_TASK_ID_BYTES = 1024;
 const SERVER_INFO = Object.freeze({
   name: 'traecn-mcp',
   title: packageInfo.displayName,
@@ -42,7 +44,8 @@ function modernProtocolVersion(message = {}) {
 }
 
 function isModernRequest(message = {}) {
-  return modernProtocolVersion(message) !== null;
+  const meta = requestMeta(message);
+  return Boolean(meta && Object.hasOwn(meta, PROTOCOL_VERSION_META_KEY));
 }
 
 function assertModernRequest(message = {}) {
@@ -93,6 +96,8 @@ module.exports = {
   CLIENT_INFO_META_KEY,
   LEGACY_PROTOCOL_VERSIONS,
   MODERN_PROTOCOL_VERSION,
+  MAX_SUBSCRIPTION_TASK_IDS,
+  MAX_SUBSCRIPTION_TASK_ID_BYTES,
   McpProtocolError,
   PROTOCOL_VERSION_META_KEY,
   SERVER_INFO,
