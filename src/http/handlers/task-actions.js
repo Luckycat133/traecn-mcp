@@ -3,6 +3,8 @@
 const { parseBody } = require('../request-gate');
 const { hasDriverCapability } = require('./helpers');
 const { resolveInteractionBody } = require('./unified-agent');
+const checkpoints = require('../interaction-checkpoint');
+const { visibleInteractionMatches } = checkpoints;
 const { withoutTaskTrace } = require('../../shared/utils');
 const { cleanAssistantResultText } = require('../../cdp/dom-handlers/response-collection');
 
@@ -73,94 +75,39 @@ const ROUTES = [
     }
   ];
 
-function normalizedText(value) {
-  return String(value || '').replace(/\s+/g, ' ').trim();
-}
-
-function optionLabels(task) {
-  const options = Array.isArray(task?.result?.options) ? task.result.options : [];
-  return options
-    .map(option => typeof option === 'string' ? option : option?.label || option?.text || option?.value)
-    .map(normalizedText)
-    .filter(Boolean);
-}
-
-function visibleInteractionMatches(task, dialog) {
-  if (!dialog || dialog.needsApproval !== true) return false;
-  const expectedType = normalizedText(task?.result?.dialogType);
-  const visibleType = normalizedText(dialog.dialogType);
-  if (expectedType && visibleType && expectedType !== visibleType) return false;
-
-  const expectedCommand = normalizedText(task?.result?.command);
-  const visibleCommand = normalizedText(dialog.command);
-  if (expectedCommand || visibleCommand) {
-    return Boolean(expectedCommand && visibleCommand && expectedCommand === visibleCommand);
-  }
-
-  const expectedQuestion = normalizedText(task?.result?.question || task?.result?.text);
-  const visibleQuestion = normalizedText(dialog.question || dialog.text);
-  return Boolean(expectedQuestion && visibleQuestion && expectedQuestion === visibleQuestion);
-}
-
 async function handleTaskInteraction(req, res, ctx, taskId) {
   const body = await parseBody(req);
-  const interactionRequestId = normalizedText(body.interactionRequestId);
-  const action = normalizedText(body.action).toLowerCase();
+  const interactionRequestId = checkpoints.exactText(body.interactionRequestId);
+  const action = checkpoints.exactText(body.action).toLowerCase();
   if (!interactionRequestId) {
     return ctx._json(req, res, { error: 'interactionRequestId is required' }, 400);
   }
   if (!['approve', 'deny', 'answer', 'dismiss'].includes(action)) {
     return ctx._json(req, res, { error: 'action must be approve, deny, answer, or dismiss' }, 400);
   }
-  if (action === 'answer' && !normalizedText(body.answer)) {
+  if (action === 'answer' && !checkpoints.exactText(body.answer)) {
     return ctx._json(req, res, { error: 'answer is required for question interactions' }, 400);
   }
 
   const resolve = async () => {
     const task = ctx.taskQueue.get(taskId);
     if (!task) return ctx._json(req, res, { error: 'Task not found' }, 404);
-    if (task.status !== 'approval_required' || task.statePersistencePending) {
+    if (task.status !== 'approval_required' || checkpoints.blockedTask(task)) {
       return ctx._json(req, res, {
         error: 'task_interaction_conflict',
         message: 'The task is no longer awaiting this interaction.',
         status: task.status
       }, 409);
     }
-    if (normalizedText(task.interactionRequestId) !== interactionRequestId) {
+    if (checkpoints.exactText(task.interactionRequestId) !== interactionRequestId) {
       return ctx._json(req, res, {
         error: 'task_interaction_conflict',
         message: 'The visible interaction changed; refresh the task before deciding.'
       }, 409);
     }
 
-    await ctx._ensureConnection();
-    if (!ctx.driver || typeof ctx.driver.checkForApprovalDialog !== 'function') {
-      return ctx._json(req, res, {
-        error: 'interaction_verification_unsupported',
-        message: 'The active adapter cannot verify the visible interaction.'
-      }, 501);
-    }
-    const dialog = await ctx.driver.checkForApprovalDialog();
-    if (!visibleInteractionMatches(task, dialog)) {
-      return ctx._json(req, res, {
-        error: 'task_interaction_conflict',
-        message: 'The visible interaction changed; refresh the task before deciding.'
-      }, 409);
-    }
-
-    if (action === 'answer') {
-      const answer = normalizedText(body.answer);
-      const labels = optionLabels(task);
-      if (labels.length > 0 && !labels.includes(answer)) {
-        return ctx._json(req, res, {
-          error: 'answer_option_mismatch',
-          message: 'The answer must exactly match a current option label.'
-        }, 400);
-      }
-      body.answer = answer;
-    }
-    body.action = action;
-    return resolveInteractionBody(body, req, res, ctx, { taskId, dialog });
+    const owner = checkpoints.captureTask(ctx, taskId);
+    return resolveInteractionBody({ ...body, action }, req, res, ctx, { owner, taskId });
   };
 
   return typeof ctx._withUiActionLock === 'function'
@@ -219,6 +166,15 @@ async function handleTaskStatus(req, res, ctx, taskId) {
         && !historyTask.statePersistencePending && !historyTask.cancelPersistencePending));
     }
     return ctx._json(req, res, { error: 'Task not found' }, 404);
+  }
+
+  if (task.interactionResolutionPending && !task.statePersistencePending && !task.cancelPersistencePending) {
+    return ctx._json(req, res, {
+      taskId, status: 'approval_required', interactionResolutionPending: true,
+      interactionRecoveryRequired: !['applied', 'notDispatched'].includes(task.interactionResolutionPending.phase),
+      createdAt: task.createdAt, elapsed: Date.now() - task.createdAt,
+      message: '交互已进入确认过程，请等待恢复；不要重复点击原始操作。', result: null
+    });
   }
 
   if (task.status === 'queued') {
@@ -311,8 +267,8 @@ async function handleTaskStatus(req, res, ctx, taskId) {
         approvalDecision: task.result?.approvalDecision || null,
         commandRisk: task.result?.commandRisk || null,
         riskReasons: task.result?.riskReasons || [],
-        answerAction: task.result?.dialogType === 'review_scope_question'
-          ? { endpoint: '/api/dialog/approve', method: 'POST', body: { action: 'answer', answer: '<option label>' } }
+        answerAction: task.result?.dialogType === 'review_scope_question' && task.interactionRequestId
+          ? { endpoint: '/api/task/' + encodeURIComponent(taskId) + '/interaction', method: 'POST', body: { action: 'answer', answer: '<option label>', interactionRequestId: task.interactionRequestId } }
           : null
       };
       break;
@@ -378,15 +334,33 @@ async function handleTaskReview(req, res, ctx, taskId) {
     }, 400);
   }
 
+  const originalId = checkpoints.exactText(task.reviewInteractionRequestId || task.interactionRequestId);
   const body = await parseBody(req);
-  const decision = String(body.decision || '').toLowerCase();
+  const decision = checkpoints.exactText(body.decision).toLowerCase();
   const notes = typeof body.notes === 'string' ? body.notes : '';
   if (!['approve', 'continue', 'reject'].includes(decision)) {
     return ctx._json(req, res, { error: 'decision must be approve, continue, or reject' }, 400);
   }
-
-  const result = await ctx._continueReviewedTask(taskId, task, decision === 'continue' ? 'approve' : decision, notes);
-  ctx._json(req, res, result);
+  if (Object.hasOwn(body, 'interactionRequestId') && !checkpoints.exactText(body.interactionRequestId)) {
+    return ctx._json(req, res, { error: 'interactionRequestId must be a nonempty string' }, 400);
+  }
+  const currentId = checkpoints.exactText(task.reviewInteractionRequestId || task.interactionRequestId);
+  if (ctx.taskQueue.get(taskId) !== task || ctx._shutdownInProgress || task.cancelRequested ||
+      task.cancelPersistencePending || task.interactionResolutionPending ||
+      (!task.statePersistencePending && task.status !== 'awaiting_review') ||
+      (task.statePersistencePending && task.statePersistencePending.previousStatus !== 'awaiting_review') ||
+      currentId !== originalId || (Object.hasOwn(body, 'interactionRequestId') && checkpoints.exactText(body.interactionRequestId) !== currentId) ||
+      !checkpoints.claimReview(task)) {
+    return ctx._json(req, res, { error: 'task_interaction_conflict', message: 'The review checkpoint changed; refresh the task before deciding.' }, 409);
+  }
+  try {
+    const normalizedDecision = decision === 'continue' ? 'approve' : decision;
+    const result = await ctx._continueReviewedTask(taskId, task, normalizedDecision, notes);
+    if (result?.reviewDecision !== normalizedDecision) return ctx._json(req, res, { error: 'task_interaction_conflict' }, 409);
+    return ctx._json(req, res, result);
+  } finally {
+    checkpoints.releaseReview(task);
+  }
 }
 async function handleTaskCancel(req, res, ctx, taskId) {
   const task = ctx.taskQueue.get(taskId);

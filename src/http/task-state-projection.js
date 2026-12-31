@@ -4,7 +4,8 @@ const PERSISTENCE_FLAGS = [
   'statePersistencePending',
   'cancelPersistencePending',
   'acceptancePersistencePending',
-  'submissionPending'
+  'submissionPending',
+  'interactionResolutionPending'
 ];
 const ACTIVE_STATUSES = new Set(['queued', 'executing', 'approval_required', 'awaiting_review']);
 
@@ -21,6 +22,9 @@ function taskStatusProjection(task) {
   const projection = { status };
   for (const flag of PERSISTENCE_FLAGS) {
     if (task[flag]) projection[flag] = true;
+  }
+  if (task.interactionResolutionPending && !['applied', 'notDispatched'].includes(task.interactionResolutionPending.phase)) {
+    projection.interactionRecoveryRequired = true;
   }
   return projection;
 }

@@ -22,7 +22,7 @@ function observedQueue(...tasks) {
   return queue;
 }
 
-r.test('idempotent replay stops at the first owner, even if another key collides later', () => {
+r.test('idempotent replay fails closed when more than one owner has the same durable key', () => {
   const taskQueue = observedQueue(
     { taskId: 'other', idempotencyKey: 'unrelated' },
     { taskId: 'first', idempotencyKey: 'retry' },
@@ -30,9 +30,9 @@ r.test('idempotent replay stops at the first owner, even if another key collides
   );
   const orchestrator = new TaskOrchestrator({ taskQueue });
   assert.deepStrictEqual(orchestrator.resolveIdempotentTask('retry'), {
-    taskId: 'first', status: 'accepted', statusCode: 202
+    taskId: 'first', conflict: true, error: 'idempotency_key_conflict', statusCode: 409
   });
-  assert.deepStrictEqual(taskQueue.reads, ['other', 'first']);
+  assert.deepStrictEqual(taskQueue.reads, ['other', 'first', 'later']);
 });
 
 r.test('a miss still checks the entire queue before consulting retained replays', () => {
@@ -76,7 +76,7 @@ r.test('snapshot keeps array, array-like and already running inputs compatible',
 });
 
 r.asyncTest('pending approvals stop the interaction before any UI or later queue reads', async () => {
-  for (const flag of ['statePersistencePending', 'cancelPersistencePending']) {
+  for (const flag of ['statePersistencePending', 'cancelPersistencePending', 'interactionResolutionPending']) {
     const taskQueue = observedQueue(
       { taskId: 'busy', status: 'executing', [flag]: true },
       { taskId: 'blocked', status: 'approval_required', [flag]: true },

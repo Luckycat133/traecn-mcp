@@ -311,7 +311,7 @@
             );
           }
         }
-        if (task.status === 'awaiting_review' && !task.stale && !State.isPersistencePending(task)) {
+        if (task.status === 'awaiting_review' && task.interactionRequestId && !task.stale && !State.isPersistencePending(task)) {
           actions.append(
             this.button('拒绝', 'button button-danger', () =>
               this.taskAction(task, 'review', {

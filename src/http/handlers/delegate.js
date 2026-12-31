@@ -278,7 +278,7 @@ async function handleDelegateAsync(req, res, ctx) {
           })
           .catch(async (err) => {
             const liveTask = ctx.taskQueue.get(task.taskId);
-            if (ctx._shutdownInProgress || !liveTask || liveTask.statePersistencePending || ctx._isTerminalTaskStatus(liveTask.status)) return;
+            if (ctx._shutdownInProgress || !liveTask || liveTask.statePersistencePending || liveTask.interactionResolutionPending || ctx._isTerminalTaskStatus(liveTask.status)) return;
             if (await ctx._retryBackgroundTaskAfterError(task.taskId, liveTask, err)) {
               ctx._ensureBackgroundPolling?.();
               return;

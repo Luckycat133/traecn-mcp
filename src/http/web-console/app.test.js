@@ -654,12 +654,30 @@ asyncTest('a storage failure refreshes the same task without retrying its mutati
       statePersistencePending: true,
     });
   });
-  await controller.taskAction({ taskId: 'storage-task' }, 'review', { decision: 'approve' });
+  controller.dispatch({ type: 'UPSERT_TASK', task: { taskId: 'storage-task', status: 'awaiting_review', interactionRequestId: 'review-checkpoint' } });
+  await controller.taskAction(controller.state.tasks['storage-task'], 'review', { decision: 'approve' });
   assert.deepStrictEqual(calls, [
     ['http://127.0.0.1:3000/api/task/storage-task/review', 'POST'],
     ['http://127.0.0.1:3000/api/task/storage-task', 'GET'],
   ]);
   assert.strictEqual(controller.state.tasks['storage-task'].statePersistencePending, true);
+});
+
+asyncTest('stale Web review buttons cannot decide a replacement task input and extra fields cannot redirect an interaction', async () => {
+  const calls = [];
+  const { controller } = controllerDouble((url, options) => {
+    calls.push([url, options.method, options.body ? JSON.parse(options.body) : null]);
+    return response(200, { taskId:'owned',status:'awaiting_review',interactionRequestId:'review-new' });
+  });
+  controller.dispatch({type:'UPSERT_TASK',task:{taskId:'owned',status:'awaiting_review',interactionRequestId:'review-old'}});
+  const stale = controller.state.tasks.owned;
+  controller.dispatch({type:'UPSERT_TASK',task:{taskId:'owned',status:'awaiting_review',interactionRequestId:'review-new'}});
+  await controller.taskAction(stale,'review',{decision:'approve'});
+  assert.deepStrictEqual(calls.map(item=>item[1]),['GET']);
+  calls.length=0;
+  controller.dispatch({type:'UPSERT_TASK',task:{taskId:'owned',status:'approval_required',interactionRequestId:'bound-input',result:{question:'Which?'}}});
+  await controller.resolveInteraction(controller.state.tasks.owned,'deny',{interactionRequestId:'foreign',action:'approve'});
+  assert.deepStrictEqual(calls[0][2],{interactionRequestId:'bound-input',action:'deny'});
 });
 
 test('pending task cards expose refresh and cancellation retry without stale decisions', () => {

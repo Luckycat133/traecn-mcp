@@ -116,7 +116,7 @@ test('pending cancellation does not resurface a previous review or approval inpu
     { status: 'approval_required', result: { command: 'git push', commandRisk: 'high' } },
     { status: 'approval_required', result: { question: 'Which option?', options: ['保留', '取消'] } }
   ]) {
-    const snapshot = { taskId: 'task-cancel-input', ...previous };
+    const snapshot = { taskId: 'task-cancel-input', interactionRequestId: 'input-exact', ...previous };
     assert.strictEqual(detailedTaskFromGateway(snapshot).status, 'input_required');
     const pending = detailedTaskFromGateway({ ...snapshot, cancelPersistencePending: true });
     assert.strictEqual(pending.status, 'working');
@@ -277,8 +277,8 @@ asyncTest('McpTaskAdapter applies task input to the exact current command approv
       async getTaskStatus() {
         return { status: 200, data: snapshot };
       },
-      async resolveInteraction(input) {
-        calls.push(input);
+      async resolveTaskInteraction(taskId, input) {
+        calls.push({ taskId, ...input });
         return { status: 200, data: { success: true } };
       }
     }
@@ -297,6 +297,8 @@ asyncTest('McpTaskAdapter applies task input to the exact current command approv
     }
   }), {});
   assert.deepStrictEqual(calls, [{
+    taskId: 'task-input-2',
+    interactionRequestId: 'interaction-command-2',
     action: 'approve',
     expectedCommand: 'npm publish',
     acknowledgeRisk: true,
@@ -344,7 +346,7 @@ asyncTest('McpTaskAdapter reports gateway transport failures as protocol interna
       } };
     },
     async cancelTask() { throw new Error('gateway connection failed'); },
-    async resolveInteraction() { throw new Error('gateway connection failed'); }
+    async resolveTaskInteraction() { throw new Error('gateway connection failed'); }
   };
   const adapter = new McpTaskAdapter({ client });
   await assert.rejects(() => adapter.cancel('task-owned'), error => error.code === -32603);
@@ -390,7 +392,7 @@ asyncTest('task input validates the advertised schema before invoking an interac
         async getTaskStatus(taskId) {
           return { status: 200, data: { taskId, ...entry, interactionRequestId: 'input-schema' } };
         },
-        async resolveInteraction() { mutations++; return { status: 200 }; },
+        async resolveTaskInteraction() { mutations++; return { status: 200 }; },
         async resolveTaskReview() { mutations++; return { status: 200 }; }
       }
     });
@@ -517,7 +519,7 @@ asyncTest('pending task persistence ignores cached responses to the superseded i
   let interactions = 0;
   const adapter = new McpTaskAdapter({ client: {
     async getTaskStatus() { return { status: 200, data: { ...snapshot } }; },
-    async resolveInteraction() { interactions++; return { status: 200, data: { success: true } }; }
+    async resolveTaskInteraction() { interactions++; return { status: 200, data: { success: true } }; }
   } });
   const requestKey = Object.keys((await adapter.get(snapshot.taskId)).inputRequests)[0];
   for (const field of ['cancelPersistencePending', 'statePersistencePending']) {

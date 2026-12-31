@@ -158,7 +158,8 @@ function handleBatchStatus(req, res, ctx, batchId) {
       error: t.error,
       ...(t.interactionRequestId ? { interactionRequestId: t.interactionRequestId } : {}),
       ...(t.statePersistencePending ? { statePersistencePending: true } : {}),
-      ...(t.cancelPersistencePending ? { cancelPersistencePending: true } : {})
+      ...(t.cancelPersistencePending ? { cancelPersistencePending: true } : {}),
+      ...(t.interactionResolutionPending ? { interactionResolutionPending: true } : {})
     }))
   };
 

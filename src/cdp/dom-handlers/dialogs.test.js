@@ -434,6 +434,97 @@ asyncTest('native readback cannot claim disappearance when the old card is disab
   }
 });
 
+function nativeSidebar(sessionId = 'session-A') {
+  const selected = element('div', { class: 'taskItem taskItemSelected' });
+  const row = element('div', { class: 'task-list-row-wrapper', 'data-session-id': sessionId }, '', [selected]);
+  return { row, sidebar: element('div', { class: 'task-list-panel' }, '', [row]) };
+}
+
+asyncTest('command click revalidates the selected native session within the action evaluation', async () => {
+  const fixture = nativeCommandPanel();
+  const sidebar = nativeSidebar('session-A');
+  const driver = dialogDriver([sidebar.sidebar, fixture.panel], { beforeEvaluation: number => {
+    if (number === 2) sidebar.row.attributes['data-session-id'] = 'session-B';
+  } });
+  const result = await approveDialog(driver, 'approve', { expectedCommand: ACTUAL_NATIVE_COMMAND, expectedSessionId: 'session-A' });
+  assert.strictEqual(result.success, false);
+  assert.strictEqual(result.actionDispatched, false);
+  assert.deepStrictEqual(fixture.clicks, []);
+});
+
+asyncTest('same-session native approval clicks once and reports dispatch evidence', async () => {
+  const fixture = nativeCommandPanel();
+  const sidebar = nativeSidebar('session-A');
+  const result = await approveDialog(dialogDriver([sidebar.sidebar, fixture.panel]), 'deny', {
+    expectedCommand: ACTUAL_NATIVE_COMMAND, expectedSessionId: 'session-A'
+  });
+  assert.strictEqual(result.success, true, result.error);
+  assert.strictEqual(result.actionDispatched, true);
+  assert.deepStrictEqual(fixture.clicks, ['跳过']);
+});
+
+asyncTest('inline command edits after the precheck cannot click the old action or a decoy button', async () => {
+  const card = commandCard('synthetic exact command');
+  const decoy = decoyRunButton();
+  const clicks = [];
+  const run = card.querySelectorAll('button')[1];
+  run.dispatchEvent = event => { if (event.type === 'click') clicks.push('run'); };
+  run.click = () => clicks.push('native');
+  const driver = dialogDriver([decoy.button, card], { beforeEvaluation: number => {
+    if (number === 2) card.querySelector('textarea').value = 'synthetic replacement command';
+  } });
+  const result = await approveDialog(driver, 'approve', { expectedCommand: 'synthetic exact command' });
+  assert.strictEqual(result.success, false);
+  assert.strictEqual(result.actionDispatched, false);
+  assert.deepStrictEqual(clicks, []);
+  assert.deepStrictEqual(decoy.clicks, []);
+});
+
+asyncTest('inline command binds one enabled scoped action instead of clicking a global Run or twice', async () => {
+  const card = commandCard('synthetic exact command');
+  const decoy = decoyRunButton();
+  const clicks = [];
+  const run = card.querySelectorAll('button')[1];
+  run.dispatchEvent = event => {
+    if (event.type !== 'click') return;
+    clicks.push('run');
+    card.parentElement.children = card.parentElement.children.filter(child => child !== card);
+    card.parentElement.childNodes = card.parentElement.childNodes.filter(child => child !== card);
+  };
+  run.click = () => clicks.push('native');
+  const result = await approveDialog(dialogDriver([decoy.button, card]), 'approve', { expectedCommand: 'synthetic exact command' });
+  assert.strictEqual(result.success, true, result.error);
+  assert.strictEqual(result.actionDispatched, true);
+  assert.deepStrictEqual(clicks, ['run']);
+  assert.deepStrictEqual(decoy.clicks, []);
+});
+
+asyncTest('native exact command authorization preserves internal newlines and tabs across evaluation', async () => {
+  const command = 'synthetic first line\nsynthetic\tsecond line';
+  const correct = nativeCommandPanel({ command });
+  const approved = await approveDialog(dialogDriver([correct.panel]), 'approve', { expectedCommand: command });
+  assert.strictEqual(approved.success, true, approved.error);
+  assert.deepStrictEqual(correct.clicks, ['运行']);
+  const changed = nativeCommandPanel({ command });
+  const replaced = dialogDriver([changed.panel], { beforeEvaluation: number => {
+    if (number === 2) changed.commandNode.childNodes[0].textContent = command.replace(/[\n\t]/g,'');
+  } });
+  const result = await approveDialog(replaced,'approve',{expectedCommand:command});
+  assert.strictEqual(result.success,false);
+  assert.strictEqual(result.actionDispatched,false);
+  assert.deepStrictEqual(changed.clicks,[]);
+});
+
+asyncTest('a lost action-evaluation acknowledgement is never advertised as a proven no-click', async () => {
+  const fixture = nativeCommandPanel();
+  const driver = dialogDriver([fixture.panel], { beforeEvaluation: number => {
+    if (number === 2) throw new Error('synthetic lost evaluate acknowledgement');
+  } });
+  const result = await approveDialog(driver, 'approve', { expectedCommand: ACTUAL_NATIVE_COMMAND });
+  assert.strictEqual(result.success, false);
+  assert.strictEqual(result.actionDispatched, true);
+});
+
 (async () => {
   await pendingAsyncTests();
   summary();

@@ -152,7 +152,7 @@ function capturedPanelFixture({ retainAfterSubmit = false, nonReview = false } =
   };
   bindClicks(body);
   driver.checkForApprovalDialog = () => checkForApprovalDialog(driver);
-  return { driver, state };
+  return { driver, state, body, panel };
 }
 
 function fixture({ question = 'What would you like me to review?', options = ['Latest commit changes', 'Uncommitted changes'], submit = '提交', next = '下一个', count = 1, cancel = false, retainAfterSubmit = false, ordinary = false } = {}) {
@@ -341,6 +341,65 @@ asyncTest('a bottom panel with non-review question/options remains outside scope
   assert.strictEqual(result.success, false);
   assert.strictEqual(f.state.optionActivations, 0);
   assert.strictEqual(f.state.actionActivations, 0);
+});
+
+function boundOptions(dialog) {
+  return { expectedQuestion: dialog.question, expectedDialogType: dialog.dialogType,
+    expectedQuestionIdentity: dialog.questionIdentity, expectedOptions: dialog.options.map(item => item.label) };
+}
+
+asyncTest('bound native question selects the exact option and dispatches one submit', async () => {
+  const f = capturedPanelFixture();
+  const dialog = await f.driver.checkForApprovalDialog();
+  const result = await answerQuestionDialog(f.driver, 'Latest commit changes', boundOptions(dialog));
+  assert.strictEqual(result.success, true, result.error);
+  assert.strictEqual(result.actionDispatched, true);
+  assert.strictEqual(f.state.selected, 'Latest commit changes');
+  assert.strictEqual(f.state.optionActivations, 1);
+  assert.strictEqual(f.state.actionActivations, 1);
+});
+
+asyncTest('bound question rejects a partial alias rather than inferring a choice', async () => {
+  const f = capturedPanelFixture();
+  const dialog = await f.driver.checkForApprovalDialog();
+  const result = await answerQuestionDialog(f.driver, 'Latest', boundOptions(dialog));
+  assert.strictEqual(result.success, false);
+  assert.strictEqual(result.actionDispatched, false);
+  assert.strictEqual(f.state.optionActivations, 0);
+});
+
+asyncTest('bound question fails without clicking if the option set changes just before Runtime.evaluate', async () => {
+  const f = capturedPanelFixture();
+  const dialog = await f.driver.checkForApprovalDialog();
+  const send = f.driver.client.send;
+  f.driver.client.send = async (method, params) => {
+    if (params.expression.includes('function clickElement')) {
+      const label = f.panel.querySelectorAll('[class*="optionLabel-"]')[1];
+      label.childNodes[0].textContent = 'Replacement choice';
+    }
+    return send(method, params);
+  };
+  const result = await answerQuestionDialog(f.driver, 'Current workspace changes', boundOptions(dialog));
+  assert.strictEqual(result.success, false);
+  assert.strictEqual(result.actionDispatched, false);
+  assert.strictEqual(f.state.optionActivations, 0);
+  assert.strictEqual(f.state.actionActivations, 0);
+});
+
+asyncTest('bound question rejects a replacement native heading even with identical choices', async () => {
+  const f = capturedPanelFixture();
+  const dialog = await f.driver.checkForApprovalDialog();
+  const send = f.driver.client.send;
+  f.driver.client.send = async (method, params) => {
+    if (params.expression.includes('function clickElement')) {
+      f.panel.querySelector('[class*="title-"]').childNodes[0].textContent = 'Which different action should run?';
+    }
+    return send(method, params);
+  };
+  const result = await answerQuestionDialog(f.driver, 'Current workspace changes', boundOptions(dialog));
+  assert.strictEqual(result.success, false);
+  assert.strictEqual(result.actionDispatched, false);
+  assert.strictEqual(f.state.optionActivations, 0);
 });
 
 (async () => {

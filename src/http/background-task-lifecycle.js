@@ -12,6 +12,8 @@ const {
   validateCompletionChecks,
 } = require('./completion-checks');
 const { safeErrorMessage } = require('./error-mapping');
+const checkpoints = require('./interaction-checkpoint');
+const crypto = require('node:crypto');
 const { isGenericQueueProbeTask } = require('../shared/utils');
 const { DEFAULT_FALLBACK_MODELS } = require('../shared/models');
 const { isInactiveBackgroundTask, hardQueueDeadlineExpired, hasUncertainSubmission } = require('./task-lifecycle-guards');
@@ -275,95 +277,80 @@ function keepSubmittedTaskWaitingInQueue(ctx, taskId, task, result = {}) {
 }
 
 async function tryAutoApproveTaskDialog(ctx, taskId, task, result = {}) {
-  if (isInactiveBackgroundTask(ctx, task)) {
-    return true;
-  }
+  if (isInactiveBackgroundTask(ctx, task)) return true;
   const action = ctx._normalizeAutoApproveDialog(task.autoApproveDialog);
-  if (!action || !ctx.driver) return false;
-
-  let approvalResult;
-  let selectedAction;
+  if (!action || typeof ctx.driver?.checkForApprovalDialog !== 'function' || ctx.taskQueue.get(taskId) !== task) return false;
+  const originalStatus = task.status;
+  const stillOwned = () => !isInactiveBackgroundTask(ctx, task) &&
+    ctx.taskQueue.get(taskId) === task && task.status === originalStatus;
+  let dialog, context;
   try {
-    const isQuestion =
-      result.dialogType === 'review_scope_question' ||
-      /review scope|what would you like me to review/i.test(result.question || '');
-    if (isQuestion && typeof ctx.driver.answerQuestionDialog === 'function') {
-      selectedAction = 'answer';
-      const answer = ctx._defaultQuestionDialogAnswer(result, action);
-      approvalResult = await ctx.driver.answerQuestionDialog(answer);
-    } else {
-      const dialog = await ctx.driver.checkForApprovalDialog();
-      if (isInactiveBackgroundTask(ctx, task)) {
-        return true;
-      }
-      if (!dialog.needsApproval) return false;
-      if (dialog.isCommandExec) {
-        return false;
-      }
-      selectedAction = action === 'auto' ? (dialog.canAutoApprove ? 'trust' : 'allow') : action;
-      approvalResult = await ctx.driver.approveDialog(selectedAction);
-    }
-  } catch (err) {
-    if (isInactiveBackgroundTask(ctx, task)) return true;
-    ctx.taskHistoryStore.recordStep(taskId, 'dialog_auto_approval_failed', {
-      success: false,
-      error: safeErrorMessage(err),
-      details: {
-        action,
-        dialogType: result.dialogType || null,
-      },
-    });
-    ctx._syncTaskHistoryMirror(task);
-    ctx._persistActiveQueue();
+    dialog = await ctx.driver.checkForApprovalDialog();
+    if (!stillOwned()) return true;
+    context = await checkpoints.currentInteractionContext(ctx);
+    if (!stillOwned()) return true;
+  } catch {
     return false;
   }
-
-  if (isInactiveBackgroundTask(ctx, task)) {
-    return true;
-  }
-  if (!approvalResult || approvalResult.success !== true) {
-    ctx.taskHistoryStore.recordStep(taskId, 'dialog_auto_approval_failed', {
-      success: false,
-      error: approvalResult?.error || 'Dialog auto approval failed',
-      details: {
-        action: selectedAction,
-        dialogType: result.dialogType || null,
-        selectedOption: approvalResult?.selectedOption || null,
-        buttonClicked: approvalResult?.buttonClicked || null,
-      },
-    });
-    ctx._syncTaskHistoryMirror(task);
-    ctx._persistActiveQueue();
+  // Unattended approval must never run command interactions, regardless of
+  // an adapter's auto-approval hint or a legacy action configured as "allow".
+  if (!dialog?.needsApproval || dialog.transient || dialog.isCommandExec ||
+      result.command || dialog.command || !checkpoints.contextMatches(task, context)) return false;
+  const question = checkpoints.isQuestionDialog(dialog);
+  if (question && (!checkpoints.visibleInteractionMatches({ result }, dialog) ||
+      typeof ctx.driver.answerQuestionDialog !== 'function')) return false;
+  if (!question && (result.dialogType !== dialog.dialogType ||
+      checkpoints.displayText(result.question) !== checkpoints.displayText(dialog.question))) return false;
+  const selectedAction = question ? 'answer' : action === 'auto' ? (dialog.canAutoApprove ? 'trust' : 'allow') : action;
+  const answer = question ? ctx._defaultQuestionDialogAnswer(result, action) : null;
+  if (question && !checkpoints.questionLabels(dialog).includes(checkpoints.displayText(answer))) return false;
+  const previous = { ...task };
+  task.status = 'approval_required';
+  task.interactionRequestId ||= 'interaction-' + crypto.randomUUID();
+  task.result = result;
+  const owner = checkpoints.captureTask(ctx, taskId);
+  let marker;
+  try {
+    marker = checkpoints.prepareInteraction(ctx, owner, { action: selectedAction, answer }, dialog, context, { autoApproveDialog: action });
+  } catch {
+    if (task.interactionResolutionPending) return true;
+    for (const key of Object.keys(task)) delete task[key];
+    Object.assign(task, previous);
     return false;
   }
-
-  task.status = 'executing';
-  delete task.interactionRequestId;
-  task.submittedToTrae = true;
-  task.submittedAt = task.submittedAt || Date.now();
-  task.queueState = 'running';
-  task.queueMessage = 'dialog auto-approved; waiting for Trae result';
-  task.error = null;
-  task.result = null;
-  task.answeredDialog = {
-    action: selectedAction,
-    autoApproveDialog: action,
-    dialogType: result.dialogType || null,
-    question: result.question || null,
-    selectedOption: approvalResult.selectedOption || null,
-    buttonClicked: approvalResult.buttonClicked || null,
-    answeredAt: Date.now(),
-  };
-  ctx.taskHistoryStore.recordStep(taskId, 'dialog_auto_approved', {
-    success: true,
-    details: task.answeredDialog,
-  });
-  if (ctx.wsHandler) {
-    ctx.wsHandler.notifyTaskStatusChange(taskId, task);
+  if (!checkpoints.currentTask(ctx, owner, marker)) return true;
+  const expectedSessionId = task.soloChat?.sessionId || context.activeSessionId || undefined;
+  let approvalResult;
+  try {
+    approvalResult = question
+      ? await ctx.driver.answerQuestionDialog(answer, {
+          expectedSessionId, shouldProceed: () => checkpoints.currentTask(ctx, owner, marker), expectedQuestion: checkpoints.displayText(dialog.question),
+          expectedQuestionIdentity: dialog.questionIdentity, expectedDialogType: dialog.dialogType,
+          expectedOptions: checkpoints.questionLabels(dialog)
+        })
+      : await ctx.driver.approveDialog(selectedAction, {
+          expectedSessionId, shouldProceed: () => checkpoints.currentTask(ctx, owner, marker), expectedNonCommand: { dialogType: dialog.dialogType, question: dialog.question }
+        });
+  } catch {
+    approvalResult = { success: false, actionDispatched: true, error: 'Native automatic interaction outcome unavailable' };
   }
-  ctx._syncTaskHistoryMirror(task);
-  ctx._persistActiveQueue();
-  return true;
+  try {
+    const settled = await checkpoints.settleInteraction(ctx, owner, marker, approvalResult);
+    if (settled.success) return true;
+    if (task.interactionResolutionPending) return true;
+    ctx.taskHistoryStore.recordStep(taskId, 'dialog_auto_approval_failed', {
+      success: false, error: approvalResult?.error || 'Dialog auto approval failed',
+      details: { action: selectedAction, dialogType: result.dialogType || null }
+    });
+    ctx._syncTaskHistoryMirror(task);
+    return false;
+  } catch (error) {
+    // A native decision may have succeeded. Do not overwrite or repeat the
+    // active checkpoint when its durable outcome awaits recovery.
+    if (task.interactionResolutionPending || task.statePersistencePending || !checkpoints.currentTask(ctx, owner)) return true;
+    console.error('[Queue] Automatic interaction checkpoint failed:', error.code || error.name);
+    return false;
+  }
 }
 
 function formatCompletionCheckFailure(validation = {}) {
@@ -566,6 +553,9 @@ async function finalizeCollectedBackgroundResult(ctx, taskId, task, result) {
 
 async function finalizePersistedResultIfComplete(ctx, taskId, task) {
   if (!task || !task.result) return false;
+  // An earlier prompt remains in the snapshot for traceability, but a
+  // confirmed native decision makes it stale. Collect a new owned turn.
+  if (task.status === 'executing' && task.answeredDialog && task.result.needsApproval) return false;
   if (ctx._backgroundResultRetryMode(task.result, task)) return false;
   await ctx._finalizeCollectedBackgroundResult(taskId, task, task.result);
   return ctx._isTerminalTaskStatus(task.status);

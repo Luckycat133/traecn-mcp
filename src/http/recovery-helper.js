@@ -150,6 +150,7 @@ class RecoveryHelper {
         lastModelProbeAt: task.lastModelProbeAt || null,
         submittedToTrae: task.submittedToTrae === true,
         submissionPending: task.submissionPending === true,
+        interactionResolutionPending: Boolean(task.interactionResolutionPending),
         submittedAt: task.submittedAt || null,
         soloChat: task.soloChat || null,
         ...(typeof task.nextTaskId === 'string' && task.nextTaskId.trim() ? { nextTaskId: task.nextTaskId } : {}),
@@ -182,6 +183,7 @@ class RecoveryHelper {
     const confirmedStatus = ['done', 'error', 'queue_timeout', 'review_rejected', 'cancelled']
       .find(status => this.isTaskFinalizationConfirmed(task.taskId, status)) || historyStatus;
     task.status = confirmedStatus || 'error';
+    delete task.interactionResolutionPending;
     task.completedAt = history?.completedAt || new Date(now).toISOString();
     task.statePersistencePending = { previousStatus, status: task.status };
     delete task.acceptancePersistencePending;
@@ -307,6 +309,14 @@ class RecoveryHelper {
         task.result = task.result || null;
         taskQueue.set(task.taskId, task);
         this.syncHistoryMirror(task);
+        if (task.answeredDialog?.resolutionId && !task.interactionResolutionPending) {
+          const answered = task.answeredDialog;
+          const action = answered.autoApproveDialog ? 'dialog_auto_approved' : answered.action === 'answer' ? 'dialog_answered' : 'dialog_resolved';
+          const history = this.taskHistoryStore?.getTask?.(task.taskId);
+          if (!history?.steps?.some(step => step.action === action && step.details?.resolutionId === answered.resolutionId)) {
+            this.taskHistoryStore?.recordStep?.(task.taskId, action, { success: true, details: answered });
+          }
+        }
         restored++;
       }
       if (skippedQueueProbes > 0) {
@@ -380,7 +390,7 @@ class RecoveryHelper {
     const handle = typeof onResume === 'function' ? onResume : () => {};
 
     for (const [taskId, task] of taskQueue) {
-      if (!predicate(task, answer)) continue;
+      if (!task || task.cancelRequested || task.statePersistencePending || task.cancelPersistencePending || task.interactionResolutionPending || !predicate(task, answer)) continue;
       resumedTaskIds.push(taskId);
       handle(taskId, task, answeredAt);
     }

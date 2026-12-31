@@ -1,5 +1,7 @@
 'use strict';
 
+const { defaultQuestionDialogAnswer } = require('../shared/interaction-choice');
+
 const http = require('http');
 const {
   normalizeWaitDurationMs: normalizeWaitMs,
@@ -236,6 +238,10 @@ class TraeCNApiClient {
     return this._request('POST', '/api/conversations/manage', input);
   }
 
+  async resolveTaskInteraction(taskId, input = {}) {
+    return this._request('POST', '/api/task/' + encodeURIComponent(taskId) + '/interaction', input);
+  }
+
   async resolveInteraction(input = {}) {
     return this._request('POST', '/api/interactions/resolve', input);
   }
@@ -287,6 +293,8 @@ class TraeCNApiClient {
     let attempts = 0;
     let lastSnapshot;
     let lastStatus = 'unknown';
+    let lastResolvedInteractionId = null;
+    let lastAttemptedInteractionId = null;
     const expired = () => deadline && Date.now() >= deadline;
     const timedOut = () => ({
       taskId,
@@ -302,7 +310,8 @@ class TraeCNApiClient {
       const response = await this.getTaskStatus(taskId);
       const data = response.data || {};
       const status = response.status === 404 ? 'not_found' : (data.status || 'unknown');
-      const persistencePending = Boolean(data.statePersistencePending || data.cancelPersistencePending);
+      const persistencePending = Boolean(data.statePersistencePending || data.cancelPersistencePending ||
+        data.acceptancePersistencePending || data.submissionPending || data.interactionResolutionPending);
       const elapsedMs = Date.now() - startedAt;
       lastSnapshot = data;
       lastStatus = status;
@@ -323,39 +332,42 @@ class TraeCNApiClient {
 
       if (!persistencePending && status === 'approval_required' && autoApproveDialog) {
         if (expired()) return timedOut();
-        const dialogResponse = await this.dialogStatus();
-        if (typeof options.onSnapshot === 'function') {
-          await options.onSnapshot({
-            type: 'dialog_status',
-            at: new Date().toISOString(),
-            taskId,
-            status,
-            httpStatus: dialogResponse.status,
-            attempt: attempts,
-            elapsedMs: Date.now() - startedAt,
-            data: dialogResponse.data || {}
-          });
-        }
-
-        const dialog = dialogResponse.data || {};
-        if (dialog.hasDialog) {
-          if (expired()) return timedOut();
-          const action = typeof autoApproveDialog === 'string' ? autoApproveDialog : 'auto';
-          const approvalResponse = await this.approveDialog(action);
-          if (typeof options.onSnapshot === 'function') {
-            await options.onSnapshot({
-              type: 'dialog_approval',
-              at: new Date().toISOString(),
-              taskId,
-              status,
-              action,
-              httpStatus: approvalResponse.status,
-              attempt: attempts,
-              elapsedMs: Date.now() - startedAt,
-              data: approvalResponse.data || {}
-            });
+        const interactionRequestId = typeof data.interactionRequestId === 'string' ? data.interactionRequestId.trim() : '';
+        const dialog = data.result || {};
+        if (interactionRequestId && data.taskId === taskId) {
+          if (interactionRequestId === lastResolvedInteractionId) approvedDialog = true;
+          else if (interactionRequestId !== lastAttemptedInteractionId) {
+            const action = typeof autoApproveDialog === 'string' ? autoApproveDialog : 'auto';
+            const negative = ['deny', 'dismiss', 'cancel'].includes(action.toLowerCase());
+            const isCommand = Boolean(dialog.command || ['command', 'command_execution', 'command_approval'].includes(dialog.dialogType));
+            const labels = (Array.isArray(dialog.options) ? dialog.options : [])
+              .map(option => typeof option === 'string' ? option : option?.label).filter(Boolean);
+            const answer = defaultQuestionDialogAnswer(dialog, action);
+            const mutation = negative ? { action: action.toLowerCase() === 'deny' ? 'deny' : 'dismiss' }
+              : !isCommand && ['review_scope_question', 'question'].includes(dialog.dialogType) && labels.includes(answer)
+                ? { action: 'answer', answer } : null;
+            if (mutation) {
+              if (typeof options.onSnapshot === 'function') await options.onSnapshot({
+                type: 'dialog_status', at: new Date().toISOString(), taskId, status,
+                httpStatus: response.status, attempt: attempts, elapsedMs,
+                data: { ...dialog, hasDialog: true, interactionRequestId }
+              });
+              if (expired()) return timedOut();
+              lastAttemptedInteractionId = interactionRequestId;
+              const approvalResponse = await this.resolveTaskInteraction(taskId, { ...mutation, interactionRequestId });
+              if (typeof options.onSnapshot === 'function') await options.onSnapshot({
+                type: 'dialog_approval', at: new Date().toISOString(), taskId, status,
+                action: mutation.action, httpStatus: approvalResponse.status,
+                attempt: attempts, elapsedMs: Date.now() - startedAt, data: approvalResponse.data || {}
+              });
+              if (approvalResponse.status === 200 && approvalResponse.data?.success === true) {
+                lastResolvedInteractionId = interactionRequestId;
+              }
+              // Refresh once after any attempted mutation; never repeat a
+              // native click from a stale task snapshot or global dialog.
+              approvedDialog = true;
+            }
           }
-          approvedDialog = true;
         }
       }
 
@@ -403,10 +415,11 @@ class TraeCNApiClient {
     return this._request('POST', '/api/task/' + encodeURIComponent(taskId) + '/cancel');
   }
 
-  async resolveTaskReview(taskId, decision, notes = '') {
+  async resolveTaskReview(taskId, decision, notes = '', options = {}) {
     return this._request('POST', '/api/task/' + encodeURIComponent(taskId) + '/review', {
       decision,
-      notes
+      notes,
+      ...(options.interactionRequestId !== undefined ? { interactionRequestId: options.interactionRequestId } : {})
     });
   }
 

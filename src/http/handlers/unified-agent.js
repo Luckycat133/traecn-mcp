@@ -1,5 +1,6 @@
 'use strict';
 
+const checkpoints = require('../interaction-checkpoint');
 const { findTask } = require('../task-lookup');
 const { parseBody } = require('../request-gate');
 const { readIdempotencyKey } = require('../response-idempotency');
@@ -70,29 +71,6 @@ function conversationId(chat) {
 function auditSecurityAction(ctx, req, action, resource, params, status = 'success', error = null) {
   if (!ctx.auditLogger || typeof ctx.auditLogger.log !== 'function') return;
   ctx.auditLogger.log({ req, action, resource, params, status, error });
-}
-
-function normalizeCommand(value) {
-  return String(value || '').trim();
-}
-
-async function currentInteractionContext(ctx) {
-  if (typeof ctx.driver.getActiveSoloChat !== 'function') return {};
-  const hasNativeBinding = Array.from(ctx.taskQueue?.values() || [])
-    .some(task => typeof task.soloChat?.sessionId === 'string' && task.soloChat.sessionId.trim());
-  const mode = typeof ctx.driver.detectMode === 'function' ? await ctx.driver.detectMode() : null;
-  if ((mode?.mode && mode.mode !== 'solo') || (mode?.mode !== 'solo' && !hasNativeBinding)) return {};
-  const active = await ctx.driver.getActiveSoloChat();
-  return { activeSessionId: typeof active?.active?.sessionId === 'string' ? active.active.sessionId.trim() : null };
-}
-
-function taskInteractionContextMatches(ctx, taskId, context, dialog = null) {
-  if (!taskId) return true;
-  const task = ctx.taskQueue?.get(taskId);
-  const boundSessionId = typeof task?.soloChat?.sessionId === 'string' ? task.soloChat.sessionId.trim() : '';
-  if (boundSessionId && boundSessionId !== context.activeSessionId) return false;
-  const storedCommand = normalizeCommand(task?.result?.command);
-  return !dialog || !storedCommand || storedCommand === normalizeCommand(dialog.command);
 }
 
 function normalizeSteps(steps) {
@@ -390,97 +368,149 @@ async function handleManageConversation(req, res, ctx) {
 }
 
 async function resolveInteractionBody(body, req, res, ctx, options = {}) {
-  const pendingTask = options.taskId
-    ? ctx.taskQueue?.get(options.taskId)
-    : findTask(ctx.taskQueue?.values() || [], task =>
-      (task.statePersistencePending || task.cancelPersistencePending) && task.status === 'approval_required'
-    );
-  if (pendingTask?.statePersistencePending || pendingTask?.cancelPersistencePending) {
-    return ctx._json(req, res, {
-      error: 'task_state_persistence_pending',
-      message: 'The task state is awaiting storage confirmation; retry after storage recovers.'
-    }, 409);
-  }
-  const action = String(body.action || '');
-  if (!['approve', 'deny', 'answer', 'dismiss'].includes(action)) {
+  const action = checkpoints.exactText(body.action).toLowerCase();
+  body = { ...body, action, ...(action === 'answer' ? { answer: checkpoints.displayText(body.answer) } : {}) };
+  if (!(options.legacyNonCommand ? ['trust', 'allow', 'confirm', 'deny', 'dismiss'] : ['approve', 'deny', 'answer', 'dismiss']).includes(action)) {
     return ctx._json(req, res, { error: 'action must be approve, deny, answer, or dismiss' }, 400);
   }
-  await ctx._ensureConnection();
-  let result;
-  if (action === 'answer') {
-    if (!body.answer || typeof ctx.driver.answerQuestionDialog !== 'function') {
-      return ctx._json(req, res, { error: 'answer is required for question interactions' }, 400);
+  if (action === 'answer' && !body.answer) {
+    return ctx._json(req, res, { error: 'answer is required for question interactions' }, 400);
+  }
+  const reason = checkpoints.exactText(body.reason);
+  const expectedCommand = checkpoints.exactText(body.expectedCommand);
+  if (action === 'approve' && (body.acknowledgeRisk !== true || !expectedCommand || !reason || reason.length > 500)) {
+    return ctx._json(req, res, {
+      error: 'approval_authorization_context_required',
+      message: 'Approval requires expectedCommand, acknowledgeRisk=true, and an audit reason of 1-500 characters.'
+    }, 400);
+  }
+
+  const explicit = Boolean(options.owner || options.taskId);
+  let owner = options.owner || (options.taskId ? checkpoints.captureTask(ctx, options.taskId) : null);
+  let before = null;
+  try {
+    if (explicit && !owner) throw checkpoints.conflict();
+    if (owner?.task.interactionResolutionPending) {
+      const retry = await checkpoints.retryPendingInteraction(ctx, owner, body);
+      if (retry) return ctx._json(req, res, retry, 200);
     }
-    const interactionContext = await currentInteractionContext(ctx);
-    if (!taskInteractionContextMatches(ctx, options.taskId, interactionContext)) {
-      return ctx._json(req, res, { error: 'task_interaction_conflict', message: 'The active conversation changed; refresh the task before deciding.' }, 409);
+    const verifyOwnership = () => {
+      if (owner && !checkpoints.currentTask(ctx, owner)) throw checkpoints.conflict();
+    };
+    verifyOwnership();
+    if (!explicit && findTask(ctx.taskQueue?.values() || [], task =>
+      task.status === 'approval_required' && (checkpoints.blockedTask(task) || task.interactionResolutionPending))) {
+      return ctx._json(req, res, {
+        error: 'task_state_persistence_pending',
+        message: 'A task interaction is awaiting storage or recovery confirmation.'
+      }, 409);
     }
-    result = await ctx.driver.answerQuestionDialog(body.answer);
-    if (result.success === true && typeof ctx._resumeApprovalRequiredTasksAfterDialogAnswer === 'function') {
-      result.resumedTaskIds = ctx._resumeApprovalRequiredTasksAfterDialogAnswer(
-        body.answer,
-        result,
-        options.taskId || null,
-        interactionContext
-      );
+
+    if (!explicit) before = new Map(Array.from(ctx.taskQueue || [], ([taskId, task]) =>
+      [taskId, task.status === 'approval_required' ? checkpoints.captureTask(ctx, taskId) : null]));
+    await ctx._ensureConnection();
+    verifyOwnership();
+    if (typeof ctx.driver?.checkForApprovalDialog !== 'function' || (action === 'answer' && typeof ctx.driver?.answerQuestionDialog !== 'function')) {
+      return ctx._json(req, res, { error: 'interaction_verification_unsupported' }, 501);
     }
-  } else {
-    let dialog = options.dialog || null;
-    if (!dialog && typeof ctx.driver.checkForApprovalDialog === 'function') {
-      dialog = await ctx.driver.checkForApprovalDialog();
+    const dialog = await ctx.driver.checkForApprovalDialog();
+    verifyOwnership();
+    if (options.initialDialog && checkpoints.interactionContentFingerprint('approval_required', options.initialDialog) !==
+        checkpoints.interactionContentFingerprint('approval_required', dialog)) throw checkpoints.conflict();
+    const context = await checkpoints.currentInteractionContext(ctx);
+    verifyOwnership();
+    if (!explicit) {
+      const owners = checkpoints.selectCurrentOwners(ctx, dialog, context);
+      if (owners.length > 1) throw checkpoints.conflict('Multiple tasks match this visible interaction; use an exact task checkpoint.');
+      if (owners[0]) {
+        owner = before.get(owners[0].taskId);
+        if (!owner) throw checkpoints.conflict();
+      }
+      verifyOwnership();
+      if (!owner && findTask(ctx.taskQueue?.values() || [], task =>
+        task.status === 'approval_required' && (checkpoints.contextMatches(task, context) ||
+          (!context.activeSessionId && task.soloChat?.sessionId && checkpoints.visibleInteractionMatches(task, dialog, { legacy: true }))))) {
+        throw checkpoints.conflict('The visible interaction does not match the tracked task checkpoint.');
+      }
     }
+    if (owner && (!checkpoints.contextMatches(owner.task, context) ||
+        !checkpoints.visibleInteractionMatches(owner.task, dialog, { legacy: !explicit }))) throw checkpoints.conflict();
+
+    const commandDialog = checkpoints.isCommandDialog(dialog);
+    const questionDialog = checkpoints.isQuestionDialog(dialog);
+    const actualCommand = checkpoints.exactText(dialog?.command);
+    if (options.legacyNonCommand && (checkpoints.isCommandLike(dialog) || questionDialog)) throw checkpoints.conflict();
+    if (checkpoints.isCommandLike(dialog) && !commandDialog) throw checkpoints.conflict('The exact command could not be verified.');
+    if (!dialog?.needsApproval || dialog.transient) {
+      return ctx._json(req, res, { error: 'exceptional_command_approval_not_found', message: 'No matching stable approval is pending.' }, 409);
+    }
+    const resource = owner ? `trae:task:${owner.taskId}` : 'trae:current-dialog';
+    const audit = (result, error = null) => auditSecurityAction(ctx, req, 'interaction.approval_decision', resource, {
+      decision: action, reason: reason || null, risk: dialog?.commandRisk || null, reasonCodes: dialog?.riskReasons || []
+    }, result, error);
     if (action === 'approve') {
-      const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
-      const expectedCommand = normalizeCommand(body.expectedCommand);
-      if (body.acknowledgeRisk !== true || !expectedCommand || !reason || reason.length > 500) {
-        return ctx._json(req, res, {
-          error: 'approval_authorization_context_required',
-          message: 'Approval requires expectedCommand, acknowledgeRisk=true, and an audit reason of 1-500 characters.'
-        }, 400);
-      }
-      if (!dialog?.needsApproval || !dialog.isCommandExec) {
-        return ctx._json(req, res, {
-          error: 'exceptional_command_approval_not_found',
-          message: 'No command approval is currently pending.'
-        }, 409);
-      }
-      const actualCommand = normalizeCommand(dialog.command);
-      if (!actualCommand || actualCommand !== expectedCommand) {
-        auditSecurityAction(ctx, req, 'interaction.approval_decision', 'trae:current-dialog', {
-          decision: action,
-          risk: dialog.commandRisk || 'unknown',
-          reasonCodes: dialog.riskReasons || []
-        }, 'failure', 'approval_command_mismatch');
+      if (!commandDialog) return ctx._json(req, res, { error: 'exceptional_command_approval_not_found' }, 409);
+      if (actualCommand !== expectedCommand) {
+        audit('failure', 'approval_command_mismatch');
         return ctx._json(req, res, {
           error: 'approval_command_mismatch',
           message: 'The visible command changed; inspect the current interaction before deciding.'
         }, 409);
       }
     }
-    const interactionContext = await currentInteractionContext(ctx);
-    if (!taskInteractionContextMatches(ctx, options.taskId, interactionContext, dialog)) {
-      return ctx._json(req, res, { error: 'task_interaction_conflict', message: 'The visible interaction or active conversation changed; refresh the task before deciding.' }, 409);
+    if (action !== 'approve' && commandDialog && expectedCommand && actualCommand !== expectedCommand) {
+      audit('failure', 'approval_command_mismatch');
+      return ctx._json(req, res, { error: 'approval_command_mismatch' }, 409);
     }
-    result = action === 'approve'
-      ? await ctx.driver.approveDialog(action, { expectedCommand: body.expectedCommand })
-      : await ctx.driver.approveDialog(action);
-    if (result.success === true && typeof ctx._resumeApprovalRequiredTasksAfterInteraction === 'function') {
-      result.resumedTaskIds = ctx._resumeApprovalRequiredTasksAfterInteraction(
-        action,
-        dialog,
-        result,
-        options.taskId || null,
-        interactionContext
-      );
+    if (action === 'answer' && !questionDialog) throw checkpoints.conflict('A question interaction is not currently visible.');
+    if (action === 'answer') {
+      const labels = checkpoints.questionLabels(dialog);
+      if (labels.length && !labels.includes(checkpoints.displayText(body.answer))) {
+        return ctx._json(req, res, { error: 'answer_option_mismatch', message: 'The answer must exactly match a current option label.' }, 400);
+      }
+      body.answer = checkpoints.displayText(body.answer);
     }
-    auditSecurityAction(ctx, req, 'interaction.approval_decision', options.taskId ? `trae:task:${options.taskId}` : 'trae:current-dialog', {
-      decision: action,
-      reason: typeof body.reason === 'string' ? body.reason.trim() : null,
-      risk: dialog?.commandRisk || null,
-      reasonCodes: dialog?.riskReasons || []
-    }, result.success === false ? 'failure' : 'success', result.error || null);
+    const nativeOptions = {
+      ...(commandDialog ? { expectedCommand: actualCommand } : {}),
+      ...(!commandDialog && !questionDialog ? { expectedNonCommand: { dialogType: dialog.dialogType, question: checkpoints.exactText(dialog.question) } } : {}),
+      ...(questionDialog ? {
+        expectedQuestion: checkpoints.displayText(dialog.question || dialog.text),
+        ...(dialog.questionIdentity ? { expectedQuestionIdentity: dialog.questionIdentity } : {}),
+        expectedOptions: checkpoints.questionLabels(dialog),
+        expectedDialogType: dialog.dialogType
+      } : {}),
+      ...(owner?.task.soloChat?.sessionId || context.activeSessionId
+        ? { expectedSessionId: owner?.task.soloChat?.sessionId || context.activeSessionId } : {})
+    };
+    const marker = owner ? checkpoints.prepareInteraction(ctx, owner, body, dialog, context) : null;
+    if (owner && !checkpoints.currentTask(ctx, owner, marker)) throw checkpoints.conflict();
+    if (owner) Object.defineProperty(nativeOptions, 'shouldProceed', { value: () => checkpoints.currentTask(ctx, owner, marker) });
+
+    let result;
+    try {
+      result = action === 'answer'
+        ? await ctx.driver.answerQuestionDialog(body.answer, nativeOptions)
+        : await ctx.driver.approveDialog(action, nativeOptions);
+    } catch {
+      result = { success: false, actionDispatched: true, error: 'Native interaction outcome unavailable' };
+    }
+    if (action !== 'answer') audit(result?.success === true ? 'success' : 'failure', result?.error || null);
+    if (owner) result = await checkpoints.settleInteraction(ctx, owner, marker, result);
+    else if (result?.success === true) {
+      // Legacy context-only callers still receive their compatibility hook;
+      // an actual gateway already selected the unique tracked task above.
+      const legacyResume = action === 'answer'
+        ? ctx._resumeApprovalRequiredTasksAfterDialogAnswer
+        : ctx._resumeApprovalRequiredTasksAfterInteraction;
+      const args = action === 'answer' ? [body.answer, result, null, context] : [action, dialog, result, null, context];
+      result = { ...result, resumedTaskIds: !ctx.taskQueue && typeof legacyResume === 'function'
+        ? legacyResume.apply(ctx, args) : [] };
+    } else result = { ...result, success: false };
+    return ctx._json(req, res, result, result.success === true ? 200 : 409);
+  } catch (error) {
+    if (error.statusCode) return ctx._json(req, res, { error: error.code || error.message, message: error.message }, error.statusCode);
+    throw error;
   }
-  return ctx._json(req, res, result, result.success === false ? 409 : 200);
 }
 
 async function handleResolveInteraction(req, res, ctx) {

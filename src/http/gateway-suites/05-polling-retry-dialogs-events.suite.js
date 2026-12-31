@@ -345,6 +345,7 @@ asyncTest('Gateway auto-answers code-answerable dialogs for unattended backgroun
   };
   gateway._persistActiveQueue = () => true;
   gateway.driver = {
+    checkForApprovalDialog: async () => ({ needsApproval: true, dialogType: 'review_scope_question', question:'What would you like me to review?', options: ['Specific files','Current workspace changes'] }),
     answerQuestionDialog: async answer => ({
       success: true,
       selectedOption: answer,

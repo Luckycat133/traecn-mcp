@@ -242,7 +242,9 @@ function buildDelegationAndSoloPaths() {
             },
             { requiredFields: ['action'], requiredBody: true }
           ),
-          responses: descResponses({ '200': 'Interaction resolution result' }),
+          responses: descResponses({ '200': 'Interaction resolution result. Tracked tasks use their unique exact checkpoint; prefer the task-specific route.',
+            '409': 'Visible identity is ambiguous, changed, or an outcome requires recovery.',
+            '503': 'Tracked interaction intent or outcome is awaiting durable persistence.' }),
         }
       ),
     },

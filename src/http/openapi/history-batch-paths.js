@@ -145,6 +145,7 @@ function buildHistoryAndBatchPaths() {
                   error: { type: 'string', nullable: true },
                   interactionRequestId: { type: 'string', description: 'Use the existing task interaction endpoint with gatewayTaskId; absent while state persistence is unconfirmed.' },
                   statePersistencePending: { type: 'boolean', description: 'True while state or completion-event persistence is unconfirmed. The item remains executing until storage recovers.' },
+                  interactionResolutionPending: { type: 'boolean', description: 'The native interaction is awaiting durable outcome recovery; no actionable checkpoint is exposed.' },
                   cancelPersistencePending: { type: 'boolean', description: 'True while cancellation persistence is unconfirmed; retry DELETE for the same batch after storage recovers.' },
                 }),
               },

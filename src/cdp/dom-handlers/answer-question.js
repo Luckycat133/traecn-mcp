@@ -18,24 +18,43 @@
 
 const { sleep, safeJsValue } = require('../../shared/utils');
 const { REVIEW_QUESTION_CARD_SELECTOR, NATIVE_REVIEW_OPTION_SELECTOR, isReviewScopeQuestionCard, reviewQuestionButtonText } = require('./dialogs');
+const { EXCLUDED_PANEL_CLOSEST_SELECTOR } = require('./dialog-assessment');
+const { activeSessionMatches, exactReviewCards, reviewCardIdentity } = require('./interaction-dom-binding');
 
-async function answerQuestionDialog(driver, answer) {
+async function answerQuestionDialog(driver, answer, options = {}) {
+  let actionDispatched = false;
+  try {
   const selectedAnswer = String(answer || '').trim();
   if (!selectedAnswer) {
-    return { success: false, action: 'answer', error: 'answer is required' };
+    return { success: false, actionDispatched, action: 'answer', error: 'answer is required' };
   }
 
-  const dialog = await driver.checkForApprovalDialog();
-  if (!dialog.needsApproval) {
-    return { success: false, action: 'answer', answer: selectedAnswer, error: 'No question dialog found' };
+  const dialog = await driver.checkForApprovalDialog({ expectedSessionId: options.expectedSessionId });
+  if (!dialog.needsApproval || dialog.transient || dialog.isCommandExec || dialog.dialogType !== 'review_scope_question') {
+    return { success: false, actionDispatched, action: 'answer', answer: selectedAnswer, error: 'No question dialog found' };
   }
 
+  const exact = options.expectedQuestion !== undefined;
+  const expectedOptions = options.expectedOptions || [];
+  const actualOptions = (dialog.options || []).map(item => typeof item === 'string' ? item : item.label);
+  if (exact && (dialog.question !== options.expectedQuestion || dialog.dialogType !== options.expectedDialogType ||
+      (options.expectedQuestionIdentity && dialog.questionIdentity !== options.expectedQuestionIdentity) ||
+      !expectedOptions.includes(selectedAnswer) || JSON.stringify(actualOptions) !== JSON.stringify(expectedOptions))) {
+    return { success: false, actionDispatched, action: 'answer', answer: selectedAnswer, error: 'Question or answer options changed' };
+  }
+  if (options.shouldProceed && !options.shouldProceed()) return { success: false, actionDispatched, action: 'answer', error: 'Task interaction changed before native dispatch' };
+  actionDispatched = true;
   const result = await driver.client.send('Runtime.evaluate', {
     expression: `
       (function() {
         var reviewButtonText = ${reviewQuestionButtonText.toString()};
         var isReviewScopeQuestionCard = ${isReviewScopeQuestionCard.toString()};
         var answer = ${safeJsValue(selectedAnswer)};
+        var activeSessionMatches = ${activeSessionMatches.toString()};
+        if (!activeSessionMatches(${safeJsValue(options.expectedSessionId || null)})) {
+          return { success: false, actionDispatched: false, error: 'Active conversation changed before answering' };
+        }
+
         var aliases = [answer];
         if (/current|uncommitted|workspace|staged|\\u672a\\u63d0\\u4ea4|\\u5de5\\u4f5c\\u533a/i.test(answer)) {
           aliases.push('Current workspace changes', 'Uncommitted changes', 'Review uncommitted/staged changes in the workspace', 'Review any uncommitted or staged workspace changes');
@@ -70,6 +89,40 @@ async function answerQuestionDialog(driver, answer) {
           el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, clientX: x, clientY: y }));
         }
 
+        if (${exact}) {
+          var exactReviewCards = ${exactReviewCards.toString()};
+          var reviewCardIdentity = ${reviewCardIdentity.toString()};
+          var boundCards = exactReviewCards(${safeJsValue(REVIEW_QUESTION_CARD_SELECTOR)},
+            '.icd-checkbox-item-container, .icd-ask-user-question-option-container, .ask-user-single-choice-item, [class*="single-choice"], [class*="checkbox-item"], [role="radio"], [role="option"]',
+            ${safeJsValue(NATIVE_REVIEW_OPTION_SELECTOR)}, ${safeJsValue(EXCLUDED_PANEL_CLOSEST_SELECTOR)}, isReviewScopeQuestionCard, reviewButtonText, reviewCardIdentity);
+          if (boundCards.length !== 1 || ${safeJsValue(options.expectedQuestion)} !== 'Review Scope' ||
+              (${safeJsValue(options.expectedQuestionIdentity || null)} && boundCards[0].identity !== ${safeJsValue(options.expectedQuestionIdentity || null)}) ||
+              JSON.stringify(boundCards[0].options.map(function(item) { return item.label; })) !== JSON.stringify(${safeJsValue(expectedOptions)})) {
+            return { success: false, actionDispatched: false, error: 'Question or answer options changed before click' };
+          }
+          var boundAnswers = boundCards[0].options.filter(function(item) { return item.label === answer; });
+          var boundActions = boundCards[0].actions.filter(function(item) { return /^(下一个|提交|Next|Submit)$/i.test(item.label); });
+          if (boundAnswers.length !== 1 || boundActions.length !== 1) {
+            return { success: false, actionDispatched: false, error: 'No unique enabled question answer and submit action' };
+          }
+          clickElement(boundAnswers[0].node);
+          // Selecting the option can synchronously replace or disable the
+          // footer. Do not click a disconnected control or another card.
+          var afterSelection = exactReviewCards(${safeJsValue(REVIEW_QUESTION_CARD_SELECTOR)},
+            '.icd-checkbox-item-container, .icd-ask-user-question-option-container, .ask-user-single-choice-item, [class*="single-choice"], [class*="checkbox-item"], [role="radio"], [role="option"]',
+            ${safeJsValue(NATIVE_REVIEW_OPTION_SELECTOR)}, ${safeJsValue(EXCLUDED_PANEL_CLOSEST_SELECTOR)}, isReviewScopeQuestionCard, reviewButtonText, reviewCardIdentity);
+          if (afterSelection.length !== 1 || afterSelection[0].card !== boundCards[0].card || afterSelection[0].identity !== boundCards[0].identity ||
+              JSON.stringify(afterSelection[0].options.map(function(item) { return item.label; })) !== JSON.stringify(${safeJsValue(expectedOptions)})) {
+            return { success: false, actionDispatched: true, error: 'Question changed after selecting the option' };
+          }
+          var currentActions = afterSelection[0].actions.filter(function(item) { return /^(下一个|提交|Next|Submit)$/i.test(item.label); });
+          if (currentActions.length !== 1 || currentActions[0].label !== boundActions[0].label) {
+            return { success: false, actionDispatched: true, error: 'Question submit changed after selecting the option' };
+          }
+          clickElement(currentActions[0].node);
+          return { success: true, actionDispatched: true, selectedOption: answer, buttonClicked: currentActions[0].label };
+        }
+
         var cards = document.querySelectorAll(${safeJsValue(REVIEW_QUESTION_CARD_SELECTOR)});
         var targetCard = null;
         for (var c = 0; c < cards.length; c++) {
@@ -79,7 +132,7 @@ async function answerQuestionDialog(driver, answer) {
             break;
           }
         }
-        if (!targetCard) return { success: false, error: 'No visible question card found' };
+        if (!targetCard) return { success: false, actionDispatched: false, error: 'No visible question card found' };
 
         // Native V2 puts the click handler on the inner checkbox item, not
         // the enclosing single-choice item or its content wrappers.
@@ -105,7 +158,7 @@ async function answerQuestionDialog(driver, answer) {
           }
           if (selectedOption) break;
         }
-        if (!selectedOption) return { success: false, error: 'No matching answer option found', answer: answer };
+        if (!selectedOption) return { success: false, actionDispatched: false, error: 'No matching answer option found', answer: answer };
         clickElement(selectedOption);
 
         var nextNodes = targetCard.querySelectorAll('button, [role="button"], [class*="button"], [class*="btn"]');
@@ -120,36 +173,49 @@ async function answerQuestionDialog(driver, answer) {
             break;
           }
         }
-        if (!nextButton) return { success: false, error: 'No next or submit button found', selectedOption: selectedText };
+        if (!nextButton) return { success: false, actionDispatched: true, error: 'No next or submit button found', selectedOption: selectedText };
         clickElement(nextButton);
-        return { success: true, selectedOption: selectedText, buttonClicked: reviewButtonText(nextButton) };
+        return { success: true, actionDispatched: true, selectedOption: selectedText, buttonClicked: reviewButtonText(nextButton) };
       })()
     `,
     returnByValue: true
   });
 
   const answerResult = result.result?.value || {};
+  actionDispatched = answerResult.actionDispatched !== false;
   if (!answerResult.success) {
-    return { success: false, action: 'answer', answer: selectedAnswer, error: answerResult.error || 'Failed to answer question dialog' };
+    return { success: false, actionDispatched, action: 'answer', answer: selectedAnswer, error: answerResult.error || 'Failed to answer question dialog' };
   }
 
   const standalone = driver.traeAdapter?.environment?.target?.workspaceKind === 'agent';
   if (!standalone) await sleep(driver.config.postActionDelayMs);
   const deadline = Date.now() + Math.max(800, driver.config.postActionDelayMs || 0);
-  let dialogAfter = await driver.checkForApprovalDialog();
+  let dialogAfter = await driver.checkForApprovalDialog({ expectedSessionId: options.expectedSessionId });
   while (standalone && (dialogAfter.needsApproval || dialogAfter.transient) && Date.now() < deadline) {
     await sleep(50);
-    dialogAfter = await driver.checkForApprovalDialog();
+    dialogAfter = await driver.checkForApprovalDialog({ expectedSessionId: options.expectedSessionId });
   }
   const cleared = dialogAfter.needsApproval === false && !dialogAfter.transient;
+  const nextOptions = (dialogAfter.options || []).map(item => typeof item === 'string' ? item : item.label);
+  const nextInteraction = exact && !cleared && !dialogAfter.transient &&
+    /^(下一个|Next)$/i.test(answerResult.buttonClicked) &&
+    dialogAfter.dialogType === 'review_scope_question' && dialogAfter.needsApproval &&
+    nextOptions.length && dialogAfter.questionIdentity &&
+    (dialogAfter.questionIdentity !== dialog.questionIdentity || JSON.stringify(nextOptions) !== JSON.stringify(actualOptions))
+    ? dialogAfter : null;
   return {
-    success: standalone ? cleared : !dialogAfter.needsApproval,
+    success: cleared,
+    actionDispatched,
     action: 'answer',
     answer: selectedAnswer,
     selectedOption: answerResult.selectedOption,
     buttonClicked: answerResult.buttonClicked,
-    error: (standalone ? !cleared : dialogAfter.needsApproval) ? 'Question dialog remained visible after answering' : undefined
+    ...(nextInteraction ? { nextInteraction } : {}),
+    error: !cleared ? 'Question dialog remained visible after answering' : undefined
   };
+  } catch (error) {
+    return { success: false, actionDispatched, action: 'answer', error: error.message };
+  }
 }
 
 module.exports = { answerQuestionDialog };

@@ -176,6 +176,27 @@ a `resultType: "task"` handle. The extension adds protocol methods, not tools:
 | `tasks/cancel` | Cooperatively cancels the corresponding gateway task. |
 | `subscriptions/listen` | Subscribes to exact task IDs and streams full `notifications/tasks` snapshots over stdio. |
 
+An input request is created only for a confirmed gateway
+`interactionRequestId`; its key is not synthesized from task text. Modern
+`tasks/update` submits the exact task ID and interaction ID to
+`/api/task/:taskId/interaction` or the review checkpoint endpoint. The legacy
+current-dialog routes remain available for explicit, uniquely verified
+interactions, but do not replace task ownership. Command approval still
+requires the exact full command, risk acknowledgement, and audit reason;
+unattended actions never approve command execution.
+
+For tracked native interactions the gateway writes an intent before dispatch,
+then confirms the outcome and task continuation before announcing success.
+If storage fails after a known native outcome, recovery commits that same
+outcome without another click. If the process or native acknowledgement was
+lost, the pending checkpoint is not replayed; the original bound conversation
+must be inspected, and confirmed disappearance of the prompt permits observation
+to resume. `interactionResolutionPending` suppresses stale input controls in
+HTTP, Tasks, Web Console, batch, and WebSocket projections. A verified Next
+question generates a new durable checkpoint rather than reusing the old
+answer ID. A `409 INTERACTION_RECOVERY_REQUIRED` is not authorization to retry
+a command, and a `503` is a storage-recovery signal, not a fresh click request.
+
 Respect `pollIntervalMs` when polling. Prefer a task-ID subscription when the
 host implements it: the acknowledgement and every notification carry
 `io.modelcontextprotocol/subscriptionId`. Each listen request has its own

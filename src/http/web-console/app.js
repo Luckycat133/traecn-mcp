@@ -803,6 +803,7 @@
 
     if (Actions && typeof Actions.installConsoleActions === 'function') {
       Actions.installConsoleActions(ConsoleController, {
+        State,
         ApiError,
         SessionChangedError,
         createIdempotencyKey,

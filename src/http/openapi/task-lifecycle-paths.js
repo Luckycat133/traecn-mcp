@@ -81,7 +81,7 @@ function buildQueueAndTaskLifecyclePaths() {
         ],
         responses: descResponses({
           '200': jsonObjectResponse(
-            'Task status. An unconfirmed state or completion event retains its previous non-terminal status and sets statePersistencePending or cancelPersistencePending. The original task identity and captured result remain available; restoring storage lets the gateway confirm that same state without resubmitting model work. Retry pending cancellation with the same taskId.',
+            'Task status. An unconfirmed state or completion event retains its previous non-terminal status and sets statePersistencePending or cancelPersistencePending. The original task identity and captured result remain available; restoring storage lets the gateway confirm that same state without resubmitting model work. Retry pending cancellation with the same taskId. An interactionResolutionPending checkpoint suppresses actionable input until native outcome and storage are confirmed.',
             {
               taskId: { type: 'string' },
               status: { type: 'string' },
@@ -90,6 +90,9 @@ function buildQueueAndTaskLifecyclePaths() {
                 description:
                   'Present and true only while cancellation state or its event requires persistence confirmation.',
               },
+              interactionResolutionPending: { type: 'boolean', description: 'A native interaction has an unconfirmed durable outcome. No actionable interactionRequestId is exposed.' },
+              interactionRecoveryRequired: { type: 'boolean', description: 'Native dispatch may have occurred. Inspect the original conversation; never replay the click.' },
+              interactionRequestId: { type: 'string', description: 'Exact current confirmed approval or review checkpoint.' },
               statePersistencePending: {
                 type: 'boolean',
                 description:
@@ -168,6 +171,7 @@ function buildQueueAndTaskLifecyclePaths() {
             { 
               decision: { type: 'string', enum: ['approve', 'continue', 'reject'] },
               notes: { type: 'string' },
+              interactionRequestId: { type: 'string', description: 'Exact current review checkpoint. Modern callers must supply it; optional for old clients.' },
             },
             { requiredFields: ['decision'], requiredBody: true }
           ),
@@ -175,7 +179,7 @@ function buildQueueAndTaskLifecyclePaths() {
             '200': 'Review decision applied',
             '400': 'Invalid review request',
             '404': 'Task not found',
-            '409': 'A different review decision is already pending persistence',
+            '409': 'The review interaction changed or a different decision is already pending persistence',
             '503':
               'The review decision or its event cannot yet be confirmed. The original decision and followup identity are retained; retry the same decision after restoring storage.',
           }),
@@ -229,12 +233,13 @@ function buildQueueAndTaskLifecyclePaths() {
             { requiredFields: ['interactionRequestId', 'action'], requiredBody: true }
           ),
           responses: descResponses({
-            '200': 'The identity-bound interaction was resolved',
+            '200': 'The identity-bound native action and durable continuation were confirmed. A confirmed Next action may return a new interactionRequestId.',
             '400': 'Malformed action or missing action-specific authorization context',
             '401': 'Gateway authentication is required',
             '404': 'Task not found', 
             '409':
-              'Task, interaction identity, command, or visible dialog changed; no action applied',
+              'Task or visible identity changed: no action applied. INTERACTION_RECOVERY_REQUIRED instead indicates an uncertain native outcome. Do not repeat a native action; inspect the original conversation.',
+            '503': 'The intent or outcome could not be confirmed in task storage. No native action occurs before intent persistence; after dispatch only storage recovery may be retried.',
             '501': 'The active adapter cannot verify the visible interaction',
           }),
         }

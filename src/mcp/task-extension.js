@@ -102,7 +102,7 @@ function gatewayToolResult(snapshot = {}) {
 }
 
 function hasPendingTaskPersistence(snapshot) {
-  return Boolean(snapshot?.statePersistencePending || snapshot?.cancelPersistencePending || snapshot?.acceptancePersistencePending || snapshot?.submissionPending);
+  return Boolean(snapshot?.statePersistencePending || snapshot?.cancelPersistencePending || snapshot?.acceptancePersistencePending || snapshot?.submissionPending || snapshot?.interactionResolutionPending);
 }
 
 function taskInputDescriptor(snapshot = {}) {
@@ -178,17 +178,11 @@ function taskInputDescriptor(snapshot = {}) {
   }
 
   if (!kind || !request) return null;
-  const fallbackId = crypto.createHash('sha256').update(canonicalJson({
-    taskId: snapshot.taskId || '',
-    status: gatewayStatus,
-    createdAt: snapshot.createdAt || null,
-    dialogType: result.dialogType || null,
-    question: result.question || null,
-    command: result.command || null
-  })).digest('hex').slice(0, 24);
-  const interactionId = String(snapshot.interactionRequestId || fallbackId);
+  const interactionId = typeof snapshot.interactionRequestId === 'string' ? snapshot.interactionRequestId.trim() : '';
+  if (!interactionId) return null;
   return {
     kind,
+    interactionId,
     key: `traecn.${kind}.${interactionId}`,
     request
   };
@@ -300,8 +294,8 @@ class McpTaskAdapter {
     return detailedTaskFromGateway(await this._getGatewaySnapshot(taskId, options));
   }
 
-  _assertMutationSucceeded(response, action) {
-    if (Number(response?.status) >= 400 || response?.data?.success === false) {
+  _assertMutationSucceeded(response, action, verify = () => response?.data?.success !== false) {
+    if (Number(response?.status) !== 200 || !verify()) {
       throw new McpProtocolError(-32603, `Gateway failed to ${action}`);
     }
   }
@@ -326,6 +320,10 @@ class McpTaskAdapter {
       }
     }
     let gatewayResponse;
+    let verify = () => gatewayResponse?.data?.success === true;
+    const resolveInteraction = inputBody => this._requestGateway('resolveTaskInteraction', snapshot.taskId, {
+      ...inputBody, interactionRequestId: input.interactionId
+    });
 
     if (input.kind === 'commandApproval') {
       const decision = action === 'accept' ? String(content.decision || '').toLowerCase() : 'deny';
@@ -340,22 +338,22 @@ class McpTaskAdapter {
             'Command approval requires acknowledgeRisk=true and a reason of 1-500 characters'
           );
         }
-        gatewayResponse = await this._requestGateway('resolveInteraction', {
+        gatewayResponse = await resolveInteraction({
           action: 'approve',
           expectedCommand: String(snapshot.result.command),
           acknowledgeRisk: true,
           reason
         });
       } else {
-        gatewayResponse = await this._requestGateway('resolveInteraction', { action: 'deny' });
+        gatewayResponse = await resolveInteraction({ action: 'deny' });
       }
     } else if (input.kind === 'question') {
       if (action !== 'accept') {
-        gatewayResponse = await this._requestGateway('resolveInteraction', { action: 'dismiss' });
+        gatewayResponse = await resolveInteraction({ action: 'dismiss' });
       } else {
         const answer = content.answer.trim();
         if (!answer) throw new McpProtocolError(-32602, 'Question response requires an answer');
-        gatewayResponse = await this._requestGateway('resolveInteraction', { action: 'answer', answer });
+        gatewayResponse = await resolveInteraction({ action: 'answer', answer });
       }
     } else {
       const decision = action === 'accept' ? String(content.decision || '').toLowerCase() : 'reject';
@@ -366,11 +364,14 @@ class McpTaskAdapter {
         'resolveTaskReview',
         snapshot.taskId,
         decision,
-        content.notes || ''
+        content.notes || '',
+        { interactionRequestId: input.interactionId }
       );
+      verify = () => gatewayResponse?.data?.taskId === snapshot.taskId &&
+        gatewayResponse?.data?.reviewDecision === (decision === 'continue' ? 'approve' : decision);
     }
 
-    this._assertMutationSucceeded(gatewayResponse, 'apply task input');
+    this._assertMutationSucceeded(gatewayResponse, 'apply task input', verify);
     return {};
   }
 

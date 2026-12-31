@@ -129,7 +129,7 @@ class BatchExecutor {
         owned || ctx._historyTaskStatusResponse(ctx.taskHistoryStore.getTask(item.gatewayTaskId));
       if (!snapshot) continue;
       const persistencePending = Boolean(
-        snapshot.statePersistencePending || snapshot.cancelPersistencePending
+        snapshot.statePersistencePending || snapshot.cancelPersistencePending || snapshot.interactionResolutionPending
       );
       item.gatewayStatus =
         snapshot.cancelPersistencePending?.previousStatus ||
@@ -137,12 +137,14 @@ class BatchExecutor {
         snapshot.status;
       item.status =
         persistencePending || snapshot.status === 'queued' ? 'executing' : snapshot.status;
-      item.result = snapshot.result || null;
+      item.result = snapshot.interactionResolutionPending ? null : snapshot.result || null;
       item.error = snapshot.error || null;
       if (snapshot.statePersistencePending) item.statePersistencePending = true;
       else delete item.statePersistencePending;
       if (snapshot.cancelPersistencePending) item.cancelPersistencePending = true;
       else delete item.cancelPersistencePending;
+      if (snapshot.interactionResolutionPending) item.interactionResolutionPending = true;
+      else delete item.interactionResolutionPending;
       if (!persistencePending && snapshot.interactionRequestId) {
         item.interactionRequestId = snapshot.interactionRequestId;
       } else {

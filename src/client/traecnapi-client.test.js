@@ -459,7 +459,7 @@ test('TraeCNApiClient constructor accepts custom options', () => {
   });
 
   await asyncTest('waitForTask awaits storage confirmation without approving pending interactions', async () => {
-    for (const flag of ['statePersistencePending', 'cancelPersistencePending']) {
+    for (const flag of ['statePersistencePending', 'cancelPersistencePending', 'interactionResolutionPending']) {
       for (const status of ['done', 'error', 'cancelled', 'queue_timeout', 'awaiting_review', 'approval_required']) {
         const client = new TraeCNApiClient();
         let reads = 0;
@@ -484,17 +484,13 @@ test('TraeCNApiClient constructor accepts custom options', () => {
     const port = await createMockServer((req, res) => {
       urls.push(req.url);
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      if (req.url === '/api/dialog/status') {
-        res.end(JSON.stringify({ hasDialog: true, dialogType: 'review_scope_question' }));
-        return;
-      }
-      if (req.url === '/api/dialog/approve') {
+      if (req.url === '/api/task/task_dialog/interaction') {
         res.end(JSON.stringify({ success: true }));
         return;
       }
       taskCalls++;
       if (taskCalls === 1) {
-        res.end(JSON.stringify({ taskId: 'task_dialog', status: 'approval_required' }));
+        res.end(JSON.stringify({ taskId: 'task_dialog', status: 'approval_required', interactionRequestId:'scope-1', result:{dialogType:'review_scope_question',question:'Review Scope',options:['Latest commit changes','Current workspace changes']} }));
         return;
       }
       res.end(JSON.stringify({ taskId: 'task_dialog', status: 'done', result: { text: 'approved' } }));
@@ -505,8 +501,9 @@ test('TraeCNApiClient constructor accepts custom options', () => {
       autoApproveDialog: 'auto'
     });
     assert.strictEqual(result.status, 'done');
-    assert.ok(urls.includes('/api/dialog/status'));
-    assert.ok(urls.includes('/api/dialog/approve'));
+    assert.ok(urls.includes('/api/task/task_dialog/interaction'));
+    assert.ok(!urls.includes('/api/dialog/status'));
+    assert.ok(!urls.includes('/api/dialog/approve'));
     server.close();
   });
 
@@ -522,17 +519,14 @@ test('TraeCNApiClient constructor accepts custom options', () => {
         client.getTaskStatus = async () => {
           reads++;
           // Bounded fallback makes the old bypass fail rather than hang the suite.
-          return { status: 200, data: { status: reads > 2 ? 'done' : 'approval_required' } };
+          return { status: 200, data: { taskId:'deadline',status: reads > 2 ? 'done' : 'approval_required', interactionRequestId:'scope-1',result:{dialogType:'review_scope_question',options:['Current workspace changes']} } };
         };
-        client.dialogStatus = async () => {
-          if (expirationPoint === 'dialog') now = 11;
-          return { status: 200, data: { hasDialog: true } };
-        };
-        client.approveDialog = async () => { approvals++; now = 11; return { status: 200 }; };
+        client.dialogStatus = async () => { throw new Error('global dialog must not be queried'); };
+        client.resolveTaskInteraction = async () => { approvals++; now = 11; return { status: 200,data:{success:true} }; };
         const result = await client.waitForTask('deadline', {
           timeoutMs: 10, pollMs: 1, autoApproveDialog: 'auto',
           onSnapshot: async event => {
-            if (expirationPoint === 'snapshot' && event.type === 'task_status') now = 11;
+            if (expirationPoint === 'snapshot' && event.type === 'task_status' || expirationPoint === 'dialog' && event.type === 'dialog_status') now = 11;
           }
         });
         assert.strictEqual(result.wait.timedOut, true, expirationPoint);
@@ -594,6 +588,22 @@ test('TraeCNApiClient constructor accepts custom options', () => {
       notes: 'looks good'
     });
     server.close();
+  });
+
+  await asyncTest('task interaction and modern review carry exact encoded task and checkpoint identities', async () => {
+    const port = await createMockServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success:true }));
+    });
+    const client = new TraeCNApiClient({ port, timeout: 3000 });
+    try {
+      await client.resolveTaskInteraction('task/space id',{ action:'deny', interactionRequestId:'input-1' });
+      assert.equal(lastRequest.url,'/api/task/task%2Fspace%20id/interaction');
+      assert.deepEqual(lastRequest.body,{ action:'deny', interactionRequestId:'input-1' });
+      await client.resolveTaskReview('task/space id','reject','review notes',{interactionRequestId:'review-2'});
+      assert.equal(lastRequest.url,'/api/task/task%2Fspace%20id/review');
+      assert.deepEqual(lastRequest.body,{ decision:'reject',notes:'review notes',interactionRequestId:'review-2' });
+    } finally { server.close(); }
   });
 
   await asyncTest('delegate sends POST to /api/delegate', async () => {

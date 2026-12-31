@@ -118,6 +118,10 @@ asyncTest('Gateway assigns a durable interaction request id while a task awaits 
     result: task.result
   });
   assert.strictEqual(task.interactionRequestId, firstId);
+  await gateway._finalizeBackgroundTask(task.taskId, task, 'approval_required', {
+    result: { needsApproval:true, command:'synthetic different command' }
+  });
+  assert.notStrictEqual(task.interactionRequestId, firstId, 'semantic replacement requires a fresh interaction ID');
 
   await gateway._finalizeBackgroundTask(task.taskId, task, 'done', {
     result: { text: 'complete', stable: true }

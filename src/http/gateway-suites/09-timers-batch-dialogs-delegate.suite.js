@@ -175,6 +175,7 @@ test('Gateway preflight allows delegation when queue notice is advisory but send
 asyncTest('Gateway dialog approve can answer Trae question cards', async () => {
   const gateway = new Gateway();
   gateway._ensureConnection = async () => {};
+  gateway._persistActiveQueue = () => true;
   let pollingStarted = false;
   gateway._ensureBackgroundPolling = () => { pollingStarted = true; };
   gateway.driver = {
@@ -223,7 +224,7 @@ asyncTest('Gateway dialog approve can answer Trae question cards', async () => {
 
   await gateway._handleDialogApprove(req, {});
 
-  assert.strictEqual(responseStatus, undefined);
+  assert.strictEqual(responseStatus, 200);
   assert.strictEqual(responseData.success, true);
   assert.strictEqual(responseData.action, 'answer');
   assert.strictEqual(responseData.answer, 'Uncommitted changes');

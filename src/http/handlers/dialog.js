@@ -6,10 +6,10 @@
  */
 
 const { parseBody } = require('../request-gate');
+const checkpoints = require('../interaction-checkpoint');
 const {
   rejectBadRequest,
   rejectConfirmationIfRequired,
-  requireDriverCapability,
 } = require('./helpers');
 
 const EXPLICIT_DIALOG_ACTIONS = [
@@ -59,32 +59,6 @@ function approvalTaskMatchesActiveSession(task, expectedTaskId, context = {}) {
   return !activeSessionId || Boolean(expectedTaskId);
 }
 
-function applyApprovalTaskResume(ctx, taskId, task, {
-  resumedAt,
-  queueMessage,
-  answeredDialog,
-  stepName,
-  notifyWs = false,
-}) {
-  task.status = 'executing';
-  delete task.interactionRequestId;
-  task.submittedToTrae = true;
-  task.submittedAt = task.submittedAt || resumedAt;
-  task.queueState = 'running';
-  task.queueMessage = queueMessage;
-  task.error = null;
-  task.answeredDialog = answeredDialog;
-
-  ctx.taskHistoryStore.recordStep(taskId, stepName, {
-    success: true,
-    details: task.answeredDialog,
-  });
-  ctx._syncTaskHistoryMirror(task);
-  if (notifyWs && ctx.wsHandler) {
-    ctx.wsHandler.notifyTaskStatusChange(taskId, task);
-  }
-}
-
 function resumeApprovalRequiredTasksAfterDialogAnswer(
   ctx,
   answer,
@@ -97,8 +71,8 @@ function resumeApprovalRequiredTasksAfterDialogAnswer(
     .filter(
       ([taskId, task]) =>
         task.status === 'approval_required' &&
-        !task.statePersistencePending &&
-        !task.cancelPersistencePending &&
+        !checkpoints.blockedTask(task) &&
+        !task.interactionResolutionPending &&
         (!expectedTaskId || taskId === expectedTaskId) &&
         ctx._approvalTaskMatchesActiveSession(task, expectedTaskId, context)
     )
@@ -112,28 +86,9 @@ function resumeApprovalRequiredTasksAfterDialogAnswer(
     });
   if (candidates.length !== 1) return [];
 
-  const answeredAt = Date.now();
-  const resumedTaskIds = [];
-  for (const [taskId, task] of candidates) {
-    applyApprovalTaskResume(ctx, taskId, task, {
-      resumedAt: answeredAt,
-      queueMessage: 'question answered; waiting for Trae result',
-      answeredDialog: {
-        answer,
-        selectedOption: result.selectedOption || null,
-        buttonClicked: result.buttonClicked || null,
-        answeredAt,
-      },
-      stepName: 'dialog_answered',
-    });
-    resumedTaskIds.push(taskId);
-  }
-
-  if (resumedTaskIds.length > 0) {
-    ctx._persistActiveQueue();
-    ctx._ensureBackgroundPolling();
-  }
-  return resumedTaskIds;
+  const [taskId, task] = candidates[0];
+  return checkpoints.commitObservedResolution(ctx, taskId, task, 'answer', { ...result, answer })
+    ? [taskId] : [];
 }
 
 function resumeApprovalRequiredTasksAfterInteraction(
@@ -159,8 +114,8 @@ function resumeApprovalRequiredTasksAfterInteraction(
     .filter(
       ([, task]) =>
         task.status === 'approval_required' &&
-        !task.statePersistencePending &&
-        !task.cancelPersistencePending
+        !checkpoints.blockedTask(task) &&
+        !task.interactionResolutionPending
     )
     .filter(([taskId]) => !expectedTaskId || taskId === expectedTaskId)
     .filter(([, task]) => ctx._approvalTaskMatchesActiveSession(task, expectedTaskId, context))
@@ -182,121 +137,80 @@ function resumeApprovalRequiredTasksAfterInteraction(
 
   if (candidates.length !== 1) return [];
   const [taskId, task] = candidates[0];
-  const resumedAt = Date.now();
-  applyApprovalTaskResume(ctx, taskId, task, {
-    resumedAt,
-    queueMessage: `interaction ${action} resolved; waiting for Trae result`,
-    answeredDialog: {
-      action,
-      command: normalizedCommand || null,
-      buttonClicked: result.buttonClicked || null,
-      answeredAt: resumedAt,
-    },
-    stepName: 'dialog_resolved',
-    notifyWs: true,
-  });
-  ctx._persistActiveQueue();
-  ctx._ensureBackgroundPolling();
-  return [taskId];
+  return checkpoints.commitObservedResolution(ctx, taskId, task, action, result, dialog)
+    ? [taskId] : [];
 }
 
 async function handleDialogApprove(req, res, ctx) {
   const body = await parseBody(req);
-  const action = (body.action || 'auto').toLowerCase();
+  const action = body.action === undefined ? 'auto' : checkpoints.exactText(body.action).toLowerCase();
 
   if (rejectConfirmationIfRequired(req, res, ctx, body, 'approve_dialog', { action })) {
     return;
   }
 
-  await ctx._ensureConnection();
-  const currentDialog = await ctx.driver.checkForApprovalDialog();
-  const currentRestricted = currentDialog.needsApproval
-    ? null
-    : await ctx.driver.checkRestrictedMode();
-
-  if (action === 'trust' && currentRestricted?.restricted) {
-    const restrictedResult = await ctx.driver.clickRestrictedModeTrust();
-    return ctx._json(req, res, formatRestrictedModeApproval(action, restrictedResult));
-  }
-
-  if (action === 'auto') {
-    if (!currentDialog.needsApproval) {
-      if (currentRestricted?.restricted) {
-        const restrictedResult = await ctx.driver.clickRestrictedModeTrust();
-        return ctx._json(req, res, formatRestrictedModeApproval('trust', restrictedResult));
-      }
-      return ctx._json(req, res, { success: false, error: 'No dialog found to approve' });
+  const resolve = async () => {
+    const { resolveInteractionBody } = require('./unified-agent');
+    if (action === 'answer') {
+      const answer = body.answer || body.option || body.value;
+      if (!answer) return rejectBadRequest(req, res, ctx, 'answer is required for dialog answer action');
+      return resolveInteractionBody({ ...body, action, answer }, req, res, ctx);
     }
-    if (currentDialog.isCommandExec) {
+    if (action !== 'auto' && !EXPLICIT_DIALOG_ACTIONS.includes(action)) {
+      return rejectBadRequest(req, res, ctx, `Invalid action: ${action}`);
+    }
+    await ctx._ensureConnection();
+    const currentDialog = await ctx.driver.checkForApprovalDialog();
+    const currentRestricted = currentDialog.needsApproval ? null : await ctx.driver.checkRestrictedMode();
+
+    if (action === 'auto' && currentDialog.isCommandExec) {
       return ctx._json(req, res, {
-        success: false,
-        action: 'agent_review',
-        dialogType: currentDialog.dialogType,
-        requiresAgentReview: true,
-        command: currentDialog.command || null,
-        risk: currentDialog.commandRisk || 'unknown',
-        reasonCodes: currentDialog.riskReasons || [],
+        success: false, action: 'agent_review', dialogType: currentDialog.dialogType,
+        requiresAgentReview: true, command: currentDialog.command || null,
+        risk: currentDialog.commandRisk || 'unknown', reasonCodes: currentDialog.riskReasons || [],
       });
     }
-    const autoAction = currentDialog.canAutoApprove ? 'trust' : 'allow';
-    const result = await ctx.driver.approveDialog(autoAction);
-    return ctx._json(req, res, {
-      success: result.success,
-      action: autoAction,
-      dialogType: currentDialog.dialogType,
-      buttonClicked: result.buttonClicked,
-      error: result.error,
-    });
-  }
-
-  if (action === 'answer') {
-    const answer = body.answer || body.option || body.value;
-    if (!answer) {
-      return rejectBadRequest(req, res, ctx, 'answer is required for dialog answer action');
+    if (checkpoints.isCommandLike(currentDialog) || checkpoints.isQuestionDialog(currentDialog)) {
+      if (action === 'auto') {
+        return ctx._json(req, res, { success: false, error: 'A pending question requires an explicit answer' }, 409);
+      }
+      const decision = ['deny', 'cancel', 'dismiss'].includes(action)
+        ? (action === 'deny' ? 'deny' : 'dismiss') : 'approve';
+      return resolveInteractionBody({ ...body, action: decision }, req, res, ctx, { initialDialog: currentDialog });
     }
-    if (
-      !requireDriverCapability(req, res, ctx, 'answerQuestionDialog', {
-        message: 'Driver does not support question dialog answers',
-      })
-    ) {
-      return;
+    const trackedApproval = Array.from(ctx.taskQueue?.values() || []).some(task => task.status === 'approval_required');
+    if (trackedApproval && currentDialog.needsApproval) {
+      const nativeAction = action === 'auto' ? (currentDialog.canAutoApprove ? 'trust' : 'allow')
+        : action === 'approve' ? 'allow' : action === 'cancel' ? 'dismiss' : action;
+      return resolveInteractionBody({ ...body, action: nativeAction }, req, res, ctx, { legacyNonCommand: true, initialDialog: currentDialog });
     }
-    const result = await ctx.driver.answerQuestionDialog(answer);
-    const resumedTaskIds = result.success
-      ? ctx._resumeApprovalRequiredTasksAfterDialogAnswer(answer, result)
-      : [];
-    return ctx._json(req, res, {
-      success: result.success,
-      action,
-      answer,
-      resumedTaskIds,
-      selectedOption: result.selectedOption,
-      buttonClicked: result.buttonClicked,
-      error: result.error,
-    });
-  }
-
-  if (!EXPLICIT_DIALOG_ACTIONS.includes(action)) {
-    return rejectBadRequest(req, res, ctx, `Invalid action: ${action}`);
-  }
-
-  let result = await ctx.driver.approveDialog(action);
-  if (!result.success && action === 'trust') {
-    const restrictedResult = await ctx.driver.clickRestrictedModeTrust();
-    if (restrictedResult.success) {
-      result = {
-        success: true,
-        action,
-        buttonClicked: restrictedResult.buttonText || 'Manage -> Trust',
+    // A generic modal or restricted-mode control must not be used to bypass
+    // a known task checkpoint, including a pending durable native decision.
+    if (Array.from(ctx.taskQueue?.values() || []).some(task =>
+      task.status === 'approval_required' && checkpoints.blockedTask(task) ||
+      task.interactionResolutionPending)) {
+      return ctx._json(req, res, { error: 'task_interaction_conflict' }, 409);
+    }
+    if ((action === 'trust' || action === 'auto') && currentRestricted?.restricted) {
+      return ctx._json(req, res, formatRestrictedModeApproval('trust', await ctx.driver.clickRestrictedModeTrust()));
+    }
+    if (action === 'auto' && !currentDialog.needsApproval) {
+      return ctx._json(req, res, { success: false, error: 'No dialog found to approve' });
+    }
+    const nativeAction = action === 'auto' ? (currentDialog.canAutoApprove ? 'trust' : 'allow') : action;
+    let result = await ctx.driver.approveDialog(nativeAction);
+    if (!result.success && nativeAction === 'trust') {
+      const restrictedResult = await ctx.driver.clickRestrictedModeTrust();
+      if (restrictedResult.success) result = {
+        success: true, action: nativeAction, buttonClicked: restrictedResult.buttonText || 'Manage -> Trust',
       };
     }
-  }
-  return ctx._json(req, res, {
-    success: result.success,
-    action,
-    buttonClicked: result.buttonClicked,
-    error: result.error,
-  });
+    return ctx._json(req, res, {
+      success: result.success, action: nativeAction, dialogType: currentDialog.dialogType,
+      buttonClicked: result.buttonClicked, error: result.error,
+    });
+  };
+  return typeof ctx._withUiActionLock === 'function' ? ctx._withUiActionLock(resolve) : resolve();
 }
 
 async function handleDialogDismiss(req, res, ctx) {
@@ -305,14 +219,19 @@ async function handleDialogDismiss(req, res, ctx) {
     return;
   }
 
-  await ctx._ensureConnection();
-  const result = await ctx.driver.approveDialog('dismiss');
-  return ctx._json(req, res, {
-    success: result.success,
-    action: 'dismiss',
-    buttonClicked: result.buttonClicked,
-    error: result.error,
-  });
+  const resolve = async () => {
+    await ctx._ensureConnection();
+    const dialog = await ctx.driver.checkForApprovalDialog();
+    if (checkpoints.isCommandLike(dialog) || checkpoints.isQuestionDialog(dialog) ||
+        Array.from(ctx.taskQueue?.values() || []).some(task => task.status === 'approval_required')) {
+      return require('./unified-agent').resolveInteractionBody({ ...body, action: 'dismiss' }, req, res, ctx, { initialDialog: dialog });
+    }
+    const result = await ctx.driver.approveDialog('dismiss');
+    return ctx._json(req, res, {
+      success: result.success, action: 'dismiss', buttonClicked: result.buttonClicked, error: result.error,
+    });
+  };
+  return typeof ctx._withUiActionLock === 'function' ? ctx._withUiActionLock(resolve) : resolve();
 }
 
 async function handleDialogStatus(req, res, ctx) {

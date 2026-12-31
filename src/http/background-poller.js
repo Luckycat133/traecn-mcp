@@ -6,6 +6,7 @@
 
 const { isGenericQueueProbeTask } = require('../shared/utils');
 const { safeErrorMessage } = require('./error-mapping');
+const { reconcilePendingInteraction } = require('./interaction-checkpoint');
 const { isInactiveBackgroundTask, hardQueueDeadlineExpired, hasStableSubmissionBinding, hasUncertainSubmission } = require('./task-lifecycle-guards');
 
 const DEFAULT_BACKGROUND_POLL_INTERVAL_MS = 15000;
@@ -427,6 +428,17 @@ function ensureBackgroundPolling(ctx) {
             );
           } catch (error) {
             console.error('[Queue] Task state persistence retry failed:', taskId, error.code || error.message);
+          } finally {
+            ctx.taskQueueService.release(taskId);
+          }
+          continue;
+        }
+        if (task.interactionResolutionPending && !task.cancelPersistencePending) {
+          if (!ctx.taskQueueService.tryAcquire(taskId)) continue;
+          try {
+            await reconcilePendingInteraction(ctx, taskId, task, ensureConnected);
+          } catch (error) {
+            console.error('[Queue] Interaction recovery failed:', taskId, error.code || error.name);
           } finally {
             ctx.taskQueueService.release(taskId);
           }

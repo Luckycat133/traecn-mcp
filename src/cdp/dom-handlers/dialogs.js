@@ -19,6 +19,7 @@
  */
 
 const { sleep, safeJsValue } = require('../../shared/utils');
+const { activeSessionMatches, inspectInlineCommandCard, exactReviewCards, reviewCardIdentity } = require('./interaction-dom-binding');
 
 const DIALOG_BUTTON_SELECTOR = [
   'button',
@@ -51,12 +52,13 @@ function _buildApprovalSnapshot(dialog) {
   const snapshot = {
     needsApproval: true,
     question: dialog.title || 'Trae需要您确认',
+    ...(dialog.questionIdentity ? { questionIdentity: dialog.questionIdentity } : {}),
     dialogType: dialog.type || 'approval',
     buttons: dialog.buttons || [],
     options: dialog.options || [],
     isCommandExec: dialog.isCommandExec || false,
     canAutoApprove: dialog.isCommandExec ? false : dialog.canAutoApprove === true,
-    command: dialog.command ? (dialog.nativePanel ? String(dialog.command) : String(dialog.command).slice(0, 1200)) : null,
+    command: dialog.command ? String(dialog.command) : null,
     approvalDecision: commandAssessment?.decision || null,
     commandRisk: commandAssessment?.risk || null,
     riskReasons: commandAssessment?.reasonCodes || [],
@@ -75,7 +77,7 @@ async function _confirmNativePanelDismissal(driver, expectedCommand, action, but
         var command = panel.querySelector('.commandText-rHrSgO');
         return nativeApprovalVisible(panel, true) && command
           && !panel.closest(excludedSelector)
-          && String(command.textContent || '').trim() === ${safeJsValue(expectedCommand)};
+          && String(command.textContent || '').trim() === ${JSON.stringify(expectedCommand)};
       });
     })()`,
     returnByValue: true
@@ -92,13 +94,16 @@ async function _confirmNativePanelDismissal(driver, expectedCommand, action, but
   return null;
 }
 
-async function checkForApprovalDialog(driver) {
+async function checkForApprovalDialog(driver, options = {}) {
   try {
     const result = await driver.client.send('Runtime.evaluate', {
       expression: `
         (function() {
+          var activeSessionMatches = ${activeSessionMatches.toString()};
+          if (!activeSessionMatches(${safeJsValue(options.expectedSessionId || null)})) return { transient: true, error: 'Active conversation changed before dialog observation' };
           var reviewButtonText = ${reviewQuestionButtonText.toString()};
           var isReviewScopeQuestionCard = ${isReviewScopeQuestionCard.toString()};
+          var reviewCardIdentity = ${reviewCardIdentity.toString()};
           var notificationSelector = ${safeJsValue(NOTIFICATION_SELECTOR)};
           var excludedPanelSelector = ${safeJsValue(EXCLUDED_PANEL_CLOSEST_SELECTOR)};
           var nativeApprovalVisible = ${nativeApprovalVisible.toString()};
@@ -263,6 +268,7 @@ async function checkForApprovalDialog(driver) {
             return {
               found: true,
               title: 'Review Scope',
+              questionIdentity: reviewCardIdentity(visibleCard),
               buttons: visibleReviewButtons.slice(0, 5),
               options: visibleOptions.slice(0, 8),
               type: 'review_scope_question',
@@ -372,7 +378,9 @@ async function checkForApprovalDialog(driver) {
     });
 
     const dialog = result.result?.value;
-    if (dialog && dialog.found) {
+    if (dialog?.transient) return { needsApproval: false, transient: true, error: dialog.error };
+    if (!dialog || typeof dialog.found !== 'boolean') return { needsApproval: false, transient: true, error: 'Approval observation did not return a complete result' };
+    if (dialog.found) {
       return _buildApprovalSnapshot(dialog);
     }
     return { needsApproval: false };
@@ -387,13 +395,14 @@ async function checkForApprovalDialog(driver) {
 }
 
 async function approveDialog(driver, action, options = {}) {
+  let actionDispatched = false;
   try {
-    const dialog = await driver.checkForApprovalDialog();
+    const dialog = await driver.checkForApprovalDialog({ expectedSessionId: options.expectedSessionId });
     if (dialog.transient) {
-      return { success: false, action, error: dialog.error, transient: true };
+      return { success: false, action, actionDispatched, error: dialog.error, transient: true };
     }
     if (!dialog.needsApproval) {
-      return { success: false, action, error: 'No dialog found to approve' };
+      return { success: false, action, actionDispatched, error: 'No dialog found to approve' };
     }
 
     const targetLabels = _getButtonLabelsForAction(action);
@@ -403,18 +412,43 @@ async function approveDialog(driver, action, options = {}) {
     if (options.expectedCommand !== undefined
       && (typeof expectedCommand !== 'string' || !expectedCommand
         || typeof dialog.command !== 'string' || dialog.command.trim() !== expectedCommand)) {
-      return { success: false, action, error: 'Current command approval no longer matches the authorized command' };
+      return { success: false, action, actionDispatched, error: 'Current command approval no longer matches the authorized command' };
     }
-    if (nativePanel && (typeof expectedCommand !== 'string' || !expectedCommand)) {
-      return { success: false, action, error: 'Native command approval requires the complete expected command' };
+    if (dialog.isCommandExec && (typeof expectedCommand !== 'string' || !expectedCommand)) {
+      return { success: false, action, actionDispatched, error: 'Native command approval requires the complete expected command' };
     }
 
+    const expectedNonCommand = options.expectedNonCommand;
+    if (expectedNonCommand && (dialog.isCommandExec || dialog.dialogType !== expectedNonCommand.dialogType ||
+        String(dialog.question || '').trim() !== expectedNonCommand.question)) {
+      return { success: false, action, actionDispatched, error: 'Non-command modal changed before click' };
+    }
+    const expectedQuestion = options.expectedQuestion;
+    const expectedOptions = options.expectedOptions || [];
+    const labels = (dialog.options || []).map(item => typeof item === 'string' ? item : item.label);
+    if (expectedQuestion !== undefined && (dialog.isCommandExec ||
+        String(dialog.question || '').replace(/\s+/g, ' ').trim() !== expectedQuestion ||
+        dialog.dialogType !== options.expectedDialogType ||
+        (options.expectedQuestionIdentity && options.expectedQuestionIdentity !== dialog.questionIdentity) ||
+        JSON.stringify(labels) !== JSON.stringify(expectedOptions))) {
+      return { success: false, action, actionDispatched, error: 'Current question changed before click' };
+    }
+
+    if (options.shouldProceed && !options.shouldProceed()) return { success: false, action, actionDispatched, error: 'Task interaction changed before native dispatch' };
+    // A lost Runtime.evaluate response is not proof that the event was never
+    // dispatched. Only a structured, explicit clicked:false clears the guard.
+    actionDispatched = true;
     const result = await driver.client.send('Runtime.evaluate', {
       expression: `
         (function() {
           var reviewButtonText = ${reviewQuestionButtonText.toString()};
           var targetLabels = ${JSON.stringify(targetLabels)};
           var action = ${JSON.stringify(action)};
+          var activeSessionMatches = ${activeSessionMatches.toString()};
+          if (!activeSessionMatches(${safeJsValue(options.expectedSessionId || null)})) {
+            return { clicked: false, error: 'Active conversation changed before click' };
+          }
+
           if (${nativePanel}) {
             var nativeApprovalVisible = ${nativeApprovalVisible.toString()};
             var excludedPanelSelector = ${safeJsValue(EXCLUDED_PANEL_CLOSEST_SELECTOR)};
@@ -422,7 +456,9 @@ async function approveDialog(driver, action, options = {}) {
             var inspectNativeCommandPanel = function(panel) {
               return rawInspectNativeCommandPanel(panel, excludedPanelSelector, null);
             };
-            var expectedCommand = ${safeJsValue(expectedCommand)};
+            // Exact authorization includes internal newlines and tabs. JSON
+            // serialization preserves them, unlike the generic text sanitizer.
+            var expectedCommand = ${JSON.stringify(expectedCommand)};
             var pendingPanels = Array.from(document.querySelectorAll(${safeJsValue(NATIVE_COMMAND_PANEL_SELECTOR)}))
               .map(inspectNativeCommandPanel).filter(Boolean);
             if (pendingPanels.length !== 1 || pendingPanels[0].command !== expectedCommand) {
@@ -434,6 +470,63 @@ async function approveDialog(driver, action, options = {}) {
             if (!target) return { clicked: false, error: 'No enabled native approval action found' };
             target.node.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, composed: true }));
             return { clicked: true, buttonText: target.label };
+          }
+          if (${dialog.isCommandExec === true}) {
+            var inspectInlineCommandCard = ${inspectInlineCommandCard.toString()};
+            var cards = Array.from(document.querySelectorAll('.icd-run-command-card-v2.icd-card-container-active, [class*="run-command-card"][class*="active"]'))
+              .map(function(card) { return inspectInlineCommandCard(card, ${safeJsValue(EXCLUDED_PANEL_CLOSEST_SELECTOR)}, ${safeJsValue(DIALOG_BUTTON_SELECTOR)}); })
+              .filter(Boolean);
+            if (cards.length !== 1 || cards[0].command !== ${JSON.stringify(expectedCommand)}) {
+              return { clicked: false, error: 'Inline command approval changed before click' };
+            }
+            var scopedTargets = cards[0].actions.filter(function(item) {
+              return targetLabels.some(function(label) { return label.toLowerCase() === item.label.toLowerCase(); });
+            });
+            if (scopedTargets.length !== 1) return { clicked: false, error: 'No unique enabled inline approval action' };
+            scopedTargets[0].node.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, composed: true }));
+            return { clicked: true, buttonText: scopedTargets[0].label };
+          }
+          if (${expectedQuestion !== undefined}) {
+            var exactReviewCards = ${exactReviewCards.toString()};
+            var reviewCardIdentity = ${reviewCardIdentity.toString()};
+            var isReviewScopeQuestionCard = ${isReviewScopeQuestionCard.toString()};
+            var exactCards = exactReviewCards(${safeJsValue(REVIEW_QUESTION_CARD_SELECTOR)},
+              '.icd-checkbox-item-container, .icd-ask-user-question-option-container, .ask-user-single-choice-item, [class*="single-choice"], [class*="checkbox-item"], [role="radio"], [role="option"]',
+              ${safeJsValue(NATIVE_REVIEW_OPTION_SELECTOR)}, ${safeJsValue(EXCLUDED_PANEL_CLOSEST_SELECTOR)}, isReviewScopeQuestionCard, reviewButtonText, reviewCardIdentity);
+            if (exactCards.length !== 1 || ${safeJsValue(expectedQuestion)} !== 'Review Scope' ||
+                (${safeJsValue(options.expectedQuestionIdentity || null)} && exactCards[0].identity !== ${safeJsValue(options.expectedQuestionIdentity || null)}) ||
+                JSON.stringify(exactCards[0].options.map(function(item) { return item.label; })) !== JSON.stringify(${safeJsValue(expectedOptions)})) {
+              return { clicked: false, error: 'Question options changed before click' };
+            }
+            var cancelTargets = exactCards[0].actions.filter(function(item) {
+              return targetLabels.some(function(label) { return label.toLowerCase() === item.label.toLowerCase(); });
+            });
+            if (cancelTargets.length !== 1 || !/^(取消|Cancel|Dismiss|Close)$/i.test(cancelTargets[0].label)) {
+              return { clicked: false, error: 'No unique enabled question dismissal action' };
+            }
+            cancelTargets[0].node.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, composed: true }));
+            return { clicked: true, buttonText: cancelTargets[0].label };
+          }
+          if (${Boolean(expectedNonCommand)}) {
+            var expectedModal = ${safeJsValue(expectedNonCommand || null)};
+            var modalCandidates = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], .modal, .modal-overlay, [class*="dialog"], .monaco-dialog'))
+              .filter(function(modal) {
+                if (!modal || modal.offsetParent === null || modal.closest(${safeJsValue(EXCLUDED_PANEL_CLOSEST_SELECTOR)}) ||
+                    (modal.className || 'modal') !== expectedModal.dialogType) return false;
+                var title = modal.querySelector('.monaco-dialog-title') || modal.querySelector('[class*="title"]') || modal.querySelector('[role="heading"]') || modal;
+                var text = (title.textContent || '').trim().substring(0, 200);
+                return text === expectedModal.question && !/执行|运行|命令|command/i.test(text);
+              });
+            if (modalCandidates.length !== 1) return { clicked: false, error: 'Non-command modal is no longer unique' };
+            var modalActions = Array.from(modalCandidates[0].querySelectorAll(${safeJsValue(DIALOG_BUTTON_SELECTOR)})).filter(function(button) {
+              var text = (button.innerText || button.textContent || '').trim();
+              return button.offsetParent !== null && !button.disabled && button.getAttribute('disabled') == null &&
+                button.getAttribute('aria-disabled') !== 'true' &&
+                targetLabels.some(function(label) { return label.toLowerCase() === text.toLowerCase(); });
+            });
+            if (modalActions.length !== 1) return { clicked: false, error: 'No unique enabled modal action' };
+            modalActions[0].dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, composed: true }));
+            return { clicked:true, buttonText:(modalActions[0].innerText || modalActions[0].textContent || '').trim() };
           }
           function isNegativeMatch(text) {
             if (!text) return false;
@@ -524,7 +617,6 @@ async function approveDialog(driver, action, options = {}) {
             btn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: 0, buttons: 1, pointerType: 'mouse' }));
             btn.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: 0, buttons: 1, pointerType: 'mouse' }));
             btn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, clientX: cx, clientY: cy }));
-            btn.click();
             return { clicked: true, buttonText: (btn.innerText || btn.textContent || '').trim() };
           }
 
@@ -557,17 +649,19 @@ async function approveDialog(driver, action, options = {}) {
     });
 
     const clickResult = result.result?.value || {};
+    actionDispatched = clickResult.clicked !== false;
     if (clickResult.clicked) {
       if (nativePanel) {
         const dismissalFailure = await _confirmNativePanelDismissal(driver, expectedCommand, action, clickResult.buttonText);
-        if (dismissalFailure) return dismissalFailure;
+        if (dismissalFailure) return { ...dismissalFailure, actionDispatched: true };
       } else {
         await sleep(driver.config.postActionDelayMs);
       }
-      const dialogAfter = await driver.checkForApprovalDialog();
+      const dialogAfter = await driver.checkForApprovalDialog({ expectedSessionId: options.expectedSessionId });
       if (dialogAfter.transient || dialogAfter.needsApproval !== false) {
         return {
           success: false,
+          actionDispatched,
           action,
           buttonClicked: clickResult.buttonText,
           error: dialogAfter.error || 'Dialog remained visible after click'
@@ -575,6 +669,7 @@ async function approveDialog(driver, action, options = {}) {
       }
       return {
         success: true,
+        actionDispatched,
         action,
         buttonClicked: clickResult.buttonText
       };
@@ -582,12 +677,13 @@ async function approveDialog(driver, action, options = {}) {
 
     return {
       success: false,
+      actionDispatched,
       action,
       error: clickResult.error || 'Failed to click button',
       searchedLabels: clickResult.searchedLabels
     };
   } catch (e) {
-    return { success: false, action, error: e.message };
+    return { success: false, action, actionDispatched, error: e.message };
   }
 }
 

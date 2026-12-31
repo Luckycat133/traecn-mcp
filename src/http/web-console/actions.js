@@ -13,6 +13,7 @@
       SessionChangedError,
       createIdempotencyKey,
       safeErrorMessage,
+      State,
     } = deps;
 
     class ConsoleActions {
@@ -195,6 +196,18 @@
       }
 
       async taskAction(task, action, body) {
+        if (action === 'review' || action === 'interaction') {
+          const live = this.state.tasks[task.taskId];
+          const identity = action === 'review' ? task.interactionRequestId : task.interaction?.interactionRequestId;
+          if (!identity || !live || live.stale || State.isPersistencePending(live) ||
+              live.status !== (action === 'review' ? 'awaiting_review' : 'approval_required') ||
+              identity !== (action === 'review' ? live.interactionRequestId : live.interaction?.interactionRequestId)) {
+            this.notice(`interaction-${task.taskId}`, 'warning', '交互已变化', '原交互已过期或缺少精确 ID，已刷新任务。');
+            await this.fetchTask(task.taskId);
+            return;
+          }
+          body = { ...body, interactionRequestId: identity };
+        }
         try {
           await this.request(`/api/task/${encodeURIComponent(task.taskId)}/${action}`, {
             method: 'POST',
@@ -227,9 +240,9 @@
           return;
         }
         await this.taskAction(task, 'interaction', {
+          ...extra,
           interactionRequestId: task.interaction.interactionRequestId,
           action,
-          ...extra,
         });
       }
 

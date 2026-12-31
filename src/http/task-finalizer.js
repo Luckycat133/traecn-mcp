@@ -8,10 +8,11 @@
 
 const crypto = require('crypto');
 const { TraeCNAutomationError } = require('../cdp/errors');
+const { interactionContentFingerprint } = require('./interaction-checkpoint');
 
 async function finalizeBackgroundTask(ctx, taskId, task, status, payload = {}) {
   if (ctx._shutdownInProgress) return false;
-  if (task.cancelRequested && status !== 'cancelled') return false;
+  if ((task.cancelRequested || task.interactionResolutionPending) && status !== 'cancelled') return false;
   if (
     task.statePersistencePending &&
     task.statePersistencePending.status !== status &&
@@ -61,6 +62,8 @@ async function commitBackgroundTaskState(ctx, taskId, task, status, payload = {}
   const previousStatus =
     pendingCancellation?.previousStatus || pendingState?.previousStatus || task.status;
   task.status = status;
+  if (status !== 'approval_required') delete task.interactionResolutionPending;
+  if (status === 'awaiting_review' && previousStatus !== status) delete task.reviewInteractionRequestId;
   delete task.acceptancePersistencePending;
   if (status === 'cancelled' && payload.cancelRequested === true) {
     task.cancelRequested = true;
@@ -70,7 +73,10 @@ async function commitBackgroundTaskState(ctx, taskId, task, status, payload = {}
     task.completedAt = task.completedAt || new Date().toISOString();
   }
   if (['approval_required', 'awaiting_review'].includes(status)) {
-    if ((!pendingState && previousStatus !== status) || !task.interactionRequestId) {
+    const changed = !pendingState && payload.result !== undefined &&
+      interactionContentFingerprint(status, task.result) !== interactionContentFingerprint(status, payload.result);
+    if ((!pendingState && previousStatus !== status) || changed || !task.interactionRequestId) {
+      if (status === 'awaiting_review') delete task.reviewInteractionRequestId;
       task.interactionRequestId = `interaction-${crypto.randomUUID()}`;
     }
   } else {
@@ -297,6 +303,7 @@ async function continueReviewedTask(ctx, taskId, task, decision, notes = '') {
   ) {
     return { taskId, status: task.status };
   }
+  task.reviewInteractionRequestId = task.interactionRequestId || null;
   task.reviewDecision = decision;
   task.reviewNotes = notes;
 
@@ -414,6 +421,11 @@ function historyTaskStatusResponse(record) {
     stepCount: Array.isArray(record.steps) ? record.steps.length : 0,
   };
 
+  if (record.metadata?.interactionResolutionPending) {
+    response.interactionResolutionPending = true;
+    response.result = null;
+    return response;
+  }
   if (record.result) {
     if (record.result.error) {
       response.error = record.result.error;

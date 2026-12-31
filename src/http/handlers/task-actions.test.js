@@ -22,6 +22,7 @@ function makeContext(task, driverOverrides = {}) {
       question: task?.result?.question || task?.result?.text || '',
       command: task?.result?.command || null,
       isCommandExec: Boolean(task?.result?.command),
+      options: task?.result?.options || [],
     }),
     answerQuestionDialog: async (answer) => {
       calls.push(['answer', answer]);
@@ -44,14 +45,10 @@ function makeContext(task, driverOverrides = {}) {
       calls.push(['lock']);
       return action();
     },
-    _resumeApprovalRequiredTasksAfterDialogAnswer: (answer, result, expectedTaskId) => {
-      calls.push(['resume-answer', answer, expectedTaskId]);
-      return [expectedTaskId];
-    },
-    _resumeApprovalRequiredTasksAfterInteraction: (action, dialog, result, expectedTaskId) => {
-      calls.push(['resume-interaction', action, dialog.command, expectedTaskId]);
-      return [expectedTaskId];
-    },
+    _persistActiveQueue: () => { calls.push(['persist']); return true; },
+    taskHistoryStore: { recordStep: (taskId, action, details) => calls.push(['history', taskId, action, details]) },
+    _syncTaskHistoryMirror: () => {},
+    _ensureBackgroundPolling: () => {},
     _json(_req, res, data, statusCode = 200) {
       res.statusCode = statusCode;
       res._body = JSON.stringify(data);
@@ -125,6 +122,7 @@ test('visible interaction matching is fail-closed for command and question ident
     visibleInteractionMatches(commandTask, {
       needsApproval: true,
       dialogType: 'command_approval',
+      isCommandExec: true,
       command: 'npm test',
     }),
     true
@@ -301,7 +299,9 @@ asyncTest('question answer resolves and resumes only the exact task identity', a
   assert.strictEqual(result.res.statusCode, 200);
   assert.deepStrictEqual(result.body.resumedTaskIds, ['task-answer']);
   assert.ok(setup.calls.some((call) => call[0] === 'answer' && call[1] === 'Current workspace'));
-  assert.ok(setup.calls.some((call) => call[0] === 'resume-answer' && call[2] === 'task-answer'));
+  assert.equal(task.status, 'executing');
+  assert.ok(setup.calls.some(call => call[0] === 'history' && call[1] === 'task-answer' && call[2] === 'dialog_answered'));
+  assert.equal(setup.calls.filter(call => call[0] === 'persist').length, 3);
 });
 
 asyncTest(
@@ -395,9 +395,11 @@ asyncTest('exact command approval audits and resumes only the named task', async
   assert.ok(setup.calls.some((call) => call[0] === 'approve' && call[1] === 'approve'));
   assert.ok(
     setup.calls.some(
-      (call) => call[0] === 'resume-interaction' && call[3] === 'task-command-success'
+      (call) => call[0] === 'history' && call[1] === 'task-command-success' && call[2] === 'dialog_resolved'
     )
   );
+  assert.equal(task.status, 'executing');
+  assert.equal(setup.calls.filter(call => call[0] === 'persist').length, 3);
   assert.strictEqual(setup.audits.at(-1).resource, 'trae:task:task-command-success');
   assert.strictEqual(setup.audits.at(-1).params.reason, 'Run the repository tests');
 });

@@ -85,7 +85,8 @@
 
   function isPersistencePending(task) {
     return task?.statePersistencePending === true || task?.cancelPersistencePending === true ||
-      task?.acceptancePersistencePending === true || task?.submissionPending === true;
+      task?.acceptancePersistencePending === true || task?.submissionPending === true ||
+      task?.interactionResolutionPending === true;
   }
 
   function normalizeOption(option) {
@@ -218,7 +219,13 @@
     const submissionPending =
       hasOwn(value, 'submissionPending') || snapshotUpdate
         ? value.submissionPending === true : prior.submissionPending === true;
-    const pending = statePersistencePending || cancelPersistencePending || acceptancePersistencePending || submissionPending;
+    const interactionResolutionPending =
+      hasOwn(value, 'interactionResolutionPending') || snapshotUpdate
+        ? value.interactionResolutionPending === true : prior.interactionResolutionPending === true;
+    const interactionRecoveryRequired = interactionResolutionPending &&
+      (hasOwn(value, 'interactionRecoveryRequired') || snapshotUpdate
+        ? value.interactionRecoveryRequired === true : prior.interactionRecoveryRequired === true);
+    const pending = statePersistencePending || cancelPersistencePending || acceptancePersistencePending || submissionPending || interactionResolutionPending;
     let status = normalizeStatus(value.status, prior.status || 'unknown');
     if (pending && isTerminalStatus(status)) {
       status = isActiveStatus(prior.status) ? prior.status : 'executing';
@@ -233,7 +240,11 @@
       : prior.createdAt || value.timestamp || null;
     const createdAtMs = toTimestamp(createdAt, asNumber(value.createdAtMs, prior.createdAtMs || 0));
     const identity = explicitInteractionIdentity(value);
-    const identityChanged = identity !== undefined && identity !== prior.interaction?.interactionRequestId;
+    const priorIdentity = prior.interactionRequestId || prior.interaction?.interactionRequestId || null;
+    const interactionRequestId = pending || !isAttentionStatus(status) ? null
+      : identity !== undefined ? identity
+        : authoritative || status !== prior.status ? null : priorIdentity;
+    const identityChanged = interactionRequestId !== priorIdentity;
     const resetResult = authoritative || identityChanged || (snapshotUpdate && status !== prior.status);
     const result = pending ? null : normalizeResult(value, resetResult ? null : prior.result || null);
     const message = asString(
@@ -260,9 +271,12 @@
       cancelPersistencePending,
       acceptancePersistencePending,
       submissionPending,
+      interactionResolutionPending,
+      interactionRecoveryRequired,
+      interactionRequestId,
       reviewRequired: value.reviewRequired === true || status === 'awaiting_review',
       context: normalizeContext(value, prior.context),
-      interaction: pending ? null : normalizeInteraction(value, status, authoritative || identityChanged ? null : prior.interaction),
+      interaction: pending ? null : normalizeInteraction({ ...value, interactionRequestId }, status, authoritative || identityChanged ? null : prior.interaction),
       queueDetails: hasOwn(value, 'queueDetails')
         ? asObject(value.queueDetails)
         : prior.queueDetails || null,

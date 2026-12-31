@@ -1,5 +1,7 @@
 'use strict';
 
+const { defaultQuestionDialogAnswer } = require('../shared/interaction-choice');
+
 /**
  * QueueStateMachine — owns task lifecycle states, queue-snapshot flicker
  * grace, deadline extensions, per-task atomic claims, and result
@@ -192,22 +194,7 @@ class QueueStateMachine {
   }
 
   defaultQuestionDialogAnswer(result = {}, action = 'auto') {
-    if (action && !['auto', 'trust', 'allow', 'confirm', 'approve'].includes(String(action).toLowerCase())) {
-      return String(action).replace(/^answer:/i, '').trim();
-    }
-    const options = Array.isArray(result.options) ? result.options : [];
-    const labels = options
-      .map((option) =>
-        typeof option === 'string' ? option : option.label || option.description || ''
-      )
-      .filter(Boolean);
-    return (
-      labels.find((label) =>
-        /current|workspace|uncommitted|staged|工作区|未提交/i.test(label)
-      ) ||
-      labels[0] ||
-      'Current workspace changes'
-    );
+    return defaultQuestionDialogAnswer(result, action);
   }
 
   _hasMeaningfulResultText(text) {

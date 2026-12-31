@@ -269,8 +269,8 @@ class DomDriver {
     return responseModule._pollResponseState(this, options);
   }
 
-  async checkForApprovalDialog() {
-    return dialogsModule.checkForApprovalDialog(this);
+  async checkForApprovalDialog(options = {}) {
+    return dialogsModule.checkForApprovalDialog(this, options);
   }
 
   _assessCommandApproval(command) {
@@ -306,8 +306,8 @@ class DomDriver {
     return dialogsModule.approveDialog(this, action, options);
   }
 
-  async answerQuestionDialog(answer) {
-    return answerQuestionModule.answerQuestionDialog(this, answer);
+  async answerQuestionDialog(answer, options = {}) {
+    return answerQuestionModule.answerQuestionDialog(this, answer, options);
   }
 
   /**

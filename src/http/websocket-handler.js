@@ -641,6 +641,7 @@ class WebSocketHandler {
     for (const key of PERSISTENCE_FLAGS) {
       if (update[key]) globalMessage[key] = true;
     }
+    if (update.interactionRecoveryRequired) globalMessage.interactionRecoveryRequired = true;
 
     for (const clientInfo of this.globalEventListeners) {
       this._sendJson(clientInfo.ws, globalMessage);

@@ -207,7 +207,7 @@ function approvalBody(expectedCommand = command) {
       await handleResolveInteraction(request(approvalBody()), res, f.gateway);
       assert.strictEqual(res.status, 200);
       assert.deepStrictEqual(res.body.resumedTaskIds, ['current']);
-      assert.deepStrictEqual(f.calls.decisions, [{ action: 'approve', options: { expectedCommand: command } }]);
+      assert.deepStrictEqual(f.calls.decisions, [{ action: 'approve', options: { expectedCommand: command, expectedSessionId: 'native-current' } }]);
       assert.strictEqual(f.calls.activeReads, 1);
       assert.strictEqual(newer.status, 'approval_required');
       assert.strictEqual(f.gateway.uiActionInFlight, 0);
@@ -267,14 +267,14 @@ function approvalBody(expectedCommand = command) {
     try {
       f.gateway.driver.approveDialog = async (_action, options) => {
         f.calls.decisions.push({ action: 'approve', options });
-        return { success: false, error: 'approval_command_mismatch' };
+        return { success: false, actionDispatched: false, error: 'approval_command_mismatch' };
       };
       const failed = {};
       const body = { ...approvalBody(), interactionRequestId: current.interactionRequestId };
       await handleTaskInteraction(request(body), failed, f.gateway, current.taskId);
       assert.strictEqual(failed.status, 409);
       assert.strictEqual(current.status, 'approval_required');
-      assert.strictEqual(f.calls.persist, 0);
+      assert.strictEqual(f.calls.persist, 2); // prepared intent, then proven pre-click rollback
       f.gateway.driver.approveDialog = async (action, options) => {
         f.calls.decisions.push({ action, options }); return { success: true };
       };
@@ -312,6 +312,7 @@ function approvalBody(expectedCommand = command) {
       const other = task('other-question', { soloChat: { sessionId: 'native-other' }, result: { dialogType: 'review_scope_question', question } });
       const f = fixture([current, other]);
       f.active('native-current');
+      f.gateway.driver.checkForApprovalDialog = async () => ({ needsApproval: true, isCommandExec: false, dialogType: 'review_scope_question', question: current.result.question });
       try {
         const res = {};
         await handleResolveInteraction(request({ action: 'answer', answer: 'Code only' }), res, f.gateway);
