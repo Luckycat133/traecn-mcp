@@ -1,6 +1,9 @@
 'use strict';
 
 const assert = require('assert');
+const { EventEmitter, once } = require('events');
+const http = require('http');
+const { WebSocketServer } = require('ws');
 const { CDPClient, BrowserCDPClient, CDPSession, __setWebSocketForTesting } = require('./client');
 
 let passed = 0;
@@ -37,12 +40,6 @@ test('CDPClient send throws when not connected', () => {
   }, /not connected/i);
 });
 
-test('CDPClient close does not throw when not connected', async () => {
-  const client = new CDPClient('ws://localhost:9222/devtools/page/abc');
-  await client.close();
-  assert.strictEqual(client.isConnected, false);
-});
-
 test('CDPClient on/off registers event handlers', () => {
   const client = new CDPClient('ws://localhost:9222/devtools/page/abc');
   const handler = () => {};
@@ -65,11 +62,6 @@ test('BrowserCDPClient send throws when not connected', () => {
   assert.throws(() => {
     client.send('Target.getTargets', {});
   }, /not connected/i);
-});
-
-test('BrowserCDPClient close does not throw when not connected', async () => {
-  const client = new BrowserCDPClient('ws://localhost:9222/devtools/browser/abc');
-  await client.close();
 });
 
 test('CDPSession constructor sets properties', () => {
@@ -108,28 +100,24 @@ async function waitFor(predicate, timeoutMs = 500, intervalMs = 5) {
 }
 
 // Mock the WebSocket class to avoid real network calls.
-class MockWebSocket {
+class MockWebSocket extends EventEmitter {
   static instances = [];
   constructor(url) {
+    super();
     this.url = url;
     this.readyState = 0; // CONNECTING
-    this.listeners = {};
+    this.sent = [];
     MockWebSocket.instances.push(this);
-  }
-  on(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); }
-  once(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); }
-  removeListener(ev, fn) {
-    if (!this.listeners[ev]) return;
-    this.listeners[ev] = this.listeners[ev].filter(h => h !== fn);
-  }
-  emit(ev, ...args) {
-    for (const fn of (this.listeners[ev] || []).slice()) fn(...args);
   }
   close(code = 1000, reason = '') {
     this.readyState = 3; // CLOSED
     this.emit('close', code, Buffer.from(reason));
   }
-  send() {}
+  send(data, callback) {
+    this.sent.push(JSON.parse(data));
+    callback?.();
+  }
+  reply(message) { this.emit('message', Buffer.from(JSON.stringify(message))); }
   triggerOpen() { this.readyState = 1; this.emit('open'); }
   triggerError(err) { this.emit('error', err); }
   // Auto-fail after a small delay if never opened — simulates a server that
@@ -142,6 +130,15 @@ class MockWebSocket {
 }
 
 (async () => {
+  for (const Client of [CDPClient, BrowserCDPClient]) {
+    await asyncTest(`${Client.name} close is idempotent when not connected`, async () => {
+      const client = new Client('ws://test/never-connected');
+      await client.close();
+      await client.close();
+      assert.strictEqual(client.isConnected, false);
+    });
+  }
+
   // Inject the mock WebSocket via the test seam exposed by client.js.
   __setWebSocketForTesting(MockWebSocket);
 
@@ -247,22 +244,443 @@ class MockWebSocket {
     await client.close();
   });
 
+  for (const Client of [CDPClient, BrowserCDPClient]) {
+    const name = Client.name;
+
+    await asyncTest(`${name} shares an in-flight connection and never replaces a healthy socket`, async () => {
+      MockWebSocket.instances = [];
+      const client = new Client('ws://test/shared');
+      try {
+        const pair = [client.connect(), client.connect()];
+        for (const ws of MockWebSocket.instances) ws.triggerOpen();
+        await Promise.all(pair);
+        const third = client.connect();
+        for (const ws of MockWebSocket.instances.filter(ws => ws.readyState === 0)) ws.triggerOpen();
+        await third;
+        assert.strictEqual(MockWebSocket.instances.length, 1);
+      } finally {
+        await client.close();
+        // The fake's unowned sockets have no OS resources. Close them too,
+        // without masking the duplicate-connection assertion on the old code.
+        for (const ws of MockWebSocket.instances) {
+          if (ws.readyState !== 3) {
+            try { ws.close(); } catch { /* stale mock socket */ }
+          }
+        }
+      }
+    });
+
+    await asyncTest(`${name} close cancels a connecting socket before its delayed error and close`, async () => {
+      MockWebSocket.instances = [];
+      const client = new Client('ws://test/connecting');
+      const outcome = observed(client.connect());
+      const socket = MockWebSocket.instances[0];
+      socket.close = () => { socket.readyState = 2; };
+      await client.close();
+      assert.strictEqual(client.isConnected, false);
+      assert.doesNotThrow(() => socket.triggerError(new Error('handshake aborted')));
+      socket.readyState = 3;
+      assert.doesNotThrow(() => socket.emit('close', 1006));
+      const settled = await Promise.race([outcome, flush()]);
+      assert.strictEqual(settled?.error?.code, 'CDP_DISCONNECTED');
+    });
+
+    await asyncTest(`${name} close during reconnect does not schedule another attempt`, async () => {
+      MockWebSocket.instances = [];
+      const events = [];
+      const client = new Client('ws://test/reconnecting', {
+        reconnect: { enabled: true, maxAttempts: 3, baseDelayMs: 5, maxDelayMs: 10 }
+      });
+      for (const type of ['reconnect-attempt', 'reconnect-success', 'reconnect-error']) {
+        client.on(type, () => events.push(type));
+      }
+      try {
+        await openMock(client);
+        MockWebSocket.instances[0].close(1006);
+        await waitFor(() => MockWebSocket.instances.length >= 2, 1500);
+        const eventCount = events.length;
+        await client.close();
+        await new Promise(resolve => setTimeout(resolve, 50));
+        assert.strictEqual(MockWebSocket.instances.length, 2);
+        assert.strictEqual(events.length, eventCount, 'closing is not a reconnect failure or success');
+      } finally {
+        // Cleanup even against the broken implementation, which requeues after close().
+        client._reconnect.maxAttempts = 0;
+        await client.close();
+        await flush();
+      }
+    });
+
+    await asyncTest(`${name} a reconnect-attempt listener can synchronously cancel the timer`, async () => {
+      MockWebSocket.instances = [];
+      const client = new Client('ws://test/close-from-event', {
+        reconnect: { enabled: true, baseDelayMs: 5 }
+      });
+      try {
+        const socket = await openMock(client);
+        client.on('reconnect-attempt', () => client.close());
+        socket.close(1006);
+        await new Promise(resolve => setTimeout(resolve, 50));
+        assert.strictEqual(MockWebSocket.instances.length, 1);
+        assert.strictEqual(client._reconnectTimer, null);
+      } finally {
+        client._reconnect.maxAttempts = 0;
+        await client.close();
+      }
+    });
+
+    await asyncTest(`${name} closing promptly rejects all pending commands even before the peer closes`, async () => {
+      MockWebSocket.instances = [];
+      const client = new Client('ws://test/pending-close');
+      const socket = await openMock(client);
+      const outcome = observed(client.send('Runtime.evaluate'));
+      socket.close = () => { socket.readyState = 2; };
+      try {
+        await client.close();
+        const settled = await Promise.race([outcome, flush()]);
+        assert.strictEqual(settled?.error?.code, 'CDP_DISCONNECTED');
+        assert.strictEqual(client._pending.size, 0);
+      } finally {
+        socket.readyState = 3;
+        socket.emit('close', 1000);
+      }
+    });
+
+    await asyncTest(`${name} synchronous WebSocket write failure releases only the affected command`, async () => {
+      MockWebSocket.instances = [];
+      const client = new Client('ws://test/send-error');
+      const socket = await openMock(client);
+      try {
+        const healthy = observed(client.send('Target.getTargets'));
+        const healthyId = socket.sent.at(-1).id;
+        const failure = new Error('write failed');
+        socket.send = () => { throw failure; };
+        await assert.rejects(client.send('Runtime.evaluate'), error => error === failure);
+        assert.strictEqual(client._pending.size, 1);
+        socket.reply({ id: healthyId, result: { retained: true } });
+        assert.deepStrictEqual(await healthy, { value: { retained: true } });
+        assert.strictEqual(client._pending.size, 0);
+      } finally {
+        await client.close();
+      }
+    });
+
+    await asyncTest(`${name} asynchronous WebSocket write failure releases the RPC immediately`, async () => {
+      MockWebSocket.instances = [];
+      const client = new Client('ws://test/async-write-error');
+      const socket = await openMock(client);
+      try {
+        const failure = new Error('write failed');
+        let callback;
+        socket.send = (_message, onSent) => { callback = onSent; };
+        const failed = observed(client.send('Runtime.enable'));
+        callback?.(failure);
+        const settled = await Promise.race([failed, flush()]);
+        assert.strictEqual(settled?.error, failure);
+        assert.strictEqual(client._pending.size, 0);
+      } finally {
+        await client.close();
+      }
+    });
+
+    await asyncTest(`${name} manual reconnect retires an already-closing peer before its close event`, async () => {
+      MockWebSocket.instances = [];
+      const client = new Client('ws://test/peer-closing');
+      const previous = await openMock(client);
+      const oldRequest = observed(client.send('Runtime.evaluate'));
+      previous.readyState = 2;
+      previous.close = () => {}; // Peer has started closing but has not completed the handshake.
+      const current = await openMock(client);
+      try {
+        const settled = await Promise.race([oldRequest, flush()]);
+        assert.strictEqual(settled?.error?.code, 'CDP_DISCONNECTED');
+        assert.strictEqual(client._pending.size, 0);
+        const command = observed(client.send('Target.getTargets'));
+        previous.readyState = 3;
+        previous.emit('close', 1006);
+        current.reply({ id: current.sent.at(-1).id, result: { current: true } });
+        assert.deepStrictEqual(await command, { value: { current: true } });
+      } finally {
+        previous.emit('close', 1006);
+        await client.close();
+      }
+    });
+
+    await asyncTest(`${name} manual connect after a failed handshake ignores the old socket's delayed close`, async () => {
+      MockWebSocket.instances = [];
+      const client = new Client('ws://test/failed-handshake', {
+        reconnect: { enabled: true, baseDelayMs: 10 }
+      });
+      try {
+        const first = observed(client.connect());
+        const previous = MockWebSocket.instances[0];
+        previous.close = () => { previous.readyState = 2; };
+        const error = new Error('handshake failed');
+        previous.triggerError(error);
+        assert.strictEqual((await first).error, error);
+        const current = await openMock(client);
+        const pending = observed(client.send('Target.getTargets'));
+        previous.readyState = 3;
+        previous.emit('close', 1006);
+        current.reply({ id: current.sent.at(-1).id, result: { current: true } });
+        assert.deepStrictEqual(await pending, { value: { current: true } });
+        await new Promise(resolve => setTimeout(resolve, 30));
+        assert.strictEqual(MockWebSocket.instances.length, 2);
+        assert.strictEqual(client._reconnectTimer, null);
+      } finally {
+        client._reconnect.maxAttempts = 0;
+        await client.close();
+      }
+    });
+
+    await asyncTest(`${name} a retired socket cannot settle or disconnect a reopened client`, async () => {
+      MockWebSocket.instances = [];
+      const client = new Client('ws://test/retired');
+      const events = [];
+      for (const type of ['disconnect', 'error']) client.on(type, () => events.push(type));
+      try {
+        const previous = await openMock(client);
+        previous.close = () => { previous.readyState = 2; };
+        await client.close();
+        const current = await openMock(client);
+        assert.notStrictEqual(current, previous);
+        const result = observed(client.send('Target.getTargets'));
+        const id = current.sent.at(-1).id;
+        previous.reply({ id, result: { stale: true } });
+        previous.triggerError(new Error('late close error'));
+        previous.readyState = 3;
+        previous.emit('close', 1006);
+        assert.deepStrictEqual(events, []);
+        assert.strictEqual(client._pending.size, 1);
+        current.reply({ id, result: { current: true } });
+        assert.deepStrictEqual(await result, { value: { current: true } });
+        assert.strictEqual(client.isConnected, true);
+      } finally {
+        await client.close();
+      }
+    });
+  }
+
+  await asyncTest('BrowserCDPClient cannot publish a session after the owning socket closed', async () => {
+    MockWebSocket.instances = [];
+    const client = new BrowserCDPClient('ws://test/late-session');
+    const socket = await openMock(client);
+    const attached = observed(client.attachToTarget('target'));
+    const request = socket.sent.at(-1);
+    socket.reply({ id: request.id, result: { sessionId: 'session-old' } });
+    await client.close();
+    const settled = await attached;
+    assert.strictEqual(settled.error?.code, 'CDP_DISCONNECTED');
+    assert.strictEqual(client._sessions.size, 0);
+  });
+
+  await asyncTest('BrowserCDPClient close attempts target cleanup but cannot wait on missing session acknowledgements', async () => {
+    MockWebSocket.instances = [];
+    const client = new BrowserCDPClient('ws://test/sessions');
+    const socket = await openMock(client);
+    const attached = client.attachToTarget('target');
+    socket.reply({ id: socket.sent.at(-1).id, result: { sessionId: 'session-old' } });
+    const session = await attached;
+    const command = observed(session.send('Runtime.evaluate'));
+    const closing = client.close();
+    const settled = await Promise.race([command, flush()]);
+    try {
+      assert.strictEqual(settled?.error?.code, 'CDP_DISCONNECTED');
+      assert.strictEqual(client._sessions.size, 0);
+      assert.strictEqual(session._pending.size, 0);
+      assert.strictEqual(socket.sent.filter(message => message.method === 'Target.closeTarget').length, 1);
+      assert.strictEqual(client.isConnected, false);
+      await closing;
+      const reopened = await openMock(client);
+      await assert.rejects(session.send('Runtime.evaluate'), error => error.code === 'CDP_NOT_CONNECTED');
+      assert.strictEqual(reopened.sent.length, 0);
+    } finally {
+      if (socket.readyState !== 3) socket.close();
+      await closing;
+      await client.close();
+    }
+  });
+
+  await asyncTest('BrowserCDPClient ignores a reply belonging to an unknown session', async () => {
+    MockWebSocket.instances = [];
+    const client = new BrowserCDPClient('ws://test/session-routing');
+    const socket = await openMock(client);
+    try {
+      const command = observed(client.send('Target.getTargets'));
+      const id = socket.sent.at(-1).id;
+      socket.reply({ id, sessionId: 'unowned-session', result: { invalid: true } });
+      assert.strictEqual(client._pending.size, 1);
+      socket.reply({ id, result: { correct: true } });
+      assert.deepStrictEqual(await command, { value: { correct: true } });
+    } finally {
+      await client.close();
+    }
+  });
+
+  await asyncTest('BrowserCDPClient retires attached session requests when reconnecting before peer close', async () => {
+    MockWebSocket.instances = [];
+    const client = new BrowserCDPClient('ws://test/session-reopen');
+    const previous = await openMock(client);
+    const attaching = client.attachToTarget('target');
+    previous.reply({ id: previous.sent.at(-1).id, result: { sessionId: 'session-old' } });
+    const session = await attaching;
+    const oldCommand = observed(session.send('Runtime.evaluate'));
+    previous.readyState = 2;
+    previous.close = () => {};
+    const current = await openMock(client);
+    try {
+      const result = await Promise.race([oldCommand, flush()]);
+      assert.strictEqual(result?.error?.code, 'CDP_DISCONNECTED');
+      assert.strictEqual(session._pending.size, 0);
+      assert.strictEqual(client._sessions.size, 0);
+      await assert.rejects(session.send('Runtime.evaluate'), error => error.code === 'CDP_NOT_CONNECTED');
+      assert.strictEqual(current.sent.length, 0);
+    } finally {
+      previous.emit('close', 1006);
+      await client.close();
+    }
+  });
+
+  await asyncTest('CDP RPC expiry clears the timer and preserves CDP_TIMEOUT behavior', async () => {
+    MockWebSocket.instances = [];
+    const client = new CDPClient('ws://test/timeout');
+    const socket = await openMock(client);
+    try {
+      await assert.rejects(
+        client._sendCommand((message, onSent) => socket.send(message, onSent), 'Runtime.evaluate', {}, 5),
+        error => error.code === 'CDP_TIMEOUT'
+      );
+      assert.strictEqual(client._pending.size, 0);
+    } finally {
+      await client.close();
+    }
+  });
+
   // Reset the test seam so the rest of the test suite is unaffected.
   __setWebSocketForTesting(null);
 
+  await asyncTest('real ws handshakes cancel without uncaught callbacks or reconnecting', async () => {
+    // Deliberately hold a HTTP upgrade open instead of initiating CDP.
+    const server = http.createServer();
+    const sockets = new Set();
+    let upgrades = 0;
+    server.on('upgrade', (_req, socket) => {
+      upgrades++;
+      sockets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
+      socket.on('end', () => socket.end());
+      socket.on('error', () => {});
+      socket.resume();
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = `ws://127.0.0.1:${server.address().port}`;
+    try {
+      for (const Client of [CDPClient, BrowserCDPClient]) {
+        const prior = upgrades;
+        const client = new Client(address, {
+          reconnect: { enabled: true, maxAttempts: 2, baseDelayMs: 5 }
+        });
+        const opened = observed(client.connect());
+        try {
+          await waitFor(() => upgrades > prior, 2500);
+          const socket = client._ws;
+          await client.close();
+          const result = await Promise.race([opened, flush()]);
+          assert.strictEqual(result?.error?.code, 'CDP_DISCONNECTED');
+          await waitFor(() => socket.readyState === 3 && sockets.size === 0, 2500);
+          assert.strictEqual(client._connection, null);
+          await new Promise(resolve => setTimeout(resolve, 40));
+          assert.strictEqual(upgrades, prior + 1);
+          assert.strictEqual(client.isConnected, false);
+          assert.strictEqual(client._reconnectTimer, null);
+        } finally {
+          await client.close();
+        }
+      }
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await new Promise(resolve => server.close(resolve));
+    }
+  });
+
+  await asyncTest('real ws loopback routes browser/session RPCs and releases pending commands on close', async () => {
+    const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+    await once(server, 'listening');
+    const address = `ws://127.0.0.1:${server.address().port}`;
+    try {
+      for (const Client of [CDPClient, BrowserCDPClient]) {
+        const client = new Client(address);
+        const peerConnected = once(server, 'connection');
+        const opened = client.connect();
+        const [[peer]] = await Promise.all([peerConnected, opened]);
+        const seen = [];
+        peer.on('message', data => {
+          const message = JSON.parse(data.toString());
+          seen.push(message);
+          if (message.method === 'Pending') return;
+          if (message.method === 'Target.closeTarget') return; // No target remains to acknowledge.
+          const payload = {
+            id: message.id,
+            ...(message.sessionId ? { sessionId: message.sessionId } : {})
+          };
+          if (message.method === 'Target.attachToTarget') payload.result = { sessionId: 'loopback-session' };
+          else if (message.method === 'Invalid') payload.error = { code: -32601, message: 'unsupported' };
+          else payload.result = { params: message.params };
+          peer.send(JSON.stringify(payload));
+        });
+        try {
+          const rpc = await client.send('Target.getTargets', { sample: true });
+          assert.deepStrictEqual(rpc, { params: { sample: true } });
+          await assert.rejects(client.send('Invalid'), error => error.code === 'SEND_FAILED' && /-32601/.test(error.message));
+          const owner = client instanceof BrowserCDPClient ? await client.attachToTarget('fixture-target') : client;
+          if (owner !== client) {
+            const result = await owner.send('Runtime.evaluate', { value: 1 });
+            assert.deepStrictEqual(result, { params: { value: 1 } });
+            assert.strictEqual(seen.at(-1).sessionId, 'loopback-session');
+          }
+          const pending = observed(owner.send('Pending'));
+          await waitFor(() => seen.some(message => message.method === 'Pending'), 2500);
+          await client.close();
+          assert.strictEqual((await pending).error?.code, 'CDP_DISCONNECTED');
+          assert.strictEqual(owner._pending.size, 0);
+          await waitFor(() => peer.readyState === 3, 2500);
+          if (owner !== client) {
+            assert.strictEqual(client._sessions.size, 0);
+            assert.ok(seen.some(message => message.method === 'Target.closeTarget'));
+          }
+        } finally {
+          await client.close();
+        }
+      }
+    } finally {
+      for (const peer of server.clients) peer.terminate();
+      await new Promise(resolve => server.close(resolve));
+    }
+  });
+
   console.log(`[client.test.js] Reconnect tests: ${asyncPassed} passed, ${asyncFailed} failed`);
   const totalFailed = failed + asyncFailed;
-  process.exit(totalFailed > 0 ? 1 : 0);
-})();
+  // Do not force an exit: leaked network handles or request timers would
+  // otherwise be hidden by these resource-lifecycle regression tests.
+  process.exitCode = totalFailed > 0 ? 1 : 0;
+})().catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});
 
-function waitFor(predicate, timeoutMs) {
-  const startedAt = Date.now();
-  return new Promise((resolve, reject) => {
-    const poll = () => {
-      if (predicate()) return resolve();
-      if (Date.now() - startedAt > timeoutMs) return reject(new Error('waitFor timed out'));
-      setTimeout(poll, 5);
-    };
-    poll();
-  });
+function flush() {
+  return new Promise(resolve => setImmediate(resolve));
+}
+
+function observed(promise) {
+  return promise.then(value => ({ value }), error => ({ error }));
+}
+
+async function openMock(client) {
+  const connecting = client.connect();
+  const socket = MockWebSocket.instances.at(-1);
+  if (socket.readyState === 0) socket.triggerOpen();
+  await connecting;
+  return socket;
 }
