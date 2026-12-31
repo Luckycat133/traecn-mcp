@@ -182,23 +182,25 @@ class TaskOrchestrator {
     }
 
     let persisted;
+    let writeError;
     try {
       persisted = this.taskQueueService.persist(this.taskQueue);
     } catch (error) {
-      this.taskQueue.delete(historyTaskId);
-      if (typeof this.taskHistoryStore.failTask === 'function') {
-        this.taskHistoryStore.failTask(historyTaskId, error);
-      }
-      throw error;
+      writeError = error;
     }
 
     if (!persisted) {
+      const health = this.taskQueueService.getPersistenceHealth?.() || {};
+      const error = writeError || this.taskStoreUnavailable(health);
+      if (health.lastPersistError?.snapshotCommitted === true) {
+        // A visible primary rename cannot be rolled back only in memory.
+        // Retain the original key/identity and prevent native dispatch until
+        // a subsequent storage checkpoint confirms this same task.
+        task.acceptancePersistencePending = true;
+        this.syncTaskHistoryMirror(task);
+        throw this._acceptancePendingError(task, health);
+      }
       this.taskQueue.delete(historyTaskId);
-      const health =
-        typeof this.taskQueueService.getPersistenceHealth === 'function'
-          ? this.taskQueueService.getPersistenceHealth()
-          : {};
-      const error = this.taskStoreUnavailable(health);
       if (typeof this.taskHistoryStore.failTask === 'function') {
         this.taskHistoryStore.failTask(historyTaskId, error);
       }
@@ -207,6 +209,28 @@ class TaskOrchestrator {
 
     this.syncTaskHistoryMirror(task);
     return task;
+  }
+
+  _acceptancePendingError(task, health = this.taskQueueService?.getPersistenceHealth?.() || {}) {
+    const error = this.taskStoreUnavailable(health);
+    error.message = 'Task acceptance could not be confirmed. Retry the same Idempotency-Key after storage is restored.';
+    error.details = { ...(error.details || {}), taskId: task.taskId, acceptancePersistencePending: true };
+    return error;
+  }
+
+  confirmAcceptance(task) {
+    if (!task?.acceptancePersistencePending) return true;
+    delete task.acceptancePersistencePending;
+    try {
+      if (this.taskQueueService.persist(this.taskQueue) === true) {
+        this.syncTaskHistoryMirror(task);
+        return true;
+      }
+    } catch {
+      // Keep the original identity for another confirmation attempt.
+    }
+    task.acceptancePersistencePending = true;
+    return false;
   }
 
   fingerprintTaskRequest(input = {}, version = 2) {
@@ -291,6 +315,12 @@ class TaskOrchestrator {
    */
   resolveIdempotentTask(idempotencyKey, request = null) {
     if (!idempotencyKey || typeof idempotencyKey !== 'string') return null;
+    const health = this.taskQueueService?.getPersistenceHealth?.();
+    if (health?.recoveryRequired) {
+      const error = this.taskStoreUnavailable(health);
+      error.message = 'Task ownership cannot be confirmed until the active queue is recovered.';
+      throw error;
+    }
     const requestedFingerprint = typeof request === 'string'
       ? request
       : (request && typeof request === 'object' ? this.fingerprintTaskRequest(request) : null);
@@ -310,6 +340,9 @@ class TaskOrchestrator {
         const error = TraeCNAutomationError.taskStoreUnavailable(this.taskQueueService?.getPersistenceHealth?.() || {});
         error.message = 'Task state persistence could not be confirmed. Retry after restoring task storage.';
         throw error;
+      }
+      if (ownedTask.acceptancePersistencePending && !this.confirmAcceptance(ownedTask)) {
+        throw this._acceptancePendingError(ownedTask);
       }
       if (this.isTerminalStatus(ownedTask.status)) {
         return {

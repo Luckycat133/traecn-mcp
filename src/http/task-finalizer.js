@@ -61,6 +61,7 @@ async function commitBackgroundTaskState(ctx, taskId, task, status, payload = {}
   const previousStatus =
     pendingCancellation?.previousStatus || pendingState?.previousStatus || task.status;
   task.status = status;
+  delete task.acceptancePersistencePending;
   if (status === 'cancelled' && payload.cancelRequested === true) {
     task.cancelRequested = true;
     task.cancelledAt = payload.cancelledAt || Date.now();
@@ -170,6 +171,7 @@ async function commitBackgroundTaskState(ctx, taskId, task, status, payload = {}
   try {
     if (
       eventType &&
+      !task.recoveredTerminalEvidence &&
       !ctx._hasConfirmedTaskStateEvent(taskId, status, task.interactionRequestId)
     ) {
       const notification = await ctx._emitTaskNotification(
@@ -203,38 +205,65 @@ async function commitBackgroundTaskState(ctx, taskId, task, status, payload = {}
   }
   if (stopping) await stopping;
   if (ctx._shutdownInProgress) return false;
+  const retainedCancellation = task.cancelPersistencePending;
+  const retainedState = task.statePersistencePending;
   delete task.cancelPersistencePending;
   delete task.statePersistencePending;
 
   ctx._recordTaskSessionResult(taskId, task, status);
 
-  ctx.taskHistoryStore.recordStep(taskId, status, {
-    success: status !== 'error' && status !== 'queue_timeout',
-    error: task.error || null,
-    details: {
-      reviewDecision: task.reviewDecision || null,
-      nextTaskId: task.nextTaskId || null,
-    },
-  });
-
-  if (status === 'done') {
-    ctx.taskHistoryStore.completeTask(taskId, task.result, {
-      elapsedMs: task.result?.elapsedMs || Date.now() - task.createdAt,
+  const terminal = ctx._isTerminalTaskStatus(status);
+  const historyStatus = {
+    done: 'completed', error: 'failed', queue_timeout: 'failed',
+    review_rejected: 'cancelled', cancelled: 'cancelled'
+  }[status];
+  const previousHistory = ctx.taskHistoryStore.getTask?.(taskId);
+  // A failed history flush can leave its projection in memory, or already
+  // renamed on disk. Reconfirm the same record without duplicating its step.
+  const alreadyProjected = terminal && previousHistory?.status === historyStatus &&
+    previousHistory.completedAt === task.completedAt &&
+    previousHistory.steps?.some(step => step.action === status);
+  if (!alreadyProjected) {
+    ctx.taskHistoryStore.recordStep(taskId, status, {
+      success: status !== 'error' && status !== 'queue_timeout',
+      error: task.error || null,
+      details: {
+        reviewDecision: task.reviewDecision || null,
+        nextTaskId: task.nextTaskId || null,
+      },
     });
-  } else if (status === 'review_rejected') {
-    ctx.taskHistoryStore.cancelTask(taskId);
-  } else if (status === 'queue_timeout') {
-    ctx.taskHistoryStore.failTask(taskId, task.error || 'Task exceeded queue wait timeout');
-  } else if (status === 'error') {
-    ctx.taskHistoryStore.failTask(taskId, task.error || payload.error || 'Unknown error');
-  } else if (status === 'cancelled') {
-    ctx.taskHistoryStore.cancelTask(taskId);
+
+    if (status === 'done') {
+      ctx.taskHistoryStore.completeTask(taskId, task.result, {
+        elapsedMs: task.result?.elapsedMs ?? Date.now() - task.createdAt,
+      });
+    } else if (status === 'review_rejected') {
+      ctx.taskHistoryStore.cancelTask(taskId);
+    } else if (status === 'queue_timeout') {
+      ctx.taskHistoryStore.failTask(taskId, task.error || 'Task exceeded queue wait timeout');
+    } else if (status === 'error') {
+      ctx.taskHistoryStore.failTask(taskId, task.error || payload.error || 'Unknown error');
+    } else if (status === 'cancelled') {
+      ctx.taskHistoryStore.cancelTask(taskId);
+    }
   }
 
+  ctx._syncTaskHistoryMirror(task);
+  if (terminal && typeof ctx.taskHistoryStore.flush === 'function' &&
+      ctx.taskHistoryStore.flush() !== true) {
+    // The durable event is already confirmed, but the active checkpoint may
+    // be the only full result (especially for tasks without an idempotency
+    // key). Retain it until the history projection is confirmed on disk.
+    if (retainedCancellation) task.cancelPersistencePending = retainedCancellation;
+    task.statePersistencePending = retainedState || { previousStatus, status };
+    ctx._persistActiveQueue();
+    const error = TraeCNAutomationError.taskStoreUnavailable(ctx.taskHistoryStore.getHealth?.() || {});
+    error.message = 'Task result is retained, but its history persistence could not be confirmed. Retry after restoring history storage.';
+    throw error;
+  }
   if (ctx.wsHandler) {
     ctx.wsHandler.notifyTaskStatusChange(taskId, task);
   }
-  ctx._syncTaskHistoryMirror(task);
   ctx._persistActiveQueue();
   ctx._syncBatchTasksForGatewayTask(taskId);
   return true;

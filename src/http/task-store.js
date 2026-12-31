@@ -7,6 +7,7 @@ const path = require('path');
 const { SnapshotStore } = require('../shared/snapshot-store');
 const { getEnvWithFallback, isGenericQueueProbeTask, parsePositiveInt } = require('../shared/utils');
 const { runtimeDefault } = require('../config/runtime-schema');
+const { isTerminalGatewayTaskStatus } = require('./queue-wait-policy');
 
 const TASK_STORE_SCHEMA_VERSION = 3;
 const CHECKSUM_ALGORITHM = 'sha256';
@@ -43,7 +44,7 @@ class TaskStore extends SnapshotStore {
     terminalReplayTtlMs = DEFAULT_TERMINAL_REPLAY_TTL_MS,
     now = () => Date.now()
   } = {}) {
-    super({ label: 'TaskStore', logger, onWritePhase });
+    super({ label: 'TaskStore', logger, onWritePhase, trackPrimaryRevision: true });
     this.persistencePath = resolveTaskStorePath(persistencePath || '');
     this.isTerminalStatus = typeof isTerminalStatus === 'function'
       ? isTerminalStatus
@@ -54,6 +55,9 @@ class TaskStore extends SnapshotStore {
     this.taskStoreWritable = null;
     this.lastSuccessfulPersistAt = null;
     this.lastPersistError = null;
+    this.lastLoadError = null;
+    this.lastRecovery = null;
+    this._restoreBlocked = false;
     this._lockAcquired = false;
     this._lockPath = null;
   }
@@ -61,6 +65,11 @@ class TaskStore extends SnapshotStore {
   setPersistencePath(persistencePath) {
     this.releaseLock();
     this.persistencePath = resolveTaskStorePath(persistencePath || '');
+    this._restoreBlocked = false;
+    this.lastLoadError = null;
+    this.lastRecovery = null;
+    this._recoveryTempPath = null;
+    this._expectedPrimaryRevision = undefined;
     return this.persistencePath;
   }
 
@@ -73,14 +82,30 @@ class TaskStore extends SnapshotStore {
       this._recordWriteFailure({ code: 'PERSISTENCE_DISABLED' });
       return false;
     }
-    const tasks = Array.from(taskQueue.entries())
-      .filter(([, task]) => !this.isTerminalStatus(task.status)
-        || task.statePersistencePending
-        || (task.status === 'cancelled' && task.cancelPersistencePending))
-      .filter(([, task]) => !isGenericQueueProbeTask(task && task.task))
-      .map(([taskId, task]) => ({ taskId, ...task }));
-    this._pruneTerminalReplays();
-    return this.writeTasks(tasks);
+    if (this._restoreBlocked) {
+      this._recordWriteFailure({ code: 'TASK_STORE_RECOVERY_REQUIRED' });
+      return false;
+    }
+    try {
+      const tasks = Array.from(taskQueue.entries())
+        .filter(([, task]) => !this.isTerminalStatus(task.status)
+          || task.statePersistencePending
+          || (task.status === 'cancelled' && task.cancelPersistencePending))
+        .filter(([, task]) => !isGenericQueueProbeTask(task && task.task))
+        .map(([taskId, task]) => {
+          if (task.taskId !== undefined && task.taskId !== taskId) {
+            throw Object.assign(new Error('Task queue key and stored identity differ'), { code: 'INVALID_TASK_SNAPSHOT' });
+          }
+          return { ...task, taskId };
+        });
+      this._pruneTerminalReplays();
+      return this.writeTasks(tasks);
+    } catch (error) {
+      // Serialization/selection faults never inherit a previous attempt's
+      // primary-committed flag.
+      this._recordWriteFailure(error);
+      return false;
+    }
   }
 
   recordTerminalReplay(task, taskQueue) {
@@ -90,19 +115,29 @@ class TaskStore extends SnapshotStore {
     if (!idempotencyKey) return true;
     const previousReplay = this.terminalReplays.get(idempotencyKey);
     const now = this.now();
-    this.terminalReplays.set(idempotencyKey, {
-      idempotencyKey,
-      fingerprint: typeof task.idempotencyFingerprint === 'string'
-        ? task.idempotencyFingerprint
-        : null,
-      fingerprintVersion: task.idempotencyFingerprintVersion || 1,
-      taskId: task.taskId,
-      status: task.status,
-      result: task.result ?? null,
-      error: task.error ?? null,
-      completedAt: task.completedAt || new Date(now).toISOString(),
-      expiresAt: now + this.terminalReplayTtlMs
-    });
+    let replay;
+    try {
+      // Own the exact JSON representation stored on disk. Neither a task's
+      // later mutation nor a returned nested result may rewrite a replay.
+      replay = JSON.parse(JSON.stringify({
+        idempotencyKey,
+        fingerprint: typeof task.idempotencyFingerprint === 'string'
+          ? task.idempotencyFingerprint
+          : null,
+        fingerprintVersion: task.idempotencyFingerprintVersion || 1,
+        taskId: task.taskId,
+        status: task.status,
+        result: task.result ?? null,
+        error: task.error ?? null,
+        completedAt: task.completedAt || (previousReplay?.taskId === task.taskId ? previousReplay.completedAt : null) || new Date(now).toISOString(),
+        expiresAt: previousReplay?.taskId === task.taskId && previousReplay.status === task.status && previousReplay.expiresAt > now
+          ? previousReplay.expiresAt : now + this.terminalReplayTtlMs
+      }));
+    } catch (error) {
+      this._recordWriteFailure(error);
+      return false;
+    }
+    this.terminalReplays.set(idempotencyKey, replay);
     try {
       const persisted = this.persist(taskQueue);
       if (persisted) return true;
@@ -121,19 +156,27 @@ class TaskStore extends SnapshotStore {
   }
 
   getTerminalReplay(idempotencyKey) {
+    if (this._restoreBlocked) return null;
     this._pruneTerminalReplays();
     const replay = this.terminalReplays.get(String(idempotencyKey || '').trim());
-    return replay ? { ...replay } : null;
+    return replay ? structuredClone(replay) : null;
   }
 
   writeTasks(tasks) {
     if (!this.persistencePath) return false;
+    if (this._restoreBlocked) {
+      this._recordWriteFailure({ code: 'TASK_STORE_RECOVERY_REQUIRED' });
+      return false;
+    }
     const primaryPath = this.persistencePath;
-    const document = this._createDocument(Array.isArray(tasks) ? tasks : []);
-    const serialized = `${JSON.stringify(document, null, 2)}\n`;
     let snapshotCommitted = false;
 
     try {
+      const document = this._createDocument(Array.isArray(tasks) ? tasks : []);
+      if (!this._hasSnapshotShape(document, true)) {
+        throw Object.assign(new Error('Invalid or duplicate task-store identity'), { code: 'INVALID_TASK_SNAPSHOT' });
+      }
+      const serialized = `${JSON.stringify(document, null, 2)}\n`;
       fs.mkdirSync(path.dirname(primaryPath), { recursive: true });
       this._acquireLock();
       this._commitSnapshot(primaryPath, serialized, () => {
@@ -144,6 +187,7 @@ class TaskStore extends SnapshotStore {
       this.lastPersistError = null;
       return true;
     } catch (err) {
+      if (err.code === 'SNAPSHOT_CONFLICT') this._restoreBlocked = true;
       this._recordWriteFailure(err, snapshotCommitted);
       this.logger.error('[TaskStore] Failed to persist active queue:', err.message);
       return false;
@@ -156,7 +200,10 @@ class TaskStore extends SnapshotStore {
       taskStoreWritable: this.taskStoreWritable,
       lastSuccessfulPersistAt: this.lastSuccessfulPersistAt,
       lastPersistError: this.lastPersistError ? { ...this.lastPersistError } : null,
-      durabilityDegraded: this.taskStoreWritable === false || this.lastPersistError !== null,
+      recoveryRequired: this._restoreBlocked,
+      durabilityDegraded: this._restoreBlocked || this.taskStoreWritable === false || this.lastPersistError !== null,
+      lastLoadError: this.lastLoadError ? { ...this.lastLoadError } : null,
+      lastRecovery: this.lastRecovery ? { ...this.lastRecovery } : null,
       terminalReplayCount: this.terminalReplays.size,
       terminalReplayTtlMs: this.terminalReplayTtlMs
     };
@@ -193,20 +240,45 @@ class TaskStore extends SnapshotStore {
     const primaryPath = this.persistencePath;
     const backupPath = `${primaryPath}.bak`;
     const tempPath = `${primaryPath}.tmp`;
+    this.lastLoadError = null;
+    this.lastRecovery = null;
+    this._recoveryTempPath = null;
 
-    if (![primaryPath, backupPath, tempPath].some(filePath => fs.existsSync(filePath))) return null;
-    // Recovery can remove temporary files or quarantine a snapshot. Claim
-    // the same single-writer lock before touching another process's files.
     try {
+      const present = [primaryPath, backupPath, tempPath].some(filePath => {
+        try { fs.lstatSync(filePath); return true; }
+        catch (error) { if (['ENOENT', 'ENOTDIR'].includes(error.code)) return false; throw error; }
+      });
+      if (!present && !this._hasQuarantinedSnapshots(primaryPath)) {
+        this._restoreBlocked = false;
+        this._expectedPrimaryRevision = null;
+        return null;
+      }
+      // Recovery can remove temporary files or quarantine a snapshot. Claim
+      // the same single-writer lock before touching another process's files.
       this._acquireLock();
     } catch (error) {
+      this._restoreBlocked = true;
+      this.lastLoadError = { source: 'recovery', code: error.code, message: 'Active task queue recovery is unavailable', at: new Date().toISOString() };
       this._recordWriteFailure(error);
       this.logger.error('[TaskStore] Failed to acquire active queue for restore:', error.message);
       return null;
     }
 
+    try {
+      return this._loadSnapshot(primaryPath, () => this._loadOwned(primaryPath, backupPath, tempPath));
+    } catch (error) {
+      this._restoreBlocked = true;
+      this.lastLoadError = { source: 'recovery', code: error.code, message: 'Active task queue recovery is unavailable', at: new Date().toISOString() };
+      this._recordWriteFailure(error);
+      return null;
+    }
+  }
+
+  _loadOwned(primaryPath, backupPath, tempPath) {
     const primary = this._loadCandidate(primaryPath, 'primary');
     if (primary) {
+      this._restoreBlocked = false;
       this._removeIfExists(tempPath);
       this._removeIfExists(`${backupPath}.tmp`);
       return primary;
@@ -214,6 +286,8 @@ class TaskStore extends SnapshotStore {
 
     const backup = this._loadCandidate(backupPath, 'backup');
     if (backup) {
+      this._restoreBlocked = false;
+      this.lastRecovery = { source: 'backup', at: new Date().toISOString() };
       this._removeIfExists(tempPath);
       this._removeIfExists(`${backupPath}.tmp`);
       return { ...backup, needsRewrite: true };
@@ -221,17 +295,25 @@ class TaskStore extends SnapshotStore {
 
     const temp = this._loadCandidate(tempPath, 'temp');
     if (temp) {
+      this._restoreBlocked = false;
+      this.lastRecovery = { source: 'temp', at: new Date().toISOString() };
       this._recoveryTempPath = tempPath;
       return { ...temp, needsRewrite: true };
     }
 
     this._removeIfExists(`${backupPath}.tmp`);
+    // A damaged prior store is not an empty new store. Keep the quarantine
+    // evidence across restarts and reject new work until a valid snapshot
+    // is restored, rather than forgetting prior idempotency ownership.
+    this._restoreBlocked = true;
+    this.lastLoadError ||= { source: 'recovery', code: 'TASK_STORE_RECOVERY_REQUIRED', message: 'No valid active queue snapshot remains', at: new Date().toISOString() };
+    this._recordWriteFailure({ code: 'TASK_STORE_RECOVERY_REQUIRED' });
     return null;
   }
 
   _loadCandidate(filePath, source) {
-    if (!fs.existsSync(filePath)) return null;
     const candidate = this._readCandidate(filePath);
+    if (candidate.code === 'ENOENT') return null;
     if (candidate.ok) {
       this._replaceTerminalReplays(candidate.document.terminalReplays || []);
       return {
@@ -242,7 +324,8 @@ class TaskStore extends SnapshotStore {
         needsRewrite: candidate.legacy
       };
     }
-    this._quarantine(filePath, candidate.error);
+    this.lastLoadError = { source, code: candidate.code || 'INVALID_SNAPSHOT', message: 'Active task queue snapshot could not be validated', at: new Date().toISOString() };
+    if (!candidate.unreadable) this._quarantine(filePath, candidate.error);
     return null;
   }
 
@@ -264,14 +347,13 @@ class TaskStore extends SnapshotStore {
 
   _readCandidate(filePath) {
     try {
-      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-      if (parsed && parsed.version === 1 && Array.isArray(parsed.tasks)) {
+      const parsed = this._readSnapshotJSON(filePath);
+      if (parsed && parsed.version === 1 && this._hasSnapshotShape(parsed, false)) {
         return { ok: true, document: parsed, legacy: true };
       }
-      const isPreviousSchema = parsed?.schemaVersion === 2 && Array.isArray(parsed.tasks);
+      const isPreviousSchema = parsed?.schemaVersion === 2 && this._hasSnapshotShape(parsed, false);
       const isCurrentSchema = parsed?.schemaVersion === TASK_STORE_SCHEMA_VERSION
-        && Array.isArray(parsed.tasks)
-        && Array.isArray(parsed.terminalReplays);
+        && this._hasSnapshotShape(parsed, true);
       if (!isPreviousSchema && !isCurrentSchema) {
         return { ok: false, error: `unsupported task-store schema in ${path.basename(filePath)}` };
       }
@@ -297,8 +379,41 @@ class TaskStore extends SnapshotStore {
         legacy: isPreviousSchema
       };
     } catch (err) {
-      return { ok: false, error: err.message };
+      return this._candidateReadFailure(err);
     }
+  }
+
+  _hasSnapshotShape(document, withReplays) {
+    if (!Array.isArray(document.tasks)) return false;
+    const taskIds = new Set();
+    const activeKeys = new Map();
+    for (const task of document.tasks) {
+      if (!task || typeof task !== 'object' || Array.isArray(task) ||
+          typeof task.taskId !== 'string' || !task.taskId.trim() || taskIds.has(task.taskId) ||
+          typeof task.task !== 'string' || typeof task.status !== 'string') return false;
+      taskIds.add(task.taskId);
+      if (task.idempotencyKey != null) {
+        if (typeof task.idempotencyKey !== 'string') return false;
+        const key = task.idempotencyKey.trim();
+        if (key && activeKeys.has(key)) return false;
+        if (key) activeKeys.set(key, task.taskId);
+      }
+    }
+    if (!withReplays) return true;
+    if (!Array.isArray(document.terminalReplays)) return false;
+    const replayKeys = new Set();
+    for (const replay of document.terminalReplays) {
+      if (!replay || typeof replay !== 'object' || Array.isArray(replay) ||
+          typeof replay.idempotencyKey !== 'string' || !replay.idempotencyKey.trim() ||
+          replay.idempotencyKey !== replay.idempotencyKey.trim() || replayKeys.has(replay.idempotencyKey) ||
+          typeof replay.taskId !== 'string' || !replay.taskId.trim() ||
+          (!isTerminalGatewayTaskStatus(replay.status) && !this.isTerminalStatus(replay.status)) ||
+          !Number.isFinite(replay.expiresAt)) return false;
+      replayKeys.add(replay.idempotencyKey);
+      if (replay.expiresAt > this.now() && activeKeys.has(replay.idempotencyKey) &&
+          activeKeys.get(replay.idempotencyKey) !== replay.taskId) return false;
+    }
+    return true;
   }
 
   _checksum(payload) {
@@ -311,7 +426,7 @@ class TaskStore extends SnapshotStore {
     for (const replay of replays) {
       if (!replay || typeof replay.idempotencyKey !== 'string') continue;
       if (!Number.isFinite(replay.expiresAt) || replay.expiresAt <= now) continue;
-      this.terminalReplays.set(replay.idempotencyKey, { ...replay });
+      this.terminalReplays.set(replay.idempotencyKey, structuredClone(replay));
     }
   }
 
@@ -348,8 +463,10 @@ class TaskStore extends SnapshotStore {
 
     const ownerId = crypto.randomBytes(16).toString('hex');
     let fd;
+    let ownLockStat;
     try {
       fd = fs.openSync(lockPath, 'wx', 0o600);
+      ownLockStat = fs.fstatSync(fd);
       fs.writeFileSync(fd, `${JSON.stringify({
         pid: process.pid,
         ownerId,
@@ -363,7 +480,19 @@ class TaskStore extends SnapshotStore {
       this._lockPath = lockPath;
       return true;
     } catch (err) {
-      if (fd !== undefined) fs.closeSync(fd);
+      if (fd !== undefined) {
+        try { fs.closeSync(fd); } catch { /* Best-effort cleanup or lock inspection; preserve the original outcome. */ }
+      }
+      if (ownLockStat) {
+        // A caught metadata failure must not leave a freshly malformed lock
+        // that bars this writer for the stale-lock grace period. Confirm
+        // the inode before deleting our own incomplete acquisition.
+        try {
+          const present = fs.lstatSync(lockPath);
+          if (present.dev === ownLockStat.dev && present.ino === ownLockStat.ino) this._removeIfExists(lockPath);
+        } catch { /* Best-effort cleanup or lock inspection; preserve the original outcome. */ }
+        throw err;
+      }
       if (err.code !== 'EEXIST') throw err;
 
       const current = this._readLock(lockPath);

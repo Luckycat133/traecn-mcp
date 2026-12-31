@@ -406,6 +406,18 @@ function ensureBackgroundPolling(ctx) {
         processedSinceYield++;
         if (handledLocally.has(taskId) || ctx.taskLocks.has(taskId)) continue;
 
+        if (task.acceptancePersistencePending && !task.statePersistencePending && !task.cancelPersistencePending) {
+          // Confirmation is entirely local. The original idempotency owner
+          // remains queued until a durable write succeeds.
+          if (!ctx.taskQueueService.tryAcquire(taskId)) continue;
+          try {
+            ctx.taskOrchestrator.confirmAcceptance(task);
+          } finally {
+            ctx.taskQueueService.release(taskId);
+          }
+          continue;
+        }
+
         if (task.statePersistencePending && !task.cancelPersistencePending?.verifyNativeIdentity) {
           if (!ctx.taskQueueService.tryAcquire(taskId)) continue;
           try {

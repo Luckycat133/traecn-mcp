@@ -25,8 +25,9 @@ function defaultPersistencePath() {
 }
 
 function eventSequence(eventId) {
-  const match = String(eventId || '').match(/^evt_(\d+)$/);
-  return match ? Number(match[1]) : 0;
+  const match = typeof eventId === 'string' && eventId.match(/^evt_([1-9]\d*)$/);
+  const value = match ? Number(match[1]) : 0;
+  return Number.isSafeInteger(value) && value > 0 ? value : 0;
 }
 
 function normalizeClientId(clientId) {
@@ -40,7 +41,8 @@ class TaskEventStore extends SnapshotStore {
       label: 'TaskEvents',
       logger: options.logger || console,
       onWritePhase: options.onWritePhase,
-      ignoreNonDirectoryParent: true
+      ignoreNonDirectoryParent: true,
+      protectIndependentWriters: true
     });
     this.persistencePath = Object.prototype.hasOwnProperty.call(options, 'persistencePath')
       ? options.persistencePath
@@ -49,6 +51,8 @@ class TaskEventStore extends SnapshotStore {
     this.events = [];
     this.acknowledged = Object.create(null);
     this.sequence = 0;
+    this._pendingSnapshot = null;
+    this._restoreBlocked = false;
     this.eventStoreWritable = null;
     this.lastSuccessfulPersistAt = null;
     this.lastPersistError = null;
@@ -65,6 +69,16 @@ class TaskEventStore extends SnapshotStore {
   _load() {
     if (!this.persistencePath) return;
     const primaryPath = path.resolve(this.persistencePath);
+    try {
+      this._loadSnapshot(primaryPath, () => this._loadOwned(primaryPath));
+    } catch (error) {
+      this._restoreBlocked = true;
+      this.lastLoadError = { source: 'recovery', message: error.message, code: error.code, at: new Date().toISOString() };
+      this._recordWriteFailure(error);
+    }
+  }
+
+  _loadOwned(primaryPath) {
     const backupPath = `${primaryPath}.bak`;
     const tempPath = `${primaryPath}.tmp`;
 
@@ -80,6 +94,10 @@ class TaskEventStore extends SnapshotStore {
     const backup = this._loadCandidate(backupPath, 'backup');
     if (backup) {
       this._applyDocument(backup.document);
+      // Each committed log rotation adds at most one event. The missing
+      // primary may already have exposed its next ID to a client; reserve
+      // that ID instead of reusing it for a different event.
+      if (this.sequence < Number.MAX_SAFE_INTEGER) this.sequence++;
       this._removeIfExists(tempPath);
       this._removeIfExists(`${backupPath}.tmp`);
       this._rewriteRecoveredSnapshot('backup');
@@ -96,16 +114,29 @@ class TaskEventStore extends SnapshotStore {
     }
 
     this._removeIfExists(`${backupPath}.tmp`);
+    try {
+      if (this.lastLoadError || this._hasQuarantinedSnapshots(primaryPath)) {
+        this._restoreBlocked = true;
+        this.lastLoadError ||= { source: 'recovery', message: 'No valid event snapshot remains', at: new Date().toISOString() };
+      }
+    } catch (error) {
+      this._restoreBlocked = true;
+      this.lastLoadError = { source: 'recovery', message: error.message, at: new Date().toISOString() };
+    }
   }
 
   _persist() {
     if (!this.persistencePath) return true;
+    if (this._restoreBlocked) {
+      this._recordWriteFailure({ code: 'EVENT_STORE_RECOVERY_REQUIRED' });
+      return false;
+    }
     const primaryPath = path.resolve(this.persistencePath);
-    const serialized = this._serializeDocument();
-
+    let snapshotCommitted = false;
     try {
+      const serialized = this._serializeDocument();
       fs.mkdirSync(path.dirname(primaryPath), { recursive: true });
-      this._commitSnapshot(primaryPath, serialized);
+      this._commitSnapshot(primaryPath, serialized, () => { snapshotCommitted = true; });
       this.eventStoreWritable = true;
       this.lastSuccessfulPersistAt = new Date().toISOString();
       this.lastPersistError = null;
@@ -113,7 +144,8 @@ class TaskEventStore extends SnapshotStore {
       return true;
     } catch (error) {
       this.logger.error('[TaskEvents] Failed to persist:', error.message);
-      this._recordWriteFailure(error);
+      if (error.code === 'SNAPSHOT_CONFLICT') this._restoreBlocked = true;
+      this._recordWriteFailure(error, snapshotCommitted);
       return false;
     }
   }
@@ -131,15 +163,53 @@ class TaskEventStore extends SnapshotStore {
     };
   }
 
-  append(input = {}) {
-    const previousSequence = this.sequence;
-    const previousEvents = this.events.slice();
-    const event = {
-      eventId: `evt_${++this.sequence}`,
+  _snapshotState() {
+    return {
+      sequence: this.sequence,
+      events: this.events.slice(),
+      acknowledged: Object.assign(Object.create(null), this.acknowledged),
+    };
+  }
+
+  _applyState(state) {
+    this.sequence = state.sequence;
+    this.events = state.events.slice();
+    this.acknowledged = Object.assign(Object.create(null), state.acknowledged);
+  }
+
+  _commitMutation(previous, operation) {
+    if (this._persist()) return true;
+    if (this.lastPersistError?.snapshotCommitted) {
+      // The primary rename is visible but its durability was not confirmed.
+      // Reserve that complete candidate so a later event/ACK cannot reuse
+      // or replace its identity while keeping it invisible to readers.
+      this._pendingSnapshot = { state: this._snapshotState(), operation };
+    }
+    this._applyState(previous);
+    return false;
+  }
+
+  _confirmPendingMutation() {
+    const pending = this._pendingSnapshot;
+    if (!pending) return { ok: true, operation: null };
+    const previous = this._snapshotState();
+    this._applyState(pending.state);
+    if (!this._persist()) {
+      this._applyState(previous);
+      return { ok: false, operation: null };
+    }
+    this._pendingSnapshot = null;
+    if (pending.operation.kind === 'append') this.emitter.emit('append');
+    return { ok: true, operation: pending.operation };
+  }
+
+  _eventFromInput(input, eventId, createdAt) {
+    return {
+      eventId,
       type: String(input.type || 'task.updated'),
       taskId: String(input.taskId || ''),
       status: String(input.status || 'unknown'),
-      createdAt: input.createdAt || new Date().toISOString(),
+      createdAt: input.createdAt || createdAt || new Date().toISOString(),
       terminal: input.terminal === true,
       attentionRequired: input.attentionRequired === true,
       resultAvailable: input.resultAvailable === true,
@@ -148,15 +218,28 @@ class TaskEventStore extends SnapshotStore {
         ? { interactionRequestId: input.interactionRequestId } : {}),
       summary: String(input.summary || '').slice(0, 240)
     };
+  }
+
+  append(input = {}) {
+    const confirmed = this._confirmPendingMutation();
+    if (!confirmed.ok) return null;
+    const previousEvent = confirmed.operation?.kind === 'append' ? confirmed.operation.event : null;
+    if (previousEvent && JSON.stringify(this._eventFromInput(input, previousEvent.eventId, previousEvent.createdAt)) === JSON.stringify(previousEvent)) {
+      // The caller retried the exact interrupted append. Its original
+      // event was just confirmed; no second event or sequence is needed.
+      return previousEvent;
+    }
+    if (this.sequence >= Number.MAX_SAFE_INTEGER) {
+      this._recordWriteFailure({ code: 'EVENT_SEQUENCE_EXHAUSTED' });
+      return null;
+    }
+    const previous = this._snapshotState();
+    const event = this._eventFromInput(input, `evt_${++this.sequence}`);
     this.events.push(event);
     if (this.events.length > this.maxEvents) {
       this.events.splice(0, this.events.length - this.maxEvents);
     }
-    if (!this._persist()) {
-      this.sequence = previousSequence;
-      this.events = previousEvents;
-      return null;
-    }
+    if (!this._commitMutation(previous, { kind: 'append', event })) return null;
     this.emitter.emit('append');
     return event;
   }
@@ -196,21 +279,26 @@ class TaskEventStore extends SnapshotStore {
 
   ack(clientId, eventId) {
     const normalizedClientId = normalizeClientId(clientId);
+    if (!this._confirmPendingMutation().ok) {
+      return {
+        acknowledged: false, clientId: normalizedClientId,
+        eventId: this.acknowledged[normalizedClientId] || null,
+        error: 'TASK_EVENT_STORE_UNAVAILABLE'
+      };
+    }
     const nextSequence = eventSequence(eventId);
     if (nextSequence <= 0 || nextSequence > this.sequence) {
       return { acknowledged: false, clientId: normalizedClientId, eventId: null };
     }
     const currentSequence = eventSequence(this.acknowledged[normalizedClientId]);
     if (nextSequence > currentSequence) {
-      const previousEventId = this.acknowledged[normalizedClientId];
+      const previous = this._snapshotState();
       this.acknowledged[normalizedClientId] = eventId;
-      if (!this._persist()) {
-        if (previousEventId) this.acknowledged[normalizedClientId] = previousEventId;
-        else delete this.acknowledged[normalizedClientId];
+      if (!this._commitMutation(previous, { kind: 'ack', clientId: normalizedClientId, eventId })) {
         return {
           acknowledged: false,
           clientId: normalizedClientId,
-          eventId: previousEventId || null,
+          eventId: previous.acknowledged[normalizedClientId] || null,
           error: 'TASK_EVENT_STORE_UNAVAILABLE'
         };
       }
@@ -239,29 +327,25 @@ class TaskEventStore extends SnapshotStore {
   _applyDocument(document = {}) {
     this.events = document.events.slice();
     this.acknowledged = Object.assign(Object.create(null), document.acknowledged);
-    this.sequence = Math.max(
-      Number(document.sequence) || 0,
-      ...this.events.map(event => eventSequence(event.eventId)),
-      ...Object.values(this.acknowledged).map(eventSequence)
-    );
+    this.sequence = document.sequence;
   }
 
   _loadCandidate(filePath, source) {
-    if (!fs.existsSync(filePath)) return null;
     const candidate = this._readCandidate(filePath);
+    if (['ENOENT', 'ENOTDIR'].includes(candidate.code)) return null;
     if (candidate.ok) return candidate;
     this.lastLoadError = {
       source,
       message: candidate.error,
       at: new Date().toISOString()
     };
-    this._quarantine(filePath, candidate.error);
+    if (!candidate.unreadable) this._quarantine(filePath, candidate.error);
     return null;
   }
 
   _readCandidate(filePath) {
     try {
-      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      const parsed = this._readSnapshotJSON(filePath);
       if (parsed && parsed.version === 1 && this._hasSnapshotShape(parsed)) {
         return { ok: true, document: parsed, legacy: true };
       }
@@ -287,7 +371,7 @@ class TaskEventStore extends SnapshotStore {
       }
       return { ok: true, document: parsed, legacy: false };
     } catch (error) {
-      return { ok: false, error: error.message };
+      return this._candidateReadFailure(error);
     }
   }
 
@@ -295,15 +379,22 @@ class TaskEventStore extends SnapshotStore {
     if (!Array.isArray(document.events)
         || !document.acknowledged
         || typeof document.acknowledged !== 'object'
-        || Array.isArray(document.acknowledged)) {
-      return false;
+        || Array.isArray(document.acknowledged)
+        || !Number.isSafeInteger(document.sequence)
+        || document.sequence < 0) return false;
+    let previous = 0;
+    for (const event of document.events) {
+      const sequence = eventSequence(event?.eventId);
+      if (!event || typeof event !== 'object' || Array.isArray(event) ||
+          sequence <= previous || sequence > document.sequence ||
+          typeof event.taskId !== 'string' || typeof event.type !== 'string' ||
+          typeof event.status !== 'string') return false;
+      previous = sequence;
     }
-    if (!document.events.every(event => (
-      event && typeof event === 'object' && eventSequence(event.eventId) > 0
-    ))) {
-      return false;
-    }
-    return Object.values(document.acknowledged).every(eventId => eventSequence(eventId) > 0);
+    return Object.values(document.acknowledged).every(eventId => {
+      const sequence = eventSequence(eventId);
+      return sequence > 0 && sequence <= document.sequence;
+    });
   }
 
   _checksum(payload, serialized = JSON.stringify(payload)) {
@@ -319,11 +410,12 @@ class TaskEventStore extends SnapshotStore {
     };
   }
 
-  _recordWriteFailure(error = {}) {
+  _recordWriteFailure(error = {}, snapshotCommitted = false) {
     this.eventStoreWritable = false;
     this.lastPersistError = {
       code: typeof error.code === 'string' && error.code ? error.code : 'WRITE_FAILED',
       message: 'Task completion-event persistence is unavailable',
+      snapshotCommitted,
       at: new Date().toISOString()
     };
   }

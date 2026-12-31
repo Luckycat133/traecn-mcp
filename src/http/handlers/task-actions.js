@@ -261,7 +261,8 @@ async function handleTaskStatus(req, res, ctx, taskId) {
 
   switch (task.status) {
     case 'queued':
-      response.message = '队列等待中';
+      response.message = task.acceptancePersistencePending ? '任务接收等待存储确认' : '队列等待中';
+      if (task.acceptancePersistencePending) response.acceptancePersistencePending = true;
       response.queueElapsed = Date.now() - task.createdAt;
       response.deadline = task.deadline || null;
       response.remaining = task.deadline ? Math.max(0, task.deadline - Date.now()) : null;

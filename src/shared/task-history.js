@@ -44,13 +44,25 @@ function compareTaskCreation(a, b) {
   return aKey < bKey ? -1 : (aKey > bKey ? 1 : 0);
 }
 
+function retainedSince(task) {
+  const completed = ['completed', 'failed', 'cancelled'].includes(task.status) ? Date.parse(task.completedAt) : NaN;
+  return Number.isFinite(completed) ? completed : (task.createdAtMs ?? Date.parse(task.createdAt));
+}
+
+function compareRetention(a, b) {
+  const aTime = retainedSince(a), bTime = retainedSince(b);
+  return Number.isFinite(aTime) && Number.isFinite(bTime) && aTime !== bTime
+    ? aTime - bTime : compareTaskCreation(a, b);
+}
+
 class TaskHistoryStore extends SnapshotStore {
   constructor(options = {}) {
     super({
       label: 'TaskHistory',
       logger: options.logger || console,
       onWritePhase: options.onWritePhase,
-      ignoreNonDirectoryParent: true
+      ignoreNonDirectoryParent: true,
+      protectIndependentWriters: true
     });
     this.maxSize = options.maxSize ?? DEFAULT_MAX_HISTORY_SIZE;
     this.retentionHours = options.retentionHours ?? DEFAULT_RETENTION_HOURS;
@@ -58,9 +70,11 @@ class TaskHistoryStore extends SnapshotStore {
     this.tasks = new Map();
     this.stepCounter = 0;
     this._dirty = false;
+    this._restoreBlocked = false;
     this._cleanupTimer = null;
     this._persistTimer = null;
     this._persistDebounceMs = options.persistDebounceMs || 100;
+    this._persistRetryMs = Math.max(1000, this._persistDebounceMs);
     this.historyStoreWritable = null;
     this.lastSuccessfulPersistAt = null;
     this.lastPersistError = null;
@@ -73,6 +87,16 @@ class TaskHistoryStore extends SnapshotStore {
   _initPersistence() {
     if (!this.persistencePath) return;
     const primaryPath = path.resolve(this.persistencePath);
+    try {
+      this._loadSnapshot(primaryPath, () => this._loadOwned(primaryPath));
+    } catch (error) {
+      this._restoreBlocked = true;
+      this.lastLoadError = { source: 'recovery', message: error.message, code: error.code, at: new Date().toISOString() };
+      this._recordWriteFailure(error);
+    }
+  }
+
+  _loadOwned(primaryPath) {
     const backupPath = `${primaryPath}.bak`;
     const tempPath = `${primaryPath}.tmp`;
 
@@ -104,6 +128,15 @@ class TaskHistoryStore extends SnapshotStore {
     }
 
     this._removeIfExists(`${backupPath}.tmp`);
+    try {
+      if (this.lastLoadError || this._hasQuarantinedSnapshots(primaryPath)) {
+        this._restoreBlocked = true;
+        this.lastLoadError ||= { source: 'recovery', message: 'No valid history snapshot remains', at: new Date().toISOString() };
+      }
+    } catch (error) {
+      this._restoreBlocked = true;
+      this.lastLoadError = { source: 'recovery', message: error.message, at: new Date().toISOString() };
+    }
   }
 
   /**
@@ -115,14 +148,37 @@ class TaskHistoryStore extends SnapshotStore {
   _persist() {
     if (!this.persistencePath) return;
     this._dirty = true;
-    if (this._persistTimer) return;
+    this._schedulePersist(this._persistDebounceMs);
+  }
+
+  _schedulePersist(delay) {
+    if (this._persistTimer || this._restoreBlocked) return;
     this._persistTimer = setTimeout(() => {
       this._persistTimer = null;
-      this._persistNow();
-    }, this._persistDebounceMs);
-    if (typeof this._persistTimer.unref === 'function') {
-      this._persistTimer.unref();
+      if (this._persistNow()) {
+        this._persistRetryMs = Math.max(1000, this._persistDebounceMs);
+      } else if (!this._restoreBlocked) {
+        // A transient write fault must not leave a dirty history stranded
+        // until an unrelated task happens to produce its next history step.
+        this._schedulePersist(this._persistRetryMs);
+        this._persistRetryMs = Math.min(30000, this._persistRetryMs * 2);
+      }
+    }, delay);
+    this._persistTimer.unref?.();
+  }
+
+  /**
+   * A task finalization must flush its complete history record before the
+   * active-queue checkpoint containing that result can be removed.
+   */
+  flush() {
+    if (this._persistTimer) {
+      clearTimeout(this._persistTimer);
+      this._persistTimer = null;
     }
+    const persisted = this._persistNow();
+    if (!persisted && !this._restoreBlocked) this._schedulePersist(this._persistRetryMs);
+    return persisted;
   }
 
   /**
@@ -130,6 +186,10 @@ class TaskHistoryStore extends SnapshotStore {
    * changes. Called by the debounced timer and by {@link shutdown}.
    */
   _persistNow() {
+    if (this._restoreBlocked) {
+      this._recordWriteFailure({ code: 'HISTORY_STORE_RECOVERY_REQUIRED' });
+      return false;
+    }
     if (!this.persistencePath || !this._dirty) return true;
     const primaryPath = path.resolve(this.persistencePath);
 
@@ -145,6 +205,7 @@ class TaskHistoryStore extends SnapshotStore {
       return true;
     } catch (error) {
       this.logger.error('[TaskHistory] Failed to persist:', error.message);
+      if (error.code === 'SNAPSHOT_CONFLICT') this._restoreBlocked = true;
       this._recordWriteFailure(error);
       return false;
     }
@@ -186,25 +247,25 @@ class TaskHistoryStore extends SnapshotStore {
   }
 
   _loadCandidate(filePath, source) {
-    if (!fs.existsSync(filePath)) return null;
     const candidate = this._readCandidate(filePath);
+    if (['ENOENT', 'ENOTDIR'].includes(candidate.code)) return null;
     if (candidate.ok) return candidate;
     this.lastLoadError = {
       source,
       message: candidate.error,
       at: new Date().toISOString()
     };
-    this._quarantine(filePath, candidate.error);
+    if (!candidate.unreadable) this._quarantine(filePath, candidate.error);
     return null;
   }
 
   _readCandidate(filePath) {
     try {
-      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-      if (parsed && parsed.version === 1 && Array.isArray(parsed.tasks)) {
+      const parsed = this._readSnapshotJSON(filePath);
+      if (parsed && parsed.version === 1 && this._hasSnapshotShape(parsed)) {
         return { ok: true, document: parsed, legacy: true };
       }
-      if (!parsed || parsed.schemaVersion !== TASK_HISTORY_SCHEMA_VERSION || !Array.isArray(parsed.tasks)) {
+      if (!parsed || parsed.schemaVersion !== TASK_HISTORY_SCHEMA_VERSION || !this._hasSnapshotShape(parsed)) {
         return { ok: false, error: `unsupported task-history schema in ${path.basename(filePath)}` };
       }
       if (parsed.checksum?.algorithm !== CHECKSUM_ALGORITHM || typeof parsed.checksum?.digest !== 'string') {
@@ -224,8 +285,23 @@ class TaskHistoryStore extends SnapshotStore {
       }
       return { ok: true, document: parsed, legacy: false };
     } catch (error) {
-      return { ok: false, error: error.message };
+      return this._candidateReadFailure(error);
     }
+  }
+
+  _hasSnapshotShape(document) {
+    if (!Array.isArray(document.tasks)) return false;
+    const seen = new Set();
+    for (const task of document.tasks) {
+      if (!task || typeof task !== 'object' || Array.isArray(task) ||
+          typeof task.taskId !== 'string' || !task.taskId || seen.has(task.taskId) ||
+          typeof task.task !== 'string' || typeof task.status !== 'string' ||
+          !Array.isArray(task.steps) || task.steps.some(step => !step || typeof step !== 'object' || Array.isArray(step))) {
+        return false;
+      }
+      seen.add(task.taskId);
+    }
+    return true;
   }
 
   _checksum(payload) {
@@ -315,13 +391,13 @@ class TaskHistoryStore extends SnapshotStore {
         if (Array.isArray(options.steps)) existing.steps = options.steps;
         if (options.metadata !== undefined) existing.metadata = options.metadata || {};
         this._dirty = true;
-        this._enforceSizeLimit();
+        this._enforceSizeLimit(options.retainTerminalProjection === true ? taskId : null);
         this._persist();
       }
       return existing;
     }
 
-    const createdAtMs = options.createdAtMs || Date.now();
+    const createdAtMs = Number.isFinite(options.createdAtMs) ? options.createdAtMs : Date.now();
     const createdAt = options.createdAt || new Date(createdAtMs).toISOString();
     const record = {
       taskId,
@@ -339,7 +415,7 @@ class TaskHistoryStore extends SnapshotStore {
     };
     this.tasks.set(taskId, record);
     this._dirty = true;
-    this._enforceSizeLimit();
+    this._enforceSizeLimit(options.retainTerminalProjection === true ? taskId : null);
     this._persist();
     return record;
   }
@@ -392,7 +468,7 @@ class TaskHistoryStore extends SnapshotStore {
     record.status = 'completed';
     record.result = result || null;
     record.completedAt = new Date().toISOString();
-    record.elapsedMs = options.elapsedMs || null;
+    record.elapsedMs = options.elapsedMs ?? null;
     this._dirty = true;
     this._persist();
     return record;
@@ -567,8 +643,7 @@ class TaskHistoryStore extends SnapshotStore {
     let deleted = 0;
 
     for (const [taskId, task] of this.tasks) {
-      const createdMs = task.createdAtMs || new Date(task.createdAt).getTime();
-      if (createdMs <= threshold) {
+      if (retainedSince(task) <= threshold) {
         this.tasks.delete(taskId);
         deleted++;
       }
@@ -584,14 +659,15 @@ class TaskHistoryStore extends SnapshotStore {
     return { deleted, currentSize: this.tasks.size, maxSize: this.maxSize };
   }
 
-  _enforceSizeLimit() {
+  _enforceSizeLimit(protectedTaskId = null) {
     let deleted = 0;
     while (this.tasks.size > this.maxSize) {
       let oldest = null;
       let oldestTask = null;
 
       for (const [taskId, task] of this.tasks) {
-        if (!oldestTask || compareTaskCreation(task, oldestTask) < 0) {
+        if (taskId === protectedTaskId) continue;
+        if (!oldestTask || compareRetention(task, oldestTask) < 0) {
           oldestTask = task;
           oldest = taskId;
         }

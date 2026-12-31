@@ -92,7 +92,7 @@ class Gateway {
 
     this.rateLimiter = new RateLimiter(config.rateLimit.windowMs, config.rateLimit.maxRequests);
 
-    this.taskHistoryStore = getGlobalStore();
+    this.taskHistoryStore = options.taskHistoryStore || getGlobalStore();
     this.taskEventStore = options.taskEventStore || new TaskEventStore();
     this.auditLogger = options.auditLogger || new AuditLogger();
     this.completionSignal =
@@ -433,14 +433,6 @@ class Gateway {
       return this._json(req, res, { error: 'Rate limit exceeded' }, 429);
     }
 
-    if (route.requiresAuth && route.handler !== '_handleUnifiedSubmit') {
-      const idempotencyResponse = this._checkIdempotency(req);
-      if (idempotencyResponse) {
-        httpGuards.finishRequestLog(req, idempotencyResponse.statusCode);
-        return this._json(req, res, idempotencyResponse.data, idempotencyResponse.statusCode);
-      }
-    }
-
     if (route.debugOnly && !this.debugEndpoints) {
       httpGuards.finishRequestLog(req, 404);
       return this._json(req, res, { error: 'Not found' }, 404);
@@ -448,6 +440,15 @@ class Gateway {
 
     try {
       if (this._shutdownInProgress && method !== 'GET' && method !== 'HEAD') throw this._shutdownError();
+
+      if (route.requiresAuth && route.handler !== '_handleUnifiedSubmit') {
+        const idempotencyResponse = this._checkIdempotency(req);
+        if (idempotencyResponse) {
+          httpGuards.finishRequestLog(req, idempotencyResponse.statusCode);
+          return this._json(req, res, idempotencyResponse.data, idempotencyResponse.statusCode);
+        }
+      }
+
       const handler = resolveHandler(this, route.handler);
       if (!handler) {
         httpGuards.finishRequestLog(req, 501);

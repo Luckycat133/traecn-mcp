@@ -16,6 +16,8 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { Gateway } = require('./gateway');
+const { TaskHistoryStore } = require('../shared/task-history');
+const { TaskEventStore } = require('../shared/task-event-store');
 const {
   MAX_IDEMPOTENCY_ENTRIES,
   authenticate,
@@ -39,18 +41,26 @@ console.log('\n[gateway-adversarial.test.js] Running Round 2 adversarial regress
 
 function createIsolatedGateway() {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'traecn-r2-adv-'));
-  const gateway = new Gateway();
   const queuePath = path.join(tempDir, 'active-queue.json');
-  gateway.activeQueuePersistencePath = queuePath;
-  gateway.taskQueueService.setPersistencePath(queuePath);
-  gateway.taskQueue.clear();
-  gateway.taskQueueService.clearLocks();
+  const previousPath = process.env.TRAECN_ACTIVE_QUEUE_PERSISTENCE_PATH;
+  process.env.TRAECN_ACTIVE_QUEUE_PERSISTENCE_PATH = queuePath;
+  let gateway;
+  try {
+    gateway = new Gateway({
+      taskHistoryStore: new TaskHistoryStore({ persistencePath: path.join(tempDir, 'history.json') }),
+      taskEventStore: new TaskEventStore({ persistencePath: path.join(tempDir, 'events.json') }),
+    });
+  } finally {
+    if (previousPath === undefined) delete process.env.TRAECN_ACTIVE_QUEUE_PERSISTENCE_PATH;
+    else process.env.TRAECN_ACTIVE_QUEUE_PERSISTENCE_PATH = previousPath;
+  }
   return {
     gateway,
     cleanup() {
       gateway._stopBackgroundPolling();
       gateway._clearAllTimers();
       gateway.taskQueueService.close();
+      gateway.taskHistoryStore.shutdown();
       fs.rmSync(tempDir, { recursive: true, force: true });
     },
   };

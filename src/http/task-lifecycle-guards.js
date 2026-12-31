@@ -10,7 +10,7 @@ const { isTerminalGatewayTaskStatus } = require('./queue-wait-policy');
 function isInactiveBackgroundTask(ctx, task) {
   return !task ||
     Boolean(ctx._shutdownInProgress) ||
-    Boolean(task.cancelRequested || task.cancelPersistencePending || task.statePersistencePending) ||
+    Boolean(task.acceptancePersistencePending || task.cancelRequested || task.cancelPersistencePending || task.statePersistencePending) ||
     (typeof ctx._isTerminalTaskStatus === 'function'
       ? ctx._isTerminalTaskStatus(task.status)
       : isTerminalGatewayTaskStatus(task.status));

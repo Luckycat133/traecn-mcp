@@ -107,6 +107,9 @@ class RecoveryHelper {
       review_rejected: 'cancelled',
       cancelled: 'cancelled'
     };
+    const createdAtMs = Number.isFinite(task.createdAt) && Number.isFinite(new Date(task.createdAt).getTime())
+      ? task.createdAt
+      : Number.isFinite(existing?.createdAtMs) ? existing.createdAtMs : Date.now();
     const effectiveStatus = task.cancelPersistencePending?.previousStatus
       || task.statePersistencePending?.previousStatus || task.status;
     const status = historyStatusMap[effectiveStatus] || effectiveStatus || 'running';
@@ -117,15 +120,17 @@ class RecoveryHelper {
     const priorElapsed = existing?.status === status ? existing.elapsedMs : null;
     const elapsedMs = isTerminal
       ? (Number.isFinite(measured) && measured >= 0 ? measured
-        : Number.isFinite(finishedMs) && Number.isFinite(task.createdAt) && finishedMs >= task.createdAt
-          ? finishedMs - task.createdAt
+        : Number.isFinite(finishedMs) && Number.isFinite(createdAtMs) && finishedMs >= createdAtMs
+          ? finishedMs - createdAtMs
           : Number.isFinite(priorElapsed) && priorElapsed >= 0 ? priorElapsed : null)
-      : (task.createdAt ? Math.max(0, Date.now() - task.createdAt) : null);
+      : Math.max(0, Date.now() - createdAtMs);
     this.taskHistoryStore.ensureTask(task.taskId, task.task, {
       updateExisting: true,
+      retainTerminalProjection: isTerminal,
+      sessionId: task.sessionId || null,
       status,
-      createdAtMs: task.createdAt,
-      createdAt: new Date(task.createdAt).toISOString(),
+      createdAtMs,
+      createdAt: new Date(createdAtMs).toISOString(),
       result: task.result || null,
       completedAt,
       elapsedMs,
@@ -133,6 +138,7 @@ class RecoveryHelper {
         ...(existingMetadata && typeof existingMetadata === 'object' && !Array.isArray(existingMetadata) ? existingMetadata : {}),
         ...(task.metadata && typeof task.metadata === 'object' && !Array.isArray(task.metadata) ? task.metadata : {}),
         source: 'delegate_async_restore',
+        acceptancePersistencePending: task.acceptancePersistencePending === true,
         reviewRequired: task.reviewRequired === true,
         autoContinue: task.autoContinue === true,
         followupCount: Array.isArray(task.followupTasks) ? task.followupTasks.length : 0,
@@ -151,6 +157,49 @@ class RecoveryHelper {
           ? { workflowParentTaskId: task.workflowParentTaskId } : {})
       }
     });
+  }
+
+  _confirmTerminalHistory(task) {
+    this.syncHistoryMirror(task);
+    if (typeof this.taskHistoryStore?.flush === 'function' && this.taskHistoryStore.flush() !== true) {
+      return false;
+    }
+    // A terminal checkpoint with a key cannot be discarded until the same
+    // durable terminal replay exists. Legacy/partial snapshots are left for
+    // the normal state finalizer to establish that replay atomically.
+    return !task.idempotencyKey || this.taskStore.getTerminalReplay(task.idempotencyKey)?.taskId === task.taskId;
+  }
+
+  _settleBackupUncertainty(task, now) {
+    if (this.isTerminalStatus(task.status)) return false;
+    const previousStatus = ['queued', 'executing', 'approval_required', 'awaiting_review'].includes(task.status)
+      ? task.status : 'queued';
+    // The previous backup is not proof that native work was never sent.
+    // Preserve any independent terminal evidence, otherwise settle the
+    // original identity without another prompt or interaction.
+    const history = this.taskHistoryStore?.getTask?.(task.taskId);
+    const historyStatus = { completed: 'done', failed: 'error', cancelled: 'cancelled' }[history?.status];
+    const confirmedStatus = ['done', 'error', 'queue_timeout', 'review_rejected', 'cancelled']
+      .find(status => this.isTaskFinalizationConfirmed(task.taskId, status)) || historyStatus;
+    task.status = confirmedStatus || 'error';
+    task.completedAt = history?.completedAt || new Date(now).toISOString();
+    task.statePersistencePending = { previousStatus, status: task.status };
+    delete task.acceptancePersistencePending;
+    delete task.interactionRequestId;
+    if (confirmedStatus) {
+      task.recoveredTerminalEvidence = true;
+      const matchingHistory = historyStatus === confirmedStatus ||
+        (history?.status === 'failed' && ['error', 'queue_timeout'].includes(confirmedStatus)) ||
+        (history?.status === 'cancelled' && ['cancelled', 'review_rejected'].includes(confirmedStatus));
+      task.result = matchingHistory ? history.result : null;
+      if (!task.result && confirmedStatus === 'done') {
+        task.result = { text: '', stable: false, error: 'Original completed result unavailable after backup recovery' };
+      }
+      task.error = task.result?.error || (confirmedStatus === 'done' ? null : 'Original terminal result recovered without full history');
+    } else {
+      task.error = 'Recovered an older queue backup; newer submission or interaction state may have been lost. Inspect the original conversation before retrying.';
+    }
+    return true;
   }
 
   /**
@@ -191,27 +240,38 @@ class RecoveryHelper {
           const confirmedTask = { ...item };
           delete confirmedTask.cancelPersistencePending;
           delete confirmedTask.statePersistencePending;
-          this.syncHistoryMirror(confirmedTask);
-          skippedInvalidTasks++;
-          continue;
+          if (this._confirmTerminalHistory(confirmedTask)) {
+            skippedInvalidTasks++;
+            continue;
+          }
+          // Do not discard a confirmed event's full result when its history
+          // flush failed. Queue it for storage-only state retry.
+          item.statePersistencePending ||= {
+            previousStatus: item.cancelPersistencePending.previousStatus, status: 'cancelled'
+          };
         }
         let confirmedState = null;
         if (pendingState && !pendingNativeStop
           && this.isTaskFinalizationConfirmed(item.taskId, item.status, item.interactionRequestId)) {
           confirmedState = { ...item };
           delete confirmedState.statePersistencePending;
-          this.syncHistoryMirror(confirmedState);
           if (this.isTerminalStatus(item.status)) {
-            skippedInvalidTasks++;
-            continue;
+            if (this._confirmTerminalHistory(confirmedState)) {
+              skippedInvalidTasks++;
+              continue;
+            }
+            confirmedState = null;
+          } else {
+            this.syncHistoryMirror(confirmedState);
+            confirmedCheckpoints++;
           }
-          confirmedCheckpoints++;
         }
         if (isGenericQueueProbeTask(item.task)) {
           skippedQueueProbes++;
           continue;
         }
         const task = { ...(confirmedState || item) };
+        if (typeof task.idempotencyKey === 'string') task.idempotencyKey = task.idempotencyKey.trim() || null;
         if (pendingNativeStop) {
           task.cancelPersistencePending = { ...task.cancelPersistencePending, verifyNativeIdentity: true };
         }
@@ -223,6 +283,7 @@ class RecoveryHelper {
           task.workflowParentCompleted = true;
           confirmedCheckpoints++;
         }
+        if (snapshot.source === 'backup' && this._settleBackupUncertainty(task, now)) confirmedCheckpoints++;
         if (task.status === 'queued' && task.submissionPending === true) task.status = 'executing';
         if (task.status === 'executing' && task.submittedToTrae !== true && task.submissionPending !== true) {
           task.status = 'queued';
@@ -230,7 +291,7 @@ class RecoveryHelper {
         // A durable pending marker retains the original identity. The
         // poller only resumes a confirmed native task with a stable binding;
         // any uncertain submission is settled without CDP.
-        if (!task.createdAt || Number.isNaN(task.createdAt)) {
+        if (!Number.isFinite(task.createdAt) || !Number.isFinite(new Date(task.createdAt).getTime())) {
           task.createdAt = now;
         }
         const perTaskTimeoutMs = task.deadline && task.createdAt
