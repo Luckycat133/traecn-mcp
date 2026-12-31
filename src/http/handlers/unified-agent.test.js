@@ -107,7 +107,18 @@ async function verifyModelListingAfterShutdown(ctx) {
     assert.strictEqual(errorToBody(outcome.error).code, 'CDP_DISCONNECTED');
     assert.strictEqual(modelCalls, 0, 'a shutting down or missing driver must not receive a late UI call');
     assert.strictEqual(lockedCtx.uiActionInFlight, 0);
-    await lockedCtx._withUiActionLock(async () => {});
+    // The retired gateway now rejects admission itself, while releasing
+    // every queued turn. A missing driver without shutdown is still allowed
+    // to take the lock for a subsequent operation.
+    await lockedCtx.uiActionChain;
+    if (state.shutdown) {
+      await assert.rejects(
+        lockedCtx._withUiActionLock(async () => assert.fail('retired gateway admitted new UI work')),
+        { name: 'TraeCNAutomationError', code: 'CDP_DISCONNECTED' }
+      );
+    } else {
+      await lockedCtx._withUiActionLock(async () => {});
+    }
     assert.strictEqual(lockedCtx.uiActionInFlight, 0, 'the queued failure must release the UI lock');
   }
 

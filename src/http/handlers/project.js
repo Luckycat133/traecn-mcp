@@ -1,5 +1,7 @@
 'use strict';
 
+const { waitForGatewayDelay } = require('../task-lifecycle-guards');
+
 const fs = require('node:fs');
 const path = require('node:path');
 const packageInfo = require('../../../package.json');
@@ -138,7 +140,7 @@ async function openAgentProject(req, res, ctx, projectPath, { findTraeCNBinary, 
       await openProjectInExistingWindow({ binPath, projectPath: requested, timeoutMs });
       await ctx.client.send('Page.bringToFront').catch(() => {});
       for (let attempt = 0; attempt < 3 && selected.reason === 'agent_workspace_not_found'; attempt++) {
-        await new Promise(resolve => ctx._setTimeout(resolve, 400));
+        await waitForGatewayDelay(ctx, 400);
         selected = await driver.selectAgentWorkspace(requested);
       }
     }
@@ -262,7 +264,7 @@ async function handleOpenProject(req, res, ctx) {
           break;
         } catch (error) {
           lastVerificationError = error;
-          await new Promise(resolve => ctx._setTimeout(resolve, 250));
+          await waitForGatewayDelay(ctx, 250);
         }
       }
 
@@ -331,7 +333,7 @@ async function handleOpenProject(req, res, ctx) {
       } catch {
         // CDP not ready yet — retry
       }
-      await new Promise(r => ctx._setTimeout(r, pollIntervalMs));
+      await waitForGatewayDelay(ctx, pollIntervalMs);
     }
 
     // Try to check for restricted mode dialog via CDP

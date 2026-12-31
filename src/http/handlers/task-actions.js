@@ -281,7 +281,10 @@ async function handleTaskStatus(req, res, ctx, taskId) {
       };
       break;
     case 'executing':
-      response.message = 'Trae 正在执行';
+      response.message = task.submissionPending === true
+        ? task.submittedToTrae === true ? '提交确认等待存储恢复' : '等待 Trae 提交确认'
+        : 'Trae 正在执行';
+      if (task.submissionPending === true) response.submissionPending = true;
       response.submittedToTrae = task.submittedToTrae === true;
       response.submittedAt = task.submittedAt || null;
       response.queueDetails = {
@@ -396,11 +399,12 @@ async function handleTaskCancel(req, res, ctx, taskId) {
       status: task.status
     }, 400);
   }
-  await ctx._finalizeBackgroundTask(taskId, task, 'cancelled', {
+  const committed = await ctx._finalizeBackgroundTask(taskId, task, 'cancelled', {
     error: null,
     cancelRequested: true,
     cancelledAt: Date.now()
   });
+  if (ctx._shutdownInProgress && committed !== true) throw ctx._shutdownError();
   ctx.taskLocks.delete(taskId);
   ctx._json(req, res, { taskId, status: 'cancelled', stopResult: task.stopResult || null });
 }

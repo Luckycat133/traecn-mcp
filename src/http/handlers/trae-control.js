@@ -1,5 +1,7 @@
 'use strict';
 
+const { waitForGatewayDelay } = require('../task-lifecycle-guards');
+
 const { parseBody } = require('../request-gate');
 const { buildConfirmationPlan } = require('../../shared/operation-confirmation');
 const { getEnvWithFallback } = require('../../shared/utils');
@@ -239,7 +241,7 @@ async function handleRestartTraeDebug(req, res, ctx) {
       break;
     } catch (err) {
       lastError = err.message;
-      await new Promise(resolve => { ctx._setTimeout(resolve, 1000); });
+      await waitForGatewayDelay(ctx, 1000);
     }
   }
 
@@ -364,7 +366,7 @@ async function handleSwitchModel(req, res, ctx) {
     }
 
     // Still queued — wait and retry
-    await new Promise(r => { ctx._setTimeout(r, queuePollIntervalMs); });
+    await waitForGatewayDelay(ctx, queuePollIntervalMs);
     waitedMs += queuePollIntervalMs;
   }
 

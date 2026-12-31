@@ -38,6 +38,7 @@ class TaskQueueService {
     now,
   } = {}) {
     this.logger = logger;
+    this.closed = false;
     this.taskHistoryStore = taskHistoryStore;
     this.isMockBridge = typeof isMockBridge === 'function' ? isMockBridge : () => Boolean(isMockBridge);
     this.isTerminalStatus = typeof isTerminalStatus === 'function' ? isTerminalStatus : () => Boolean(isTerminalStatus);
@@ -75,20 +76,32 @@ class TaskQueueService {
   // ── persistence (RecoveryHelper) ──────────────────────────────────────
 
   get persistencePath() { return this.taskStore.persistencePath; }
-  set persistencePath(value) { this.taskStore.setPersistencePath(value); }
-  setPersistencePath(value) { return this.taskStore.setPersistencePath(value); }
+  set persistencePath(value) { this.setPersistencePath(value); }
+  setPersistencePath(value) { return this.closed ? this.persistencePath : this.taskStore.setPersistencePath(value); }
   resolvePersistencePath(configuredPath = '') { return this.taskStore.resolvePersistencePath(configuredPath); }
-  persist(taskQueue) { return this.recoveryHelper.persist(taskQueue); }
-  recordTerminalReplay(task, taskQueue) { return this.taskStore.recordTerminalReplay(task, taskQueue); }
+  persist(taskQueue) { return !this.closed && this.recoveryHelper.persist(taskQueue); }
+  recordTerminalReplay(task, taskQueue) { return !this.closed && this.taskStore.recordTerminalReplay(task, taskQueue); }
   getTerminalReplay(idempotencyKey) { return this.taskStore.getTerminalReplay(idempotencyKey); }
-  getPersistenceHealth() { return this.taskStore.getHealth(); }
+  getPersistenceHealth() {
+    const health = this.taskStore.getHealth();
+    return this.closed ? { ...health, taskStoreWritable: false, durabilityDegraded: true,
+      lastPersistError: { code: 'TASK_STORE_CLOSED' } } : health;
+  }
+  // close() historically releases the store's writer lease, allowing an
+  // explicit caller to reopen it. Gateway shutdown is different: this
+  // service must reject callbacks from the retired gateway generation.
   close() { return this.taskStore.close(); }
-  syncHistoryMirror(task) { return this.recoveryHelper.syncHistoryMirror(task); }
-  restore(taskQueue) { return this.recoveryHelper.restore(taskQueue); }
+  shutdown() {
+    this.closed = true;
+    this.clearLocks();
+    return this.close();
+  }
+  syncHistoryMirror(task) { if (!this.closed) return this.recoveryHelper.syncHistoryMirror(task); }
+  restore(taskQueue) { return this.closed ? 0 : this.recoveryHelper.restore(taskQueue); }
 
   // ── per-task atomic claim (QueueStateMachine) ─────────────────────────
 
-  tryAcquire(taskId) { return this.stateMachine.tryAcquire(taskId); }
+  tryAcquire(taskId) { return !this.closed && this.stateMachine.tryAcquire(taskId); }
   release(taskId) { return this.stateMachine.release(taskId); }
   clearLocks() { this.stateMachine.taskLocks.clear(); }
 

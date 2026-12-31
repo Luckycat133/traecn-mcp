@@ -14,6 +14,7 @@ const {
 const { safeErrorMessage } = require('./error-mapping');
 const { isGenericQueueProbeTask } = require('../shared/utils');
 const { DEFAULT_FALLBACK_MODELS } = require('../shared/models');
+const { isInactiveBackgroundTask, hardQueueDeadlineExpired, hasUncertainSubmission } = require('./task-lifecycle-guards');
 
 function normalizeAutoApproveDialog(value) {
   if (value === true) return 'auto';
@@ -70,7 +71,8 @@ function normalizeFallbackModels(items, autoModelFallback = false) {
 async function probeFallbackModels(ctx, task, options = {}) {
   const models = ctx._normalizeFallbackModels(task?.fallbackModels, false);
   const now = Date.now();
-  if (!task || models.length === 0) {
+  const stopped = () => isInactiveBackgroundTask(ctx, task) || (task.status === 'queued' && hardQueueDeadlineExpired(task));
+  if (stopped() || models.length === 0) {
     return { attempted: false, ready: false, results: [], queueStatus: null };
   }
   if (task.nextModelProbeAt && now < task.nextModelProbeAt) {
@@ -85,12 +87,19 @@ async function probeFallbackModels(ctx, task, options = {}) {
   const results = [];
   let selectedQueueStatus = null;
   let selectedModel = null;
+  const interrupted = () => ({ attempted: results.length > 0, ready: false, results, queueStatus: null });
   for (const model of models) {
+    if (stopped()) return interrupted();
     const startedAt = Date.now();
     try {
       const switchResult = await ctx.driver.switchModel(model);
+      if (stopped()) return interrupted();
       const normalizedSwitch = ctx._normalizeModelSwitchResult(switchResult);
       if (!normalizedSwitch.success) {
+        // A failed later switch can leave the native selection unknown; do
+        // not carry a previous candidate's queue admission forward.
+        selectedModel = null;
+        selectedQueueStatus = null;
         results.push({
           model,
           ok: false,
@@ -101,6 +110,7 @@ async function probeFallbackModels(ctx, task, options = {}) {
         continue;
       }
       const status = await ctx.driver.checkQueueStatus();
+      if (stopped()) return interrupted();
       const ready = status.running !== true && status.queued !== true;
       const probeResult = {
         model: normalizedSwitch.model || model,
@@ -119,6 +129,9 @@ async function probeFallbackModels(ctx, task, options = {}) {
       selectedModel = probeResult.model;
       if (ready) break;
     } catch (err) {
+      if (stopped()) return interrupted();
+      selectedModel = null;
+      selectedQueueStatus = null;
       results.push({
         model,
         ok: false,
@@ -128,6 +141,7 @@ async function probeFallbackModels(ctx, task, options = {}) {
     }
   }
 
+  if (stopped()) return interrupted();
   task.lastModelProbeAt = now;
   task.nextModelProbeAt = now + ctx._modelProbeIntervalMs(task.modelProbeIntervalMs);
   task.modelProbeResults = results;
@@ -169,38 +183,46 @@ async function probeFallbackModels(ctx, task, options = {}) {
   };
 }
 
-async function refreshQueuedTaskSnapshot(ctx, task) {
-  if (!task || task.status !== 'queued' || ctx.mockBridge) return;
+async function refreshTaskSnapshot(ctx, task, expectedStatus) {
+  const stopped = () => isInactiveBackgroundTask(ctx, task) ||
+    task.status !== expectedStatus || task.submissionPending === true ||
+    (expectedStatus === 'queued' && hardQueueDeadlineExpired(task));
+  if (stopped() || ctx.mockBridge) return;
+  // Status reads update the same mutable record as the poller. If another
+  // operation owns it, return the last committed snapshot instead of racing.
+  const canClaim = task.taskId && typeof ctx.taskQueueService?.tryAcquire === 'function';
+  if (canClaim && !ctx.taskQueueService.tryAcquire(task.taskId)) return;
   try {
     await ctx._ensureConnection();
+    if (stopped()) return;
     const queueStatus = await ctx.driver.checkQueueStatus();
-    ctx._updateQueuedTaskSnapshot(task, queueStatus);
+    if (!stopped()) ctx._updateQueuedTaskSnapshot(task, queueStatus);
   } catch (err) {
-    console.error('[TaskStatus] queue snapshot refresh failed:', err.message);
+    if (!stopped()) console.error('[TaskStatus] queue snapshot refresh failed:', err.message);
+  } finally {
+    if (canClaim) ctx.taskQueueService.release(task.taskId);
   }
 }
 
-async function refreshExecutingTaskSnapshot(ctx, task) {
-  if (!task || task.status !== 'executing' || ctx.mockBridge) return;
-  try {
-    await ctx._ensureConnection();
-    const queueStatus = await ctx.driver.checkQueueStatus();
-    ctx._updateQueuedTaskSnapshot(task, queueStatus);
-  } catch (err) {
-    console.error('[TaskStatus] executing snapshot refresh failed:', err.message);
-  }
+function refreshQueuedTaskSnapshot(ctx, task) {
+  return refreshTaskSnapshot(ctx, task, 'queued');
+}
+
+function refreshExecutingTaskSnapshot(ctx, task) {
+  return refreshTaskSnapshot(ctx, task, 'executing');
 }
 
 async function recoverAwaitingReviewFromGate(ctx, task) {
-  if (!ctx.driver || typeof ctx.driver.checkTaskReviewGate !== 'function') return null;
+  if (isInactiveBackgroundTask(ctx, task) || !ctx.driver || typeof ctx.driver.checkTaskReviewGate !== 'function') return null;
   try {
     const gate = await ctx.driver.checkTaskReviewGate();
-    if (!gate.awaitingReview || !gate.taskCompleted) return null;
+    if (isInactiveBackgroundTask(ctx, task) || !gate.awaitingReview || !gate.taskCompleted) return null;
 
     let panelText = '';
     if (typeof ctx.driver._captureIdePanelText === 'function') {
       panelText = await ctx.driver._captureIdePanelText();
     }
+    if (isInactiveBackgroundTask(ctx, task)) return null;
 
     const text = panelText || 'Trae 已生成结果，但当前停在内部审查闸口，等待审查决定。';
     return {
@@ -253,11 +275,7 @@ function keepSubmittedTaskWaitingInQueue(ctx, taskId, task, result = {}) {
 }
 
 async function tryAutoApproveTaskDialog(ctx, taskId, task, result = {}) {
-  if (
-    task.cancelRequested ||
-    task.statePersistencePending ||
-    ctx._isTerminalTaskStatus(task.status)
-  ) {
+  if (isInactiveBackgroundTask(ctx, task)) {
     return true;
   }
   const action = ctx._normalizeAutoApproveDialog(task.autoApproveDialog);
@@ -275,11 +293,7 @@ async function tryAutoApproveTaskDialog(ctx, taskId, task, result = {}) {
       approvalResult = await ctx.driver.answerQuestionDialog(answer);
     } else {
       const dialog = await ctx.driver.checkForApprovalDialog();
-      if (
-        task.cancelRequested ||
-        task.statePersistencePending ||
-        ctx._isTerminalTaskStatus(task.status)
-      ) {
+      if (isInactiveBackgroundTask(ctx, task)) {
         return true;
       }
       if (!dialog.needsApproval) return false;
@@ -290,6 +304,7 @@ async function tryAutoApproveTaskDialog(ctx, taskId, task, result = {}) {
       approvalResult = await ctx.driver.approveDialog(selectedAction);
     }
   } catch (err) {
+    if (isInactiveBackgroundTask(ctx, task)) return true;
     ctx.taskHistoryStore.recordStep(taskId, 'dialog_auto_approval_failed', {
       success: false,
       error: safeErrorMessage(err),
@@ -303,11 +318,7 @@ async function tryAutoApproveTaskDialog(ctx, taskId, task, result = {}) {
     return false;
   }
 
-  if (
-    task.cancelRequested ||
-    task.statePersistencePending ||
-    ctx._isTerminalTaskStatus(task.status)
-  ) {
+  if (isInactiveBackgroundTask(ctx, task)) {
     return true;
   }
   if (!approvalResult || approvalResult.success !== true) {
@@ -394,11 +405,7 @@ async function retryBackgroundTaskAfterCompletionCheckFailure(
   validation,
   options = {}
 ) {
-  if (
-    task.cancelRequested ||
-    task.statePersistencePending ||
-    ctx._isTerminalTaskStatus(task.status)
-  ) {
+  if (isInactiveBackgroundTask(ctx, task)) {
     return false;
   }
   const maxAttempts = Number.isFinite(Number(options.maxAttempts))
@@ -412,6 +419,7 @@ async function retryBackgroundTaskAfterCompletionCheckFailure(
   task.result = result;
   task.task = taskWithCompletionCheckFeedback(task.task, validation);
   task.status = 'queued';
+  delete task.submissionPending;
   task.submittedToTrae = false;
   task.submittedAt = null;
   task.queueState = 'queued';
@@ -432,11 +440,7 @@ async function retryBackgroundTaskAfterCompletionCheckFailure(
 }
 
 async function finalizeCollectedBackgroundResult(ctx, taskId, task, result) {
-  if (
-    task.cancelRequested ||
-    task.statePersistencePending ||
-    ctx._isTerminalTaskStatus(task.status)
-  ) {
+  if (isInactiveBackgroundTask(ctx, task)) {
     return;
   }
   task.result = result;
@@ -460,11 +464,7 @@ async function finalizeCollectedBackgroundResult(ctx, taskId, task, result) {
       typeof ctx.driver?.checkForApprovalDialog === 'function'
         ? await ctx.driver.checkForApprovalDialog()
         : { needsApproval: true };
-    if (
-      task.cancelRequested ||
-      task.statePersistencePending ||
-      ctx._isTerminalTaskStatus(task.status)
-    ) {
+    if (isInactiveBackgroundTask(ctx, task)) {
       return;
     }
     if (!currentDialog.needsApproval) {
@@ -477,6 +477,7 @@ async function finalizeCollectedBackgroundResult(ctx, taskId, task, result) {
       return;
     }
     if (await ctx._tryAutoApproveTaskDialog(taskId, task, result)) return;
+    if (isInactiveBackgroundTask(ctx, task)) return;
     await ctx._finalizeBackgroundTask(taskId, task, 'approval_required', {
       result,
     });
@@ -571,11 +572,7 @@ async function finalizePersistedResultIfComplete(ctx, taskId, task) {
 }
 
 async function retryBackgroundTaskAfterResult(ctx, taskId, task, result, options = {}) {
-  if (
-    task.cancelRequested ||
-    task.statePersistencePending ||
-    ctx._isTerminalTaskStatus(task.status)
-  ) {
+  if (isInactiveBackgroundTask(ctx, task)) {
     return false;
   }
   const retryMode = ctx._backgroundResultRetryMode(result, task);
@@ -598,6 +595,7 @@ async function retryBackgroundTaskAfterResult(ctx, taskId, task, result, options
     task.status = 'executing';
   } else {
     task.status = 'queued';
+    delete task.submissionPending;
     task.submittedToTrae = false;
     task.submittedAt = null;
     task.queueState = 'queued';
@@ -624,14 +622,11 @@ async function retryBackgroundTaskAfterResult(ctx, taskId, task, result, options
 }
 
 async function retryBackgroundTaskAfterError(ctx, taskId, task, err, options = {}) {
-  if (
-    task.cancelRequested ||
-    task.statePersistencePending ||
-    ctx._isTerminalTaskStatus(task.status)
-  ) {
+  if (isInactiveBackgroundTask(ctx, task)) {
     return false;
   }
-  if (err?.code === 'SEND_FAILED' && err?.details?.submissionDispatched === true) return false;
+  if (hasUncertainSubmission(task) ||
+      (err?.code === 'SEND_FAILED' && err?.details?.submissionDispatched === true)) return false;
   const maxAttempts = Number.isFinite(Number(options.maxAttempts))
     ? Number(options.maxAttempts)
     : Number(process.env.TRAECN_BACKGROUND_MAX_RETRIES || 3);

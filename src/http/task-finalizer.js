@@ -10,6 +10,7 @@ const crypto = require('crypto');
 const { TraeCNAutomationError } = require('../cdp/errors');
 
 async function finalizeBackgroundTask(ctx, taskId, task, status, payload = {}) {
+  if (ctx._shutdownInProgress) return false;
   if (task.cancelRequested && status !== 'cancelled') return false;
   if (
     task.statePersistencePending &&
@@ -26,6 +27,7 @@ async function finalizeBackgroundTask(ctx, taskId, task, status, payload = {}) {
   const inFlight = ctx._taskFinalizations.get(taskId);
   if (inFlight) {
     await inFlight;
+    if (ctx._shutdownInProgress) return false;
     return ctx._finalizeBackgroundTask(taskId, task, status, payload);
   }
   const finalization = commitBackgroundTaskState(ctx, taskId, task, status, payload);
@@ -40,6 +42,7 @@ async function finalizeBackgroundTask(ctx, taskId, task, status, payload = {}) {
 }
 
 async function commitBackgroundTaskState(ctx, taskId, task, status, payload = {}) {
+  if (ctx._shutdownInProgress) return false;
   const pendingCancellation = status === 'cancelled' ? task.cancelPersistencePending : null;
   const pendingState = task.statePersistencePending;
   const supersedingCheckpoint =
@@ -118,14 +121,16 @@ async function commitBackgroundTaskState(ctx, taskId, task, status, payload = {}
     task.submittedToTrae === true &&
     !Object.prototype.hasOwnProperty.call(task, 'stopResult');
   if (needsNativeStop && !ctx.driver) await ctx._ensureConnection();
+  if (ctx._shutdownInProgress) return false;
   if (needsNativeStop && typeof ctx.driver?.stopGeneration !== 'function') {
     throw new Error('The connected driver cannot stop submitted work');
   }
   const stopNative = async () => {
     try {
-      task.stopResult = await ctx.driver.stopGeneration(task.soloChat?.sessionId);
+      const result = await ctx.driver.stopGeneration(task.soloChat?.sessionId);
+      if (!ctx._shutdownInProgress) task.stopResult = result;
     } catch (error) {
-      task.stopResult = { success: false, error: error.message };
+      if (!ctx._shutdownInProgress) task.stopResult = { success: false, error: error.message };
     }
     return task.stopResult;
   };
@@ -138,6 +143,7 @@ async function commitBackgroundTaskState(ctx, taskId, task, status, payload = {}
         expected && typeof ctx.driver.getActiveSoloChat === 'function'
           ? await ctx.driver.getActiveSoloChat()
           : null;
+      if (ctx._shutdownInProgress) return;
       if (!expected || active?.active?.sessionId !== expected) {
         throw Object.assign(
           new Error(
@@ -149,6 +155,7 @@ async function commitBackgroundTaskState(ctx, taskId, task, status, payload = {}
       await stopNative();
     });
   }
+  if (ctx._shutdownInProgress) return false;
   const stopping = needsNativeStop && !recoveredStop ? stopNative() : null;
 
   const eventType = {
@@ -181,6 +188,7 @@ async function commitBackgroundTaskState(ctx, taskId, task, status, payload = {}
     }
   } catch (error) {
     if (stopping) await stopping;
+    if (ctx._shutdownInProgress) return false;
     if (status === 'cancelled') task.statePersistencePending = { previousStatus, status };
     ctx._persistActiveQueue();
     const persistenceError =
@@ -194,6 +202,7 @@ async function commitBackgroundTaskState(ctx, taskId, task, status, payload = {}
     throw persistenceError;
   }
   if (stopping) await stopping;
+  if (ctx._shutdownInProgress) return false;
   delete task.cancelPersistencePending;
   delete task.statePersistencePending;
 
@@ -232,6 +241,7 @@ async function commitBackgroundTaskState(ctx, taskId, task, status, payload = {}
 }
 
 async function continueReviewedTask(ctx, taskId, task, decision, notes = '') {
+  if (ctx._shutdownInProgress) return { taskId, status: task.status };
   if (task.statePersistencePending) {
     if (task.reviewDecision !== decision || task.reviewNotes !== notes) {
       throw TraeCNAutomationError.reviewGateBlocked(

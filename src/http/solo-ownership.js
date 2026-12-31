@@ -7,6 +7,7 @@
 
 const { NATIVE_TURN_OWNERSHIP } = require('../cdp/dom-handlers/response-collection');
 const { TraeCNAutomationError } = require('../cdp/errors');
+const { isInactiveBackgroundTask } = require('./task-lifecycle-guards');
 
 function normalizeSoloChatTarget(value = {}) {
   if (!value || typeof value !== 'object') return null;
@@ -229,6 +230,7 @@ function keepSubmittedTaskWaitingForOwnedResult(ctx, taskId, task, result, reaso
 }
 
 async function switchToTaskSoloChat(ctx, task, action = 'operate') {
+  if (isInactiveBackgroundTask(ctx, task)) return { skipped: true, reason: 'task_inactive' };
   if (!task?.soloChat) return { skipped: true, reason: 'no_solo_chat_target' };
   if (!ctx.driver || typeof ctx.driver.switchSoloChat !== 'function') {
     return { success: false, reason: 'driver_does_not_support_solo_chats' };
@@ -255,6 +257,7 @@ async function switchToTaskSoloChat(ctx, task, action = 'operate') {
   for (const item of criteriaList) {
     criteria = item;
     result = await ctx.driver.switchSoloChat(item);
+    if (isInactiveBackgroundTask(ctx, task)) return { skipped: true, reason: 'task_inactive' };
     if (result.success !== false) break;
   }
   if (
@@ -269,6 +272,7 @@ async function switchToTaskSoloChat(ctx, task, action = 'operate') {
     );
     if (submittedTasks.length === 1 && submittedTasks[0][0] === task.taskId) {
       const snapshot = await ctx.driver.getActiveSoloChat();
+      if (isInactiveBackgroundTask(ctx, task)) return { skipped: true, reason: 'task_inactive' };
       const active = snapshot?.active || null;
       if (active?.active === true && active.index === task.soloChat.index) {
         criteria = { activeIndex: task.soloChat.index };
@@ -299,8 +303,9 @@ async function switchToTaskSoloChat(ctx, task, action = 'operate') {
 }
 
 async function captureTaskSoloChat(ctx, task) {
-  if (!task || !ctx.driver || typeof ctx.driver.getActiveSoloChat !== 'function') return null;
+  if (isInactiveBackgroundTask(ctx, task) || !ctx.driver || typeof ctx.driver.getActiveSoloChat !== 'function') return null;
   const snapshot = await ctx.driver.getActiveSoloChat();
+  if (isInactiveBackgroundTask(ctx, task)) return null;
   const active = snapshot?.active || null;
   if (!active) return null;
   const candidates = ctx._soloChatCandidateTexts(task.task, active.title, active.text);

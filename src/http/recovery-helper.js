@@ -7,8 +7,8 @@
  * Responsibilities:
  *   - Persist and hydrate the active queue through the shared TaskStore.
  *   - Hydrate `taskQueue` on startup, skipping when the mock
- *     bridge is enabled and rewriting any non-submitted `executing` tasks
- *     back to `queued`.
+ *     bridge is enabled and rewriting only known-unsent legacy `executing`
+ *     tasks back to `queued`; uncertain dispatch checkpoints stay executing.
  *   - Push per-task state into the global history store (syncHistoryMirror).
  *   - Background polling timer (start / stop / hasBackgroundPolling). The
  *     probe-loop body lives on Gateway and is supplied as a callback.
@@ -143,6 +143,7 @@ class RecoveryHelper {
         fallbackModels: Array.isArray(task.fallbackModels) ? task.fallbackModels : [],
         lastModelProbeAt: task.lastModelProbeAt || null,
         submittedToTrae: task.submittedToTrae === true,
+        submissionPending: task.submissionPending === true,
         submittedAt: task.submittedAt || null,
         soloChat: task.soloChat || null,
         ...(typeof task.nextTaskId === 'string' && task.nextTaskId.trim() ? { nextTaskId: task.nextTaskId } : {}),
@@ -222,12 +223,13 @@ class RecoveryHelper {
           task.workflowParentCompleted = true;
           confirmedCheckpoints++;
         }
-        if (task.status === 'executing' && task.submittedToTrae !== true) {
+        if (task.status === 'queued' && task.submissionPending === true) task.status = 'executing';
+        if (task.status === 'executing' && task.submittedToTrae !== true && task.submissionPending !== true) {
           task.status = 'queued';
         }
-        if (task.status === 'executing') {
-          task.submittedToTrae = true;
-        }
+        // A durable pending marker retains the original identity. The
+        // poller only resumes a confirmed native task with a stable binding;
+        // any uncertain submission is settled without CDP.
         if (!task.createdAt || Number.isNaN(task.createdAt)) {
           task.createdAt = now;
         }

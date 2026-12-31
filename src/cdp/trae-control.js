@@ -26,6 +26,8 @@ class TraeControl {
     recoveryWaitMs = 60000,
     logger = console,
     setTimeoutImpl = setTimeout,
+    waitForDelay = delay => new Promise(resolve => setTimeoutImpl(resolve, delay)),
+    isShuttingDown = () => false,
     activateWindowImpl = activateTraeCN,
   } = {}) {
     this.configManager = configManager;
@@ -34,7 +36,8 @@ class TraeControl {
     this.recoveryCooldownMs = recoveryCooldownMs;
     this.recoveryWaitMs = recoveryWaitMs;
     this.logger = logger;
-    this._setTimeoutImpl = setTimeoutImpl;
+    this._waitForDelay = waitForDelay;
+    this.isShuttingDown = isShuttingDown;
     this._activateWindowImpl = activateWindowImpl;
     this.lastRecoveryAt = 0;
   }
@@ -80,7 +83,7 @@ class TraeControl {
    * retry loop without waiting the full timeout.
    */
   async attemptRecovery(reason, { onProgress } = {}) {
-    if (this.isMockBridge() || !this.autoStartTrae) return false;
+    if (this.isShuttingDown() || this.isMockBridge() || !this.autoStartTrae) return false;
 
     if (!this.canRecover()) return false;
     this.lastRecoveryAt = Date.now();
@@ -152,15 +155,16 @@ class TraeControl {
     }
 
     const startedAt = Date.now();
-    while (Date.now() - startedAt < this.recoveryWaitMs) {
+    while (!this.isShuttingDown() && Date.now() - startedAt < this.recoveryWaitMs) {
       try {
         await discoverTarget();
-        return true;
+        return !this.isShuttingDown();
       } catch (err) {
         if (typeof onProgress === 'function') {
           try { onProgress({ elapsedMs: Date.now() - startedAt, error: err.message }); } catch { /* ignore */ }
         }
-        await new Promise(resolve => this._setTimeoutImpl(resolve, 1500));
+        if (this.isShuttingDown()) return false;
+        await this._waitForDelay(1500);
       }
     }
     this.logger.warn('[TraeControl] recovery timed out waiting for CDP surface');

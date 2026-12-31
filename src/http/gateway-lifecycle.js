@@ -3,6 +3,7 @@
 const { RateLimiter } = require('./request-gate');
 
 function applyGatewayConfigChanges(gateway, changes) {
+  if (gateway._shutdownInProgress) return;
   const config = gateway.configManager.getConfig();
   const fullRefresh = Boolean(changes && (changes['*'] || (changes.previous && changes.next)));
   const changed = (section) => fullRefresh || Boolean(changes && changes[section]);
@@ -59,13 +60,29 @@ async function gracefulShutdownGateway(gateway, httpShutdownGraceMs) {
   const graceMs =
     Number.isFinite(httpShutdownGraceMs) && httpShutdownGraceMs >= 0 ? httpShutdownGraceMs : 5000;
 
-  gateway._shutdownInProgress = (async () => {
+  // Publish shutdown before invoking any synchronous cleanup hook: timer,
+  // config and native callbacks must see the admission barrier immediately.
+  let finishShutdown, failShutdown;
+  gateway._shutdownInProgress = new Promise((resolve, reject) => {
+    finishShutdown = resolve;
+    failShutdown = reject;
+  });
+  (async () => {
     console.log('[Gateway] Starting graceful shutdown...');
 
     try {
       gateway._stopBackgroundPolling?.();
     } catch (e) {
       console.error('[Gateway] Error stopping background polling:', e?.message || e);
+    }
+    try {
+      gateway._cancelUiActionWaiters?.();
+      if (gateway._configChangedListener) {
+        gateway.configManager?.off?.('configChanged', gateway._configChangedListener);
+      }
+      if (gateway._ownsConfigManager) gateway.configManager?.stopWatching?.();
+    } catch (e) {
+      console.error('[Gateway] Error stopping action/config waiters:', e?.message || e);
     }
     try {
       gateway._clearAllTimers?.();
@@ -78,7 +95,8 @@ async function gracefulShutdownGateway(gateway, httpShutdownGraceMs) {
       console.error('[Gateway] Error persisting active queue during shutdown:', e?.message || e);
     }
     try {
-      gateway.taskQueueService?.close?.();
+      if (typeof gateway.taskQueueService?.shutdown === 'function') gateway.taskQueueService.shutdown();
+      else gateway.taskQueueService?.close?.();
     } catch (e) {
       console.error('[Gateway] Error closing task queue service:', e?.message || e);
     }
@@ -160,7 +178,7 @@ async function gracefulShutdownGateway(gateway, httpShutdownGraceMs) {
     }
 
     console.log('[Gateway] Graceful shutdown completed');
-  })();
+  })().then(finishShutdown, failShutdown);
 
   await gateway._shutdownInProgress;
 }

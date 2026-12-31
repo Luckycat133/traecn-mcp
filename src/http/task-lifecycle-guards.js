@@ -1,0 +1,38 @@
+'use strict';
+
+const { isTerminalGatewayTaskStatus } = require('./queue-wait-policy');
+
+/**
+ * A delayed background operation must not mutate native or durable state once
+ * shutdown, cancellation, or an unfinished state commit has claimed the task.
+ * Keep these checks next to each asynchronous boundary, not just at entry.
+ */
+function isInactiveBackgroundTask(ctx, task) {
+  return !task ||
+    Boolean(ctx._shutdownInProgress) ||
+    Boolean(task.cancelRequested || task.cancelPersistencePending || task.statePersistencePending) ||
+    (typeof ctx._isTerminalTaskStatus === 'function'
+      ? ctx._isTerminalTaskStatus(task.status)
+      : isTerminalGatewayTaskStatus(task.status));
+}
+
+function hardQueueDeadlineExpired(task, now = Date.now()) {
+  return Number.isFinite(task?.maxDeadline) && task.maxDeadline > 0 && now >= task.maxDeadline;
+}
+
+function hasStableSubmissionBinding(task) {
+  return typeof task?.soloChat?.sessionId === 'string' && task.soloChat.sessionId.trim().length > 0;
+}
+
+function hasUncertainSubmission(task) {
+  return task?.submissionPending === true &&
+    (task.submittedToTrae !== true || !hasStableSubmissionBinding(task));
+}
+
+function waitForGatewayDelay(ctx, delay) {
+  if (typeof ctx._waitForDelay === 'function') return ctx._waitForDelay(delay);
+  return new Promise(resolve => typeof ctx._setTimeout === 'function'
+    ? ctx._setTimeout(resolve, delay) : setTimeout(resolve, delay));
+}
+
+module.exports = { isInactiveBackgroundTask, hardQueueDeadlineExpired, hasStableSubmissionBinding, hasUncertainSubmission, waitForGatewayDelay };

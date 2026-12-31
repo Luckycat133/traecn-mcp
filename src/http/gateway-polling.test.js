@@ -7,6 +7,7 @@ const path = require('path');
 const { createRunner } = require('../shared/test-runner');
 const { Gateway } = require('./gateway');
 const { TaskStore } = require('./task-store');
+const { RecoveryHelper } = require('./recovery-helper');
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'traecnclaw-polling-test-'));
 const r = createRunner('gateway-polling.test.js');
@@ -25,7 +26,7 @@ function fixture(count = 100) {
   const gateway = Object.assign(Object.create(Gateway.prototype), {
     taskQueue: queue, taskLocks: locks, activeTimers: new Set(), batchTasks: new Map(),
     taskQueueService: {
-      tryAcquire: id => { locks.add(id); return true; },
+      tryAcquire: id => { if (locks.has(id)) return false; locks.add(id); return true; },
       release: id => locks.delete(id),
       clearLocks: () => locks.clear(),
       close: () => { closed = true; store.close(); }
@@ -42,7 +43,7 @@ function fixture(count = 100) {
     _persistActiveQueue: () => {
       assert.strictEqual(closed, false, 'poll must not write after its store was closed');
       calls.persists++;
-      assert.strictEqual(store.persist(queue), true);
+      return store.persist(queue);
     },
     _finalizeBackgroundTask: async () => { calls.finalizes++; },
     _retryBackgroundTaskAfterError: async () => { calls.retries++; return true; }
@@ -129,14 +130,17 @@ function fixture(count = 100) {
 
   await r.asyncTest('a connection await resolved after shutdown does not prepare or reconnect queued work', async () => {
     const f = fixture(1);
-    let resume;
+    let resume, started;
+    const connecting = new Promise(resolve => { started = resolve; });
     f.gateway._ensureConnection = () => {
       f.calls.connects++;
+      started();
       return new Promise(resolve => { resume = resolve; });
     };
     try {
       f.gateway._ensureBackgroundPolling();
       const polling = f.poll();
+      await connecting;
       await f.gateway.gracefulShutdown();
       resume();
       await polling;
@@ -180,6 +184,293 @@ function fixture(count = 100) {
       assert.strictEqual(persisted[0].submittedToTrae, true);
     } finally { f.close(); }
   });
+
+  await r.asyncTest('hard queue expiry is committed even when no native connection is available', async () => {
+    const f = fixture(1);
+    const task = [...f.queue.values()][0];
+    task.deadline = Date.now() - 20;
+    task.maxDeadline = Date.now() - 10;
+    f.gateway._ensureConnection = async () => { f.calls.connects++; throw new Error('offline'); };
+    f.gateway._prepareQueuedTask = async () => { f.calls.prepares++; throw new Error('offline'); };
+    f.gateway._finalizeBackgroundTask = async (_id, item, status) => { item.status = status; f.calls.finalizes++; };
+    try {
+      f.gateway._ensureBackgroundPolling();
+      await f.poll();
+      assert.equal(task.status, 'queue_timeout');
+      assert.equal(f.calls.connects, 0, 'local expiry must not depend on CDP');
+      assert.equal(f.calls.prepares, 0);
+      assert.equal(f.calls.finalizes, 1);
+    } finally { f.close(); }
+  });
+
+  function readyFixture(f) {
+    let sends = 0;
+    f.gateway._prepareQueuedTask = async () => true;
+    f.gateway._ensureRequestedWorkspace = async () => {};
+    f.gateway._captureTaskSoloChat = async () => {};
+    f.gateway.driver = {
+      checkQueueStatus: async () => ({ running: false, queued: false, canSubmit: true }),
+      newChat: async () => {},
+      sendMessage: async () => { sends++; },
+      collectResponse: async () => ({ text: 'synthetic', stable: true })
+    };
+    f.gateway._finalizeCollectedBackgroundResult = async () => {};
+    return () => sends;
+  }
+
+  await r.asyncTest('unprepared task cannot send on a later ready queue snapshot', async () => {
+    const f = fixture(1);
+    const task = [...f.queue.values()][0];
+    const sends = readyFixture(f);
+    f.gateway._prepareQueuedTask = async () => false;
+    try {
+      f.gateway._ensureBackgroundPolling();
+      await f.poll();
+      assert.equal(sends(), 0);
+      assert.equal(task.status, 'queued');
+      assert.equal(f.gateway.taskLocks.size, 0);
+    } finally { f.close(); }
+  });
+
+  await r.asyncTest('failed atomic task claim neither sends nor releases the winning owner', async () => {
+    const f = fixture(1);
+    const task = [...f.queue.values()][0];
+    const sends = readyFixture(f);
+    f.gateway.taskQueueService.tryAcquire = id => { f.gateway.taskLocks.add(id); return false; };
+    try {
+      f.gateway._ensureBackgroundPolling();
+      await f.poll();
+      assert.equal(sends(), 0);
+      assert.equal(task.status, 'queued');
+      assert.ok(f.gateway.taskLocks.has(task.taskId));
+    } finally { f.close(); }
+  });
+
+  await r.asyncTest('hard deadline elapsing during native preparation prevents dispatch', async () => {
+    const f = fixture(1);
+    const task = [...f.queue.values()][0];
+    const sends = readyFixture(f);
+    const originalNow = Date.now;
+    let now = originalNow();
+    Date.now = () => now;
+    task.deadline = now + 100;
+    task.maxDeadline = now + 100;
+    f.gateway.driver.newChat = async () => { now += 200; };
+    f.gateway._finalizeBackgroundTask = async (_id, item, status) => { item.status = status; f.calls.finalizes++; };
+    try {
+      f.gateway._ensureBackgroundPolling();
+      await f.poll();
+      assert.equal(sends(), 0);
+      assert.equal(task.status, 'queue_timeout');
+      assert.equal(f.calls.finalizes, 1);
+    } finally { Date.now = originalNow; f.close(); }
+  });
+
+  await r.asyncTest('pre-dispatch snapshot failure cannot send native work', async () => {
+    const f = fixture(1);
+    const task = [...f.queue.values()][0];
+    const sends = readyFixture(f);
+    const persist = f.gateway._persistActiveQueue;
+    f.gateway._persistActiveQueue = () => task.status === 'executing' ? false : persist();
+    try {
+      f.gateway._ensureBackgroundPolling();
+      await f.poll();
+      assert.equal(sends(), 0);
+      assert.equal(task.status, 'queued');
+      assert.equal(task.submittedToTrae === true, false);
+      assert.equal(f.gateway.taskLocks.size, 0);
+    } finally { f.close(); }
+  });
+
+  await r.asyncTest('shutdown after dispatch but before confirmation never restores the task as queued', async () => {
+    const f = fixture(1);
+    const task = [...f.queue.values()][0];
+    readyFixture(f);
+    let started, confirm;
+    const dispatched = new Promise(resolve => { started = resolve; });
+    f.gateway.driver.sendMessage = () => {
+      started();
+      return new Promise(resolve => { confirm = resolve; });
+    };
+    try {
+      f.gateway._ensureBackgroundPolling();
+      const polling = f.poll();
+      await dispatched;
+      await f.gateway.gracefulShutdown();
+      const snapshot = f.store.load().tasks[0];
+      assert.equal(snapshot.taskId, task.taskId);
+      assert.equal(snapshot.submissionPending, true);
+      assert.equal(snapshot.submittedToTrae === true, false);
+      const restored = new Map();
+      const helper = new RecoveryHelper({ taskStore: f.store });
+      assert.equal(helper.restore(restored), 1);
+      assert.equal(restored.get(task.taskId).status, 'executing');
+      assert.equal(restored.get(task.taskId).submittedToTrae === true, false);
+      const g = fixture(0);
+      try {
+        const sends = readyFixture(g);
+        g.queue.set(task.taskId, restored.get(task.taskId));
+        let message;
+        g.gateway._finalizeBackgroundTask = async (_id, item, status, payload) => {
+          item.status = status; message = payload.error;
+        };
+        g.gateway._ensureBackgroundPolling();
+        await g.poll();
+        assert.equal(sends(), 0);
+        assert.equal(g.calls.connects, 0);
+        assert.equal(g.queue.get(task.taskId).status, 'error');
+        assert.match(message, /confirmation.*interrupted/i);
+      } finally { g.close(); }
+      confirm();
+      await polling;
+    } finally { confirm?.(); f.close(); }
+  });
+
+  await r.asyncTest('submitted collector cannot switch conversations after shutdown during identity lookup', async () => {
+    const f = fixture(1);
+    const task = [...f.queue.values()][0];
+    Object.assign(task, { status: 'executing', submittedToTrae: true, soloChat: { sessionId: 'synthetic-session' } });
+    f.gateway.traeTarget = { workspaceKind: 'agent' };
+    let started, resume;
+    const awaitingIdentity = new Promise(resolve => { started = resolve; });
+    let switches = 0;
+    f.gateway.driver.getActiveSoloChat = () => {
+      started();
+      return new Promise(resolve => { resume = resolve; });
+    };
+    f.gateway._switchToTaskSoloChat = async () => { switches++; throw new Error('late switch'); };
+    try {
+      const collecting = f.gateway._collectSubmittedBackgroundTask(task.taskId, task);
+      await awaitingIdentity;
+      await f.gateway.gracefulShutdown();
+      resume({ active: { sessionId: 'another-session' } });
+      await collecting;
+      assert.equal(switches, 0);
+      assert.equal(f.calls.persists, 1);
+    } finally { resume?.({}); f.close(); }
+  });
+
+
+  await r.asyncTest('deadline crossed during the durable dispatch write is checked before native send', async () => {
+    const f = fixture(1);
+    const task = [...f.queue.values()][0];
+    const sends = readyFixture(f);
+    const originalNow = Date.now;
+    let now = originalNow();
+    Date.now = () => now;
+    task.deadline = now + 100;
+    task.maxDeadline = now + 100;
+    const persist = f.gateway._persistActiveQueue;
+    f.gateway._persistActiveQueue = () => {
+      const saved = persist();
+      if (task.status === 'executing') now += 200;
+      return saved;
+    };
+    f.gateway._finalizeBackgroundTask = async (_id, item, status) => { item.status = status; };
+    try {
+      f.gateway._ensureBackgroundPolling();
+      await f.poll();
+      assert.equal(sends(), 0);
+      assert.equal(task.status, 'queue_timeout');
+      assert.equal(task.submissionPending, undefined);
+    } finally { Date.now = originalNow; f.close(); }
+  });
+
+  await r.asyncTest('an offline unlimited task never uses a stale driver or invents a deadline', async () => {
+    const f = fixture(1);
+    const task = [...f.queue.values()][0];
+    const sends = readyFixture(f);
+    f.gateway._ensureConnection = async () => { throw new Error('offline fixture'); };
+    try {
+      f.gateway._ensureBackgroundPolling();
+      await f.poll();
+      assert.equal(sends(), 0);
+      assert.equal(task.status, 'queued');
+      assert.equal(task.deadline, undefined);
+      assert.equal(f.calls.finalizes, 0);
+    } finally { f.close(); }
+  });
+
+  await r.asyncTest('restored review checkpoint must not collect again after leaving executing state', async () => {
+    const f = fixture(1);
+    const task = [...f.queue.values()][0];
+    Object.assign(task, { status: 'executing', submittedToTrae: true });
+    let collects = 0;
+    f.gateway._finalizePersistedResultIfComplete = async () => { task.status = 'awaiting_review'; return false; };
+    f.gateway._collectSubmittedBackgroundTask = async () => { collects++; };
+    try {
+      f.gateway._ensureBackgroundPolling();
+      await f.poll();
+      assert.equal(collects, 0);
+      assert.equal(task.status, 'awaiting_review');
+    } finally { f.close(); }
+  });
+
+  await r.asyncTest('known bound acknowledgement waits for storage recovery and never sends twice', async () => {
+    const f = fixture(1);
+    const task = [...f.queue.values()][0];
+    task.soloChat = { sessionId: 'already-bound-session' };
+    const sends = readyFixture(f);
+    f.gateway._switchToTaskSoloChat = async () => {};
+    let fail = true, recoveredCollections = 0;
+    const persist = f.gateway._persistActiveQueue;
+    f.gateway._persistActiveQueue = () => task.submittedToTrae && fail ? false : persist();
+    f.gateway._finalizePersistedResultIfComplete = async () => false;
+    f.gateway._collectSubmittedBackgroundTask = async () => { recoveredCollections++; };
+    try {
+      f.gateway._ensureBackgroundPolling();
+      await f.poll();
+      await f.poll();
+      assert.equal(sends(), 1);
+      assert.equal(recoveredCollections, 0);
+      assert.equal(task.submissionPending, true);
+      assert.equal(f.store.load().tasks[0].submissionPending, true);
+      fail = false;
+      await f.poll();
+      assert.equal(sends(), 1);
+      assert.equal(recoveredCollections, 1);
+      assert.equal(task.submissionPending, undefined);
+      assert.equal(f.store.load().tasks[0].submittedToTrae, true);
+    } finally { f.close(); }
+  });
+
+  await r.asyncTest('shutdown after acknowledgement but during native binding retains a fail-closed recovery marker', async () => {
+    const f = fixture(1);
+    const task = [...f.queue.values()][0];
+    const sends = readyFixture(f);
+    let entered, resume;
+    const binding = new Promise(resolve => { entered = resolve; });
+    f.gateway._captureTaskSoloChat = () => { entered(); return new Promise(resolve => { resume = resolve; }); };
+    try {
+      f.gateway._ensureBackgroundPolling();
+      const polling = f.poll();
+      await binding;
+      await f.gateway.gracefulShutdown();
+      assert.equal(sends(), 1);
+      const snapshot = f.store.load().tasks[0];
+      assert.equal(snapshot.submittedToTrae, true);
+      assert.equal(snapshot.submissionPending, true);
+      const restored = new Map();
+      assert.equal(new RecoveryHelper({ taskStore: f.store }).restore(restored), 1);
+      const g = fixture(0);
+      try {
+        g.queue.set(task.taskId, restored.get(task.taskId));
+        let collects = 0, message;
+        g.gateway._finalizePersistedResultIfComplete = async () => false;
+        g.gateway._collectSubmittedBackgroundTask = async () => { collects++; };
+        g.gateway._finalizeBackgroundTask = async (_id, item, status, payload) => { item.status = status; message = payload.error; };
+        g.gateway._ensureBackgroundPolling();
+        await g.poll();
+        assert.equal(collects, 0);
+        assert.equal(g.calls.connects, 0);
+        assert.equal(g.queue.get(task.taskId).status, 'error');
+        assert.match(message, /conversation binding.*interrupted/i);
+      } finally { g.close(); }
+      resume();
+      await polling;
+    } finally { resume?.(); f.close(); }
+  });
+
 })().catch(error => {
   console.error(error);
   process.exitCode = 1;

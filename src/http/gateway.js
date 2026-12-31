@@ -30,6 +30,7 @@ const { TaskQueueService } = require('./task-queue-service');
 const { TaskOrchestrator } = require('./task-orchestrator');
 const { resolveTaskStorePath } = require('./task-store');
 const { TraeControl } = require('../cdp/trae-control');
+const { TraeCNAutomationError } = require('../cdp/errors');
 const { matchRoute, resolveHandler } = require('./route-table');
 const { CompletionSignal } = require('./completion-signal');
 const {
@@ -65,6 +66,7 @@ const HTTP_SHUTDOWN_GRACE_MS = 5000;
 
 class Gateway {
   constructor(options = {}) {
+    this._ownsConfigManager = !options.configManager;
     this.configManager =
       options.configManager ||
       new ConfigManager({
@@ -119,6 +121,8 @@ class Gateway {
     this.lastCheckInDay = null;
     this.taskLocks = null;
     this.activeTimers = new Set();
+    this._timerShutdownCallbacks = new Map();
+    this._uiTurnWaiters = new Set();
     this.autoStartTrae = config.traeControl.autoStart;
     this.traeRecoveryCooldownMs = config.traeControl.recoveryCooldownMs;
     this.traeRecoveryWaitMs = config.traeControl.recoveryWaitMs;
@@ -144,6 +148,8 @@ class Gateway {
       recoveryWaitMs: this.traeRecoveryWaitMs,
       logger: console,
       setTimeoutImpl: (cb, delay) => this._setTimeout(cb, delay),
+      waitForDelay: (delay) => this._waitForDelay(delay),
+      isShuttingDown: () => Boolean(this._shutdownInProgress),
     });
     this.activeQueuePersistencePath = this._resolveActiveQueuePersistencePath(
       config.queue.persistencePath
@@ -182,27 +188,39 @@ class Gateway {
         isTerminalStatus: (status) => this._isTerminalTaskStatus(status),
       });
 
-    this.configManager.on('configChanged', (data) => this._applyConfigChanges(data.changes));
+    this._configChangedListener = (data) => this._applyConfigChanges(data.changes);
+    this.configManager.on('configChanged', this._configChangedListener);
   }
 
   _applyConfigChanges(changes) { return gatewayLifecycle.applyGatewayConfigChanges(this, changes); }
 
-  _setTimeout(callback, delay) {
+  _setTimeout(callback, delay, onShutdown) {
+    if (this._shutdownInProgress) {
+      if (typeof onShutdown === 'function') onShutdown(this._shutdownError());
+      return null;
+    }
     if (!this.activeTimers) this.activeTimers = new Set();
     const timer = setTimeout(() => {
       this.activeTimers?.delete(timer);
+      this._timerShutdownCallbacks?.delete(timer);
       callback();
     }, delay);
     this.activeTimers.add(timer);
+    if (typeof onShutdown === 'function') {
+      if (!this._timerShutdownCallbacks) this._timerShutdownCallbacks = new Map();
+      this._timerShutdownCallbacks.set(timer, onShutdown);
+    }
     return timer;
   }
 
   _clearTimeout(timer) {
     clearTimeout(timer);
     this.activeTimers?.delete(timer);
+    this._timerShutdownCallbacks?.delete(timer);
   }
 
   _setInterval(callback, interval) {
+    if (this._shutdownInProgress) return null;
     if (!this.activeTimers) this.activeTimers = new Set();
     const timer = setInterval(callback, interval);
     this.activeTimers.add(timer);
@@ -214,24 +232,59 @@ class Gateway {
     this.activeTimers?.delete(timer);
   }
 
+  _shutdownError() {
+    return TraeCNAutomationError.cdpDisconnected('Gateway is shutting down');
+  }
+
+  _waitForDelay(delay) {
+    if (this._shutdownInProgress) return Promise.reject(this._shutdownError());
+    return new Promise((resolve, reject) => this._setTimeout(resolve, delay, reject));
+  }
+
   _clearAllTimers() {
-    if (!this.activeTimers) return;
-    for (const timer of this.activeTimers) clearTimeout(timer);
-    this.activeTimers.clear();
+    const pending = [...(this._timerShutdownCallbacks?.values() || [])];
+    this._timerShutdownCallbacks?.clear();
+    for (const timer of this.activeTimers || []) clearTimeout(timer);
+    this.activeTimers?.clear();
+    // Clearing a timeout alone strands a promise whose only settlement was
+    // that callback. Reject it at shutdown so the awaiting operation unwinds.
+    for (const cancel of pending) {
+      try { cancel(this._shutdownError()); } catch (error) {
+        console.error('[Gateway] Error cancelling timer wait:', error.message);
+      }
+    }
+  }
+
+  _cancelUiActionWaiters() {
+    for (const cancel of this._uiTurnWaiters || []) cancel(this._shutdownError());
+    this._uiTurnWaiters?.clear();
   }
 
   async _withUiActionLock(action) {
+    if (this._shutdownInProgress) throw TraeCNAutomationError.cdpDisconnected('Gateway is shutting down');
     const previous = this.uiActionChain || Promise.resolve();
     let release;
-    this.uiActionChain = new Promise((resolve) => {
-      release = resolve;
-    });
-    await previous.catch(() => {});
+    this.uiActionChain = new Promise((resolve) => { release = resolve; });
+    if (!this._uiTurnWaiters) this._uiTurnWaiters = new Set();
+    let cancelWait;
+    let entered = false;
     try {
+      await new Promise((resolve, reject) => {
+        cancelWait = reject;
+        this._uiTurnWaiters.add(cancelWait);
+        // Only the waiting turn is cancelled. An already-running operation
+        // retains the lock until it settles and checks shutdown at its own
+        // asynchronous boundaries.
+        Promise.resolve(previous).then(resolve, resolve);
+      });
+      this._uiTurnWaiters.delete(cancelWait);
+      if (this._shutdownInProgress) throw TraeCNAutomationError.cdpDisconnected('Gateway is shutting down');
+      entered = true;
       this.uiActionInFlight = (this.uiActionInFlight || 0) + 1;
       return await action();
     } finally {
-      this.uiActionInFlight = Math.max(0, (this.uiActionInFlight || 1) - 1);
+      this._uiTurnWaiters.delete(cancelWait);
+      if (entered) this.uiActionInFlight = Math.max(0, this.uiActionInFlight - 1);
       release();
     }
   }
@@ -245,6 +298,7 @@ class Gateway {
   }
 
   _syncTaskHistoryMirror(task) {
+    if (this._shutdownInProgress) return;
     this.taskQueueService.recoveryHelper.taskHistoryStore = this.taskHistoryStore;
     return this.taskQueueService.syncHistoryMirror(task);
   }
@@ -262,6 +316,7 @@ class Gateway {
   }
 
   _createQueuedTask(body, queueStatus = {}, options = {}) {
+    if (this._shutdownInProgress) throw this._shutdownError();
     this.taskOrchestrator.taskHistoryStore = this.taskHistoryStore;
     this.taskOrchestrator.taskQueue = this.taskQueue;
     this.taskOrchestrator.taskQueueService = this.taskQueueService;
@@ -392,6 +447,7 @@ class Gateway {
     }
 
     try {
+      if (this._shutdownInProgress && method !== 'GET' && method !== 'HEAD') throw this._shutdownError();
       const handler = resolveHandler(this, route.handler);
       if (!handler) {
         httpGuards.finishRequestLog(req, 501);

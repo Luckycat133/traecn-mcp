@@ -9,6 +9,7 @@ const { parseBody } = require('../request-gate');
 const { isGenericQueueProbeTask } = require('../../shared/utils');
 const discovery = require('../../cdp/discovery');
 const { notifyOpenClaw, formatResult } = require('../task-notify');
+const { TraeCNAutomationError } = require('../../cdp/errors');
 
 const ROUTES = [
   { method: 'POST', path: '/api/tasks/delegate', handler: '_handleDelegateAsync', requiresAuth: true, requiresRateLimit: true, requiresBody: true },
@@ -47,7 +48,11 @@ function buildFallbackQueuedTaskBody(
 }
 
 async function handleDelegateAsync(req, res, ctx) {
+  const ensureActive = () => {
+    if (ctx._shutdownInProgress) throw TraeCNAutomationError.cdpDisconnected('Gateway is shutting down');
+  };
   const body = await parseBody(req);
+  ensureActive();
   if (isGenericQueueProbeTask(body && body.task)) {
     return ctx._json(req, res, {
       error: 'generic_queue_probe_task_rejected',
@@ -67,11 +72,14 @@ async function handleDelegateAsync(req, res, ctx) {
   const fallbackModels = ctx._normalizeFallbackModels(body.fallbackModels, body.autoModelFallback === true);
   const modelProbeIntervalMs = ctx._modelProbeIntervalMs(body.modelProbeIntervalMs);
   await ctx._ensureConnection();
+  ensureActive();
   await ctx._assertProjectWorkspace(body.projectPath);
+  ensureActive();
 
   if (!ctx.mockBridge) {
     try {
       await discovery.resolveCDPEndpoint();
+      ensureActive();
     } catch (cdpErr) {
       return ctx._json(req, res, {
         ok: false,
@@ -83,6 +91,7 @@ async function handleDelegateAsync(req, res, ctx) {
   }
 
   let queueStatus = await ctx.driver.checkQueueStatus();
+  ensureActive();
   let modelProbe;
   let queueVisible = queueStatus.queued === true;
   let queueBlocked = queueStatus.running || (queueVisible && queueStatus.canSubmit !== true);
@@ -99,6 +108,7 @@ async function handleDelegateAsync(req, res, ctx) {
       queueState: queueStatus.running ? 'running' : (queueStatus.queued ? 'queued' : null)
     };
     modelProbe = await ctx._probeFallbackModels(probeTask, { recordHistory: false });
+    ensureActive();
     if (modelProbe.queueStatus) {
       queueStatus = modelProbe.queueStatus;
       queueVisible = queueStatus.queued === true;
@@ -213,13 +223,15 @@ async function handleDelegateAsync(req, res, ctx) {
   let timeoutId;
   let delegatePromise;
   try {
+    ensureActive();
     const syncTimeout = 180000;
     const timeoutPromise = new Promise((_, reject) => {
-      timeoutId = ctx._setTimeout(() => reject(new Error('delegate timeout (' + syncTimeout + 'ms)')), syncTimeout);
+      timeoutId = ctx._setTimeout(() => reject(new Error('delegate timeout (' + syncTimeout + 'ms)')), syncTimeout, reject);
     });
     delegatePromise = ctx.driver.delegate(body.task);
     result = await Promise.race([delegatePromise, timeoutPromise]);
   } catch (e) {
+    if (ctx._shutdownInProgress) throw e;
     if (/delegate timeout/i.test(e.message || '') && delegatePromise) {
       const normalizedFollowups = ctx._normalizeFollowupTasks(body.followupTasks);
       const task = ctx._createQueuedTask(
@@ -248,13 +260,14 @@ async function handleDelegateAsync(req, res, ctx) {
         } catch (captureErr) {
           console.warn('[Delegate] Solo chat capture skipped on sync timeout:', captureErr.message);
         }
+        ensureActive();
         ctx._syncTaskHistoryMirror(task);
         ctx._persistActiveQueue();
 
         delegatePromise
           .then(async (resolvedResult) => {
             const liveTask = ctx.taskQueue.get(task.taskId);
-            if (!liveTask || ctx._isTerminalTaskStatus(liveTask.status)) return;
+            if (ctx._shutdownInProgress || !liveTask || ctx._isTerminalTaskStatus(liveTask.status)) return;
             await ctx._finalizeCollectedBackgroundResult(task.taskId, liveTask, resolvedResult);
             if (!ctx._isTerminalTaskStatus(liveTask.status) && !liveTask.statePersistencePending) {
               ctx._ensureBackgroundPolling?.();
@@ -262,7 +275,7 @@ async function handleDelegateAsync(req, res, ctx) {
           })
           .catch(async (err) => {
             const liveTask = ctx.taskQueue.get(task.taskId);
-            if (!liveTask || liveTask.statePersistencePending || ctx._isTerminalTaskStatus(liveTask.status)) return;
+            if (ctx._shutdownInProgress || !liveTask || liveTask.statePersistencePending || ctx._isTerminalTaskStatus(liveTask.status)) return;
             if (await ctx._retryBackgroundTaskAfterError(task.taskId, liveTask, err)) {
               ctx._ensureBackgroundPolling?.();
               return;
@@ -277,7 +290,8 @@ async function handleDelegateAsync(req, res, ctx) {
           })
           .finally(() => {
             ctx.taskQueueService.release(task.taskId);
-          });
+          })
+          .catch(error => console.error('[Delegate] background settlement failed:', error.message));
         lockOwnedBySettlement = true;
       } finally {
         if (!lockOwnedBySettlement) {
@@ -301,6 +315,7 @@ async function handleDelegateAsync(req, res, ctx) {
       reviewRequired: body.reviewRequired === true,
       autoContinue: body.autoContinue === true
     });
+    ensureActive();
     if (recoveredResult) {
       const normalizedFollowups = ctx._normalizeFollowupTasks(body.followupTasks);
       const task = ctx._createQueuedTask(
@@ -328,6 +343,7 @@ async function handleDelegateAsync(req, res, ctx) {
     if (timeoutId) ctx._clearTimeout(timeoutId);
   }
 
+  ensureActive();
   if (chatId) {
     await notifyOpenClaw(chatId, formatResult(result));
   }

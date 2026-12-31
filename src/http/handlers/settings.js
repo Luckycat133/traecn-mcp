@@ -80,7 +80,8 @@ async function handleSettingsReadAll(req, res, ctx) {
   const timeoutPromise = new Promise((_, reject) => {
     timeoutId = ctx._setTimeout(
       () => reject(new Error(`settings/read-all hard limit (${SETTINGS_READ_ALL_HARD_LIMIT_MS}ms)`)),
-      SETTINGS_READ_ALL_HARD_LIMIT_MS
+      SETTINGS_READ_ALL_HARD_LIMIT_MS,
+      reject
     );
   });
   try {

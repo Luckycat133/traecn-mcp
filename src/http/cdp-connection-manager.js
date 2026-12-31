@@ -22,6 +22,7 @@ const { MockDriver } = require('../cdp/mock-driver');
 const { TraeCNAutomationError } = require('../cdp/errors');
 const { readRuntimeEnv } = require('../config/runtime-schema');
 const { CheckInDriver } = require('../cdp/check-in-driver');
+const { isInactiveBackgroundTask, hardQueueDeadlineExpired, waitForGatewayDelay } = require('./task-lifecycle-guards');
 const { isTraeCNRunning } = require('../config/quickstart');
 const {
   adapterHandshake,
@@ -325,10 +326,15 @@ async function assertProjectWorkspace(ctx, projectPath) {
 }
 
 async function ensureRequestedWorkspace(ctx, projectPath) {
+  const ensureActive = () => {
+    if (ctx._shutdownInProgress) throw TraeCNAutomationError.cdpDisconnected('Gateway is shutting down');
+  };
+  ensureActive();
   if (!projectPath) return null;
   try {
     return await ctx._assertProjectWorkspace(projectPath);
   } catch {
+    ensureActive();
     const { findTraeCNBinary, openProjectInExistingWindow } = require('../config/quickstart');
     const binPath = findTraeCNBinary();
     if (!binPath) {
@@ -337,6 +343,7 @@ async function ensureRequestedWorkspace(ctx, projectPath) {
       throw error;
     }
     await openProjectInExistingWindow({ binPath, projectPath });
+    ensureActive();
     const deadline = Date.now() + 15000;
     let lastError = null;
     while (Date.now() < deadline) {
@@ -345,7 +352,8 @@ async function ensureRequestedWorkspace(ctx, projectPath) {
         return await ctx._assertProjectWorkspace(projectPath);
       } catch (error) {
         lastError = error;
-        await new Promise((resolve) => ctx._setTimeout(resolve, 250));
+        ensureActive();
+        await waitForGatewayDelay(ctx, 250);
       }
     }
     const error = new Error(`Timed out verifying TraeCN workspace switch to ${projectPath}`);
@@ -363,11 +371,16 @@ async function selectTraeMode(ctx, mode) {
 }
 
 async function switchTraeMode(ctx, mode, taskId) {
+  const ensureActive = () => {
+    if (ctx._shutdownInProgress) throw TraeCNAutomationError.cdpDisconnected('Gateway is shutting down');
+  };
+  ensureActive();
   if (!isKnownStandaloneAgentVersion(ctx.traeEnvironment?.appVersion)) {
     return ctx.driver.switchMode(mode);
   }
 
   const current = (await ctx.driver.detectMode()).mode;
+  ensureActive();
   const surface = mode === 'solo' ? 'agent' : 'workbench';
   if (ctx.traeTarget?.workspaceKind === surface) return ctx.driver.switchMode(mode);
   if (
@@ -386,8 +399,10 @@ async function switchTraeMode(ctx, mode, taskId) {
   try {
     target = await discoverTarget({ surface });
   } catch {
+    ensureActive();
     if (surface === 'agent' && current !== 'solo') {
       const switched = await ctx.driver.switchMode('solo');
+      ensureActive();
       if (!switched.success) return switched;
     }
     if (!(await ctx.driver.openModeWindow(surface))) {
@@ -398,16 +413,15 @@ async function switchTraeMode(ctx, mode, taskId) {
       };
     }
     for (let attempt = 0; attempt < 12 && !target; attempt++) {
-      if (ctx._shutdownInProgress) {
-        throw TraeCNAutomationError.cdpDisconnected('Gateway is shutting down');
-      }
+      ensureActive();
       try {
         target = await discoverTarget({ surface });
       } catch {
-        await new Promise((resolve) => setTimeout(resolve, 250));
+        await waitForGatewayDelay(ctx, 250);
       }
     }
   }
+  ensureActive();
   if (!target) {
     return {
       success: false,
@@ -417,6 +431,7 @@ async function switchTraeMode(ctx, mode, taskId) {
   }
 
   const result = await ctx._connectTraeTarget(target, (driver) => driver.switchMode(mode));
+  ensureActive();
   if (result.success) {
     ctx.preferredTraeWorkspaceKind = surface;
     await ctx.client.send('Page.bringToFront').catch(() => {});
@@ -425,68 +440,41 @@ async function switchTraeMode(ctx, mode, taskId) {
 }
 
 async function prepareQueuedTask(ctx, task) {
-  if (!task) return false;
-  if (
-    task.cancelRequested ||
-    task.statePersistencePending ||
-    ctx._isTerminalTaskStatus(task.status)
-  ) {
-    return false;
-  }
-  if (task.gatewayPrepared === true) return true;
+  const stopped = () => isInactiveBackgroundTask(ctx, task) || hardQueueDeadlineExpired(task);
+  if (stopped()) return false;
+  // Preparation is an observation of the current UI, not a durable lease.
+  // Another task or a restart can invalidate an earlier successful attempt.
+  delete task.gatewayPrepared;
   if (task.projectPath) await ctx._ensureRequestedWorkspace(task.projectPath);
-  if (
-    task.cancelRequested ||
-    task.statePersistencePending ||
-    ctx._isTerminalTaskStatus(task.status)
-  ) {
-    return false;
-  }
+  if (stopped()) return false;
   if (task.desiredMode && typeof ctx.driver.switchMode === 'function') {
     const result = await ctx._switchTraeMode(task.desiredMode, task.taskId);
+    if (stopped()) return false;
     if (result && result.success === false) {
       throw new Error(`Failed to switch TraeCN mode to ${task.desiredMode}`);
     }
   }
-  if (
-    task.cancelRequested ||
-    task.statePersistencePending ||
-    ctx._isTerminalTaskStatus(task.status)
-  ) {
-    return false;
-  }
+  if (stopped()) return false;
   const queueStatus =
     typeof ctx.driver.checkQueueStatus === 'function'
       ? await ctx.driver.checkQueueStatus()
       : { running: false, queued: false };
+  if (stopped()) return false;
   if (queueStatus.running === true || (queueStatus.queued === true && queueStatus.canSubmit !== true)) {
     return false;
   }
-  if (
-    task.cancelRequested ||
-    task.statePersistencePending ||
-    ctx._isTerminalTaskStatus(task.status)
-  ) {
-    return false;
-  }
   if (task.desiredModel && typeof ctx.driver.switchModel === 'function') {
-    const result = ctx._normalizeModelSwitchResult(await ctx.driver.switchModel(task.desiredModel));
+    const switched = await ctx.driver.switchModel(task.desiredModel);
+    if (stopped()) return false;
+    const result = ctx._normalizeModelSwitchResult(switched);
     if (!result.success) {
       throw new Error(result.error || `Failed to switch TraeCN model to ${task.desiredModel}`);
     }
     task.currentModel = result.model || task.desiredModel;
   }
-  if (
-    task.cancelRequested ||
-    task.statePersistencePending ||
-    ctx._isTerminalTaskStatus(task.status)
-  ) {
-    return false;
-  }
+  if (stopped()) return false;
   task.gatewayPrepared = true;
   task.preparedAt = Date.now();
-  ctx._syncTaskHistoryMirror(task);
-  ctx._persistActiveQueue();
   return true;
 }
 
