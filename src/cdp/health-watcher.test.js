@@ -2,6 +2,7 @@
 
 const assert = require('assert');
 const { EventEmitter } = require('events');
+const { mock } = require('node:test');
 const {
   CDPHealthWatcher,
   DEFAULT_PROBE_INTERVAL_MS,
@@ -242,6 +243,212 @@ function test(name, fn) {
     const giveup = events.find((e) => e.type === 'auto-recovery-giveup');
     assert.ok(giveup, 'expected auto-recovery-giveup event');
     assert.ok(w.state.stopped, 'watcher should stop itself after giveup');
+    assert.strictEqual(client.listenerCount('disconnect'), 0, 'giveup must detach listeners');
+    w.stop();
+  });
+
+  await test('recovery replaces the probe interval instead of accumulating timers', async () => {
+    const { gateway } = makeMockGateway();
+    const w = new CDPHealthWatcher({
+      gateway, enabled: true, recoverFn: makeDefaultRecoverFn(gateway), logger: silentLogger()
+    });
+    const timers = new Set();
+    const install = mock.method(globalThis, 'setInterval', (tick) => {
+      timers.add(tick);
+      return tick;
+    });
+    const clear = mock.method(globalThis, 'clearInterval', (tick) => timers.delete(tick));
+    try {
+      const first = makeMockClient();
+      gateway._driverRouter = { stale: true };
+      w.start(first);
+      const [oldTick] = timers;
+      first.emit('disconnect', { code: 1006 });
+      await flush();
+      assert.strictEqual(gateway.client, gateway.newClient);
+      assert.strictEqual(timers.size, 1, 'only the replacement may retain an interval');
+      assert.strictEqual(gateway._driverRouter, null, 'do not reuse the closed driver');
+      oldTick();
+      await flush();
+      assert.strictEqual(gateway.newClient.sendCalls.length, 0);
+      w.stop();
+      assert.strictEqual(timers.size, 0);
+    } finally {
+      w.stop();
+      install.mock.restore();
+      clear.mock.restore();
+    }
+  });
+
+  await test('stale probe and disconnect cannot recover a restarted attachment', async () => {
+    const { gateway } = makeMockGateway();
+    const w = new CDPHealthWatcher({
+      gateway, enabled: true, recoverFn: makeDefaultRecoverFn(gateway), logger: silentLogger()
+    });
+    const client = makeMockClient();
+    const pending = Promise.withResolvers();
+    client.sendResponses.push(pending.promise);
+    w.start(client);
+    const [staleDisconnect] = client.listeners('disconnect');
+    const probe = w.forceProbe();
+    w.stop();
+    w.start(client); // Comparing only the client identity would miss this generation change.
+    pending.reject(new Error('old transport failed'));
+    const result = await probe;
+    await staleDisconnect({ code: 1006 });
+    await flush();
+    assert.strictEqual(gateway.recoveryCalls.length, 0);
+    assert.deepStrictEqual(result, { ok: false, reason: 'stopped' });
+    assert.strictEqual(client.closed, false);
+    assert.deepStrictEqual(await w.forceProbe(), { ok: true });
+    w.stop();
+  });
+
+  await test('stop settles overlapping probes before the outstanding send returns', async () => {
+    const { gateway } = makeMockGateway();
+    const w = new CDPHealthWatcher({ gateway, enabled: true, logger: silentLogger() });
+    const client = makeMockClient();
+    const pending = Promise.withResolvers();
+    client.sendResponses.push(pending.promise);
+    w.start(client);
+    const probes = Promise.all([w.forceProbe(), w.forceProbe()]);
+    w.stop();
+    const results = await Promise.race([probes, flush()]);
+    pending.resolve({});
+    assert.strictEqual(client.sendCalls.length, 1, 'coalesce concurrent probes');
+    assert.deepStrictEqual(results, [
+      { ok: false, reason: 'stopped' }, { ok: false, reason: 'stopped' }
+    ]);
+  });
+
+  await test('shutdown during real recovery path discards a late CDP connection', async () => {
+    const { gracefulShutdownGateway } = require('../http/gateway-lifecycle');
+    const discovery = require('./discovery');
+    const { gateway } = makeMockGateway({ client: makeMockClient(), driver: {} });
+    const w = new CDPHealthWatcher({ gateway, enabled: true, logger: silentLogger() });
+    gateway.healthWatcher = w;
+    const seen = [];
+    w.on('health-event', (event) => seen.push(event.type));
+    const pending = Promise.withResolvers();
+    const discover = mock.method(discovery, 'discoverTarget', async () => ({}));
+    const connect = mock.method(discovery, 'connectToTarget', () => pending.promise);
+    try {
+      w.start(gateway.client);
+      gateway.client.emit('disconnect', { code: 1006 });
+      await flush();
+      assert.strictEqual(connect.mock.callCount(), 1);
+      await gracefulShutdownGateway(gateway);
+      pending.resolve(gateway.newClient);
+      await flush();
+      assert.strictEqual(gateway.newClient.closed, true, 'late connection must be released');
+      assert.strictEqual(gateway.client, null);
+      assert.strictEqual(gateway.driver, null);
+      assert.strictEqual(w.state.stopped, true);
+      assert.deepStrictEqual(seen, ['unhealthy', 'recovery-start']);
+    } finally {
+      w.stop();
+      discover.mock.restore();
+      connect.mock.restore();
+    }
+  });
+
+  await test('switching client during discovery skips the obsolete connection', async () => {
+    const discovery = require('./discovery');
+    const { gateway } = makeMockGateway({ client: makeMockClient() });
+    const w = new CDPHealthWatcher({ gateway, enabled: true, logger: silentLogger() });
+    const pending = Promise.withResolvers();
+    const discover = mock.method(discovery, 'discoverTarget', () => pending.promise);
+    const connect = mock.method(discovery, 'connectToTarget', async () => gateway.newClient);
+    try {
+      w.start(gateway.client);
+      gateway.client.emit('disconnect', { code: 1006 });
+      await flush();
+      assert.strictEqual(discover.mock.callCount(), 1);
+      const replacement = makeMockClient();
+      gateway.client = replacement;
+      w.start(replacement);
+      pending.resolve({});
+      await flush();
+      assert.strictEqual(connect.mock.callCount(), 0);
+      assert.strictEqual(replacement.closed, false);
+      assert.strictEqual(gateway.client, replacement);
+    } finally {
+      w.stop();
+      discover.mock.restore();
+      connect.mock.restore();
+    }
+  });
+
+  await test('manual adoption wins without a second recovery or closing the adopted client', async () => {
+    const { gateway } = makeMockGateway({ client: makeMockClient() });
+    const pending = Promise.withResolvers();
+    const recoverFn = mock.fn(() => pending.promise);
+    const w = new CDPHealthWatcher({ gateway, enabled: true, recoverFn, logger: silentLogger() });
+    const seen = [];
+    w.on('health-event', (event) => seen.push(event.type));
+    w.start(gateway.client);
+    gateway.client.emit('disconnect', { code: 1006 });
+    const driver = { client: gateway.newClient };
+    gateway.client = gateway.newClient;
+    gateway.driver = driver;
+    w.start(gateway.newClient);
+    gateway.newClient.emit('disconnect', { code: 1006 });
+    pending.resolve({ ok: true, client: gateway.newClient, driver: { stale: true } });
+    await flush();
+    assert.strictEqual(recoverFn.mock.callCount(), 1, 'keep one gateway recovery in flight');
+    assert.strictEqual(gateway.newClient.closed, false);
+    assert.strictEqual(gateway.driver, driver);
+    assert.deepStrictEqual(seen, ['unhealthy', 'recovery-start']);
+    assert.deepStrictEqual(await w.forceProbe(), { ok: true });
+    w.stop();
+  });
+
+  await test('default recovery binds a fresh driver even when the old close fails', async () => {
+    const discovery = require('./discovery');
+    const old = makeMockClient();
+    old.close = async () => { throw new Error('already disconnected'); };
+    const { gateway } = makeMockGateway({ client: old, driver: { client: old }, _driverRouter: {} });
+    const w = new CDPHealthWatcher({ gateway, enabled: true, logger: silentLogger() });
+    const discover = mock.method(discovery, 'discoverTarget', async () => ({}));
+    const connect = mock.method(discovery, 'connectToTarget', async () => gateway.newClient);
+    try {
+      w.start(old);
+      old.emit('disconnect', { code: 1006 });
+      await flush();
+      assert.strictEqual(gateway.client, gateway.newClient);
+      assert.strictEqual(gateway.driver.client, gateway.newClient);
+      assert.strictEqual(gateway._driverRouter, null);
+      assert.strictEqual(old.listenerCount('disconnect'), 0);
+      assert.strictEqual(gateway.newClient.listenerCount('disconnect'), 1);
+      assert.deepStrictEqual(await w.forceProbe(), { ok: true });
+    } finally {
+      w.stop();
+      discover.mock.restore();
+      connect.mock.restore();
+    }
+  });
+
+  await test('a delayed old close cannot overwrite the current client and driver', async () => {
+    const { gateway } = makeMockGateway({ client: makeMockClient() });
+    const w = new CDPHealthWatcher({
+      gateway, enabled: true, recoverFn: makeDefaultRecoverFn(gateway), logger: silentLogger()
+    });
+    const closing = Promise.withResolvers();
+    gateway.client.close = () => closing.promise;
+    w.start(gateway.client);
+    gateway.client.emit('disconnect', { code: 1006 });
+    await flush();
+    const replacement = makeMockClient();
+    const driver = { client: replacement };
+    gateway.client = replacement;
+    gateway.driver = driver;
+    w.start(replacement);
+    closing.resolve();
+    await flush();
+    assert.strictEqual(gateway.newClient.closed, true);
+    assert.strictEqual(gateway.client, replacement);
+    assert.strictEqual(gateway.driver, driver);
+    assert.strictEqual(w.state.consecutiveFailures, 0);
     w.stop();
   });
 

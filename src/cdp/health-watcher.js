@@ -23,7 +23,7 @@
  */
 
 const { EventEmitter } = require('events');
-const { parsePositiveInt } = require('../shared/utils');
+const { parsePositiveInt, safeClose } = require('../shared/utils');
 
 const DEFAULT_PROBE_INTERVAL_MS = 30000;
 const DEFAULT_MAX_RECOVERIES = 5;
@@ -44,7 +44,8 @@ class CDPHealthWatcher extends EventEmitter {
 
     this._client = null;
     this._probeTimer = null;
-    this._probeInFlight = null;
+    this._watch = null;
+    // Recovery can relaunch TraeCN itself. Keep it single-flight across swaps.
     this._recovering = false;
     this._consecutiveFailures = 0;
     this._stopped = false;
@@ -55,18 +56,22 @@ class CDPHealthWatcher extends EventEmitter {
    * `start` with a null/undefined client is a no-op.
    */
   start(client) {
-    this._stopped = false;
-    if (!this.enabled) return;
-    if (!client) return;
-    if (this._client === client && this._probeTimer) return;
+    if (!this.enabled || !client || this.gateway?._shutdownInProgress) return;
+    if (this._client === client) return;
 
-    this._detachClient();
+    this.stop();
+    this._stopped = false;
+    this._consecutiveFailures = 0;
     this._client = client;
-    this._attachClient();
+    // An attachment, not the socket identity, owns its async work. The same
+    // socket can be stopped and reattached before an earlier probe settles.
+    const watch = { probe: null, cancelProbe: null };
+    this._watch = watch;
+    this._attachClient(watch);
 
     if (this.probeIntervalMs > 0) {
       this._probeTimer = setInterval(() => {
-        this._runProbe().catch(() => { /* swallowed — _runProbe logs */ });
+        this._runProbe(watch).catch(() => { /* swallowed — _runProbe logs */ });
       }, this.probeIntervalMs);
       if (this._probeTimer.unref) this._probeTimer.unref();
     }
@@ -85,11 +90,8 @@ class CDPHealthWatcher extends EventEmitter {
       clearInterval(this._probeTimer);
       this._probeTimer = null;
     }
-    if (this._probeInFlight) {
-      // Best-effort: do not block stop on a slow probe. The in-flight promise
-      // will resolve and find `_stopped = true` / `_client = null` and exit.
-      this._probeInFlight.catch(() => { /* ignore */ });
-    }
+    this._watch?.cancelProbe?.();
+    this._watch = null;
     this._detachClient();
     this._client = null;
   }
@@ -103,12 +105,16 @@ class CDPHealthWatcher extends EventEmitter {
     return this._runProbe();
   }
 
-  _attachClient() {
+  _isCurrent(watch) {
+    return watch && watch === this._watch && this.enabled && !this.gateway?._shutdownInProgress;
+  }
+
+  _attachClient(watch) {
     if (!this._client || typeof this._client.on !== 'function') return;
     this._handlers = {
-      disconnect: (data) => this._handleDisconnect(data, 'ws-disconnect'),
-      'reconnect-failed': (data) => this._handleDisconnect(data, 'reconnect-failed'),
-      error: (err) => this._handleDisconnect({ error: err }, 'ws-error')
+      disconnect: (data) => this._handleDisconnect(data, 'ws-disconnect', watch),
+      'reconnect-failed': (data) => this._handleDisconnect(data, 'reconnect-failed', watch),
+      error: (err) => this._handleDisconnect({ error: err }, 'ws-error', watch)
     };
     for (const [ev, fn] of Object.entries(this._handlers)) {
       this._client.on(ev, fn);
@@ -125,65 +131,98 @@ class CDPHealthWatcher extends EventEmitter {
     this._handlers = null;
   }
 
-  async _handleDisconnect(data, source) {
-    if (this._stopped) return;
-    if (!this._client) return;
+  async _handleDisconnect(data, source, watch) {
+    if (!this._isCurrent(watch)) return;
     if (this._recovering) {
       this.logger.log?.(`[${this._label}] disconnect during in-flight recovery, ignoring source=${source}`);
       return;
     }
     this.logger.warn?.(`[${this._label}] CDP client unhealthy: source=${source} data=${summarize(data)}`);
     this._emitHealthEvent('unhealthy', { source, data });
-    await this._attemptAutoRecovery(source);
+    await this._attemptAutoRecovery(source, watch);
   }
 
-  async _runProbe() {
-    if (this._stopped) return { ok: false, reason: 'stopped' };
+  async _runProbe(watch = this._watch) {
+    if (!this._isCurrent(watch)) return { ok: false, reason: 'stopped' };
     if (this._recovering) return { ok: false, reason: 'recovering' };
+    if (watch.probe) return watch.probe;
     const client = this._client;
-    if (!client || !client.isConnected) {
-      return this._handleProbeFailure(new Error('client-not-connected'), 'probe-not-connected');
+    if (!client.isConnected) {
+      return this._handleProbeFailure(new Error('client-not-connected'), 'probe-not-connected', watch);
     }
     if (typeof client.send !== 'function') {
-      return this._handleProbeFailure(new Error('client-send-missing'), 'probe-send-missing');
+      return this._handleProbeFailure(new Error('client-send-missing'), 'probe-send-missing', watch);
     }
-    this._probeInFlight = this._sendWithTimeout(client, PROBE_METHOD, {}, this.probeTimeoutMs);
+    watch.probe = this._probeClient(client, watch);
     try {
-      await this._probeInFlight;
-      this._probeInFlight = null;
-      this._consecutiveFailures = 0;
-      return { ok: true };
-    } catch (err) {
-      this._probeInFlight = null;
-      return this._handleProbeFailure(err, 'probe-error');
+      return await watch.probe;
+    } finally {
+      watch.probe = null;
     }
   }
 
-  async _sendWithTimeout(client, method, params, timeoutMs) {
-    let timer = null;
-    const timeout = new Promise((_, reject) => {
+  async _probeClient(client, watch) {
+    const timeoutMs = this.probeTimeoutMs;
+    let timer;
+    const timeout = new Promise((resolve, reject) => {
+      watch.cancelProbe = resolve;
       timer = setTimeout(() => reject(new Error(`probe-timeout-${timeoutMs}ms`)), timeoutMs);
       if (timer.unref) timer.unref();
     });
     try {
-      return await Promise.race([client.send(method, params), timeout]);
+      await Promise.race([client.send(PROBE_METHOD, {}), timeout]);
+      if (!this._isCurrent(watch)) return { ok: false, reason: 'stopped' };
+      this._consecutiveFailures = 0;
+      return { ok: true };
+    } catch (err) {
+      return this._handleProbeFailure(err, 'probe-error', watch);
     } finally {
-      if (timer) clearTimeout(timer);
+      clearTimeout(timer);
+      watch.cancelProbe = null;
     }
   }
 
-  _handleProbeFailure(err, source) {
-    if (this._stopped) return { ok: false, reason: 'stopped' };
+  _handleProbeFailure(err, source, watch) {
+    if (!this._isCurrent(watch)) return { ok: false, reason: 'stopped' };
     this.logger.warn?.(`[${this._label}] CDP liveness probe failed: source=${source} error=${err && err.message}`);
     this._emitHealthEvent('unhealthy', { source, error: err && err.message });
     // Fire-and-forget — the caller (`_runProbe`) does not need to await
     // recovery to resolve.
-    this._attemptAutoRecovery(source).catch(() => { /* logged inside */ });
+    this._attemptAutoRecovery(source, watch).catch(() => { /* logged inside */ });
     return { ok: false, reason: source, error: err && err.message };
   }
 
-  async _attemptAutoRecovery(source) {
-    if (this._stopped) return { ok: false, reason: 'stopped' };
+  async _requestRecovery(source, watch) {
+    const reason = new Error(`auto-recovery:${source}`);
+    if (this._recoverFn) return this._recoverFn({ gateway: this.gateway, reason, source });
+
+    const attempted = await this.gateway._attemptTraeRecovery(reason);
+    if (!attempted || !this._isCurrent(watch)) return false;
+    const { discoverTarget, connectToTarget } = require('./discovery');
+    const discovered = await discoverTarget();
+    if (!this._isCurrent(watch)) return false;
+    const client = await connectToTarget(discovered, discovered.client);
+    return { ok: true, client };
+  }
+
+  async _prepareReplacement(result) {
+    let driver = result.driver || this.gateway.driver || null;
+    if (!this._recoverFn) {
+      const { DomDriver } = require('./dom-driver');
+      driver = new DomDriver(result.client);
+    }
+    if (result.client !== this._client) {
+      try {
+        await this._client.close?.();
+      } catch (err) {
+        this.logger.warn?.(`[${this._label}] old client close failed (continuing): ${err.message}`);
+      }
+    }
+    return driver;
+  }
+
+  async _attemptAutoRecovery(source, watch) {
+    if (!this._isCurrent(watch)) return { ok: false, reason: 'stopped' };
     if (this._recovering) return { ok: false, reason: 'recovering' };
     if (!this.gateway) return { ok: false, reason: 'no-gateway' };
     if (this.gateway.mockBridge) return { ok: false, reason: 'mock-bridge' };
@@ -204,108 +243,56 @@ class CDPHealthWatcher extends EventEmitter {
     this.logger.log?.(`[${this._label}] auto-recovery attempt #${this._consecutiveFailures} (source=${source})`);
     this._emitHealthEvent('recovery-start', { source, attempt: this._consecutiveFailures });
 
-    let recoveryOk = false;
-    let newClient;
+    let candidate;
     try {
-      const reason = new Error(`auto-recovery:${source}`);
-      if (this._recoverFn) {
-        // Test/seam path: caller supplies the entire recovery sequence
-        // (typically `_attemptTraeRecovery` + `discoverTarget` + `connectToTarget`
-        // + driver swap). Returning a falsy value means "skip this attempt".
-        const result = await this._recoverFn({ gateway: this.gateway, reason, source });
-        if (!result) {
-          this.logger.warn?.(`[${this._label}] recoverFn returned falsy (cooldown/binary/giveup)`);
-          this._emitHealthEvent('recovery-skip', { source, attempt: this._consecutiveFailures });
-          return this._maybeGiveUp(source, { ok: false, reason: 'gateway-skip' });
-        }
-        if (result && result.ok) {
-          newClient = result.client || null;
-          if (newClient) {
-            const driver = result.driver || (this.gateway && this.gateway.driver) || null;
-            await this._replaceClient(newClient, driver);
-          }
-          recoveryOk = true;
-        }
-      } else {
-        const attempted = await this.gateway._attemptTraeRecovery(reason);
-        if (!attempted) {
-          this.logger.warn?.(`[${this._label}] _attemptTraeRecovery returned false (cooldown/binary/giveup)`);
-          this._emitHealthEvent('recovery-skip', { source, attempt: this._consecutiveFailures });
-          return this._maybeGiveUp(source, { ok: false, reason: 'gateway-skip' });
-        }
-        // _attemptTraeRecovery waits for the CDP surface, so discover + connect
-        // should normally succeed. Still guard against race conditions.
-        const { discoverTarget, connectToTarget } = require('./discovery');
-        const { DomDriver } = require('./dom-driver');
-        const discovered = await discoverTarget();
-        newClient = await connectToTarget(discovered, discovered.client);
-        await this._replaceClient(newClient, new DomDriver(newClient));
-        recoveryOk = true;
+      if (!this._isCurrent(watch)) return { ok: false, reason: 'stopped' };
+      const result = await this._requestRecovery(source, watch);
+      if (result?.ok) candidate = result.client;
+      if (!this._isCurrent(watch)) return { ok: false, reason: 'stopped' };
+      if (!result) {
+        this.logger.warn?.(`[${this._label}] recovery skipped (cooldown/binary/giveup)`);
+        this._emitHealthEvent('recovery-skip', { source, attempt: this._consecutiveFailures });
+        return this._maybeGiveUp(source, watch, 'gateway-skip');
       }
-    } catch (err) {
-      this.logger.error?.(`[${this._label}] auto-recovery failed: ${err && err.message}`);
-      this._emitHealthEvent('recovery-error', { source, attempt: this._consecutiveFailures, error: err && err.message });
-    } finally {
-      this._recovering = false;
-    }
 
-    if (recoveryOk) {
+      if (!result.ok) return this._maybeGiveUp(source, watch, 'recovery-failed');
+      if (candidate) {
+        const driver = await this._prepareReplacement(result);
+        // A gateway shutdown or manual swap may have won during close.
+        if (!this._isCurrent(watch)) return { ok: false, reason: 'stopped' };
+        this.gateway.client = candidate;
+        this.gateway.driver = driver;
+        this.gateway._driverRouter = null;
+        this.start(candidate);
+      }
       this._consecutiveFailures = 0;
       this._emitHealthEvent('recovery-success', { source });
       this.logger.log?.(`[${this._label}] auto-recovery succeeded`);
       return { ok: true };
+    } catch (err) {
+      if (!this._isCurrent(watch)) return { ok: false, reason: 'stopped' };
+      this.logger.error?.(`[${this._label}] auto-recovery failed: ${err && err.message}`);
+      this._emitHealthEvent('recovery-error', { source, attempt: this._consecutiveFailures, error: err && err.message });
+    } finally {
+      this._recovering = false;
+      // Discard only an unclaimed connection, never a newer owner's client.
+      if (candidate && candidate !== this._client && candidate !== this.gateway.client) {
+        await safeClose(candidate);
+      }
     }
 
+    return this._maybeGiveUp(source, watch, 'recovery-failed');
+  }
+
+  _maybeGiveUp(source, watch, reason) {
+    if (!this._isCurrent(watch)) return { ok: false, reason: 'stopped' };
     if (this._consecutiveFailures >= this.maxRecoveries) {
-      this._stopped = true;
-      if (this._probeTimer) {
-        clearInterval(this._probeTimer);
-        this._probeTimer = null;
-      }
+      this.stop();
       this._emitHealthEvent('auto-recovery-giveup', { source, attempts: this._consecutiveFailures });
       this.logger.error?.(`[${this._label}] auto-recovery giving up after ${this._consecutiveFailures} attempts`);
       return { ok: false, reason: 'giveup' };
     }
-
-    return { ok: false, reason: 'recovery-failed' };
-  }
-
-  /**
-   * Apply the giveup rule uniformly to early-return skip paths. Returns the
-   * payload the caller would have returned; if the failure count crosses
-   * maxRecoveries, also flips the watcher into stopped state and emits the
-   * giveup event.
-   */
-  _maybeGiveUp(source, payload) {
-    if (this._consecutiveFailures >= this.maxRecoveries) {
-      this._stopped = true;
-      if (this._probeTimer) {
-        clearInterval(this._probeTimer);
-        this._probeTimer = null;
-      }
-      this._emitHealthEvent('auto-recovery-giveup', { source, attempts: this._consecutiveFailures });
-      this.logger.error?.(`[${this._label}] auto-recovery giving up after ${this._consecutiveFailures} attempts`);
-      return { ok: false, reason: 'giveup' };
-    }
-    return payload;
-  }
-
-  async _replaceClient(newClient, newDriver) {
-    const oldClient = this._client;
-    const gateway = this.gateway;
-
-    if (oldClient && typeof oldClient.close === 'function') {
-      try {
-        await oldClient.close();
-      } catch (e) {
-        this.logger.warn?.(`[${this._label}] old client close failed (continuing): ${e.message}`);
-      }
-    }
-    if (gateway) {
-      gateway.client = newClient;
-      gateway.driver = newDriver;
-    }
-    this.start(newClient);
+    return { ok: false, reason };
   }
 
   _emitHealthEvent(type, data) {
