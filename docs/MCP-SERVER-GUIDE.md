@@ -115,10 +115,23 @@ status/result across restart for a configurable 24-hour default TTL. Reusing a
 key for different meaningful input is rejected before TraeCN is contacted.
 
 Legacy initialization-based clients receive compact MCP logging notifications.
-The first connection for a client ID baselines retained history before delivery
-starts; reconnecting with a previously acknowledged ID resumes only its
-undelivered events. Use a stable, unique `TRAECN_MCP_CLIENT_ID` when the host's
-derived name could collide with another connection.
+The first connection for a client ID durably baselines the log's captured
+high-water (including an empty log), without discarding events appended after
+that read. Reconnecting with a previously registered ID resumes only its
+undelivered retained events. Delivery precedes acknowledgement; an unavailable
+ACK is retried without repeating a successful stdio write in the same
+process. A process crash before durable acknowledgement may replay an event,
+so hosts can deduplicate by `eventId`. Use a stable, unique
+`TRAECN_MCP_CLIENT_ID` when the host's derived name could collide with another
+connection. These compact events are not authorization to act on an old
+interaction or a substitute for the latest authoritative task snapshot.
+Empty-client registration is a checksummed extension of the existing v2
+event file; previous readers can still read its original event records and
+positive acknowledgements. If the registration extension is damaged, valid
+events and known cursors remain readable, while uncertain clients are
+blocked from automatically baselining or replaying until registration
+recovery. The gateway reports this degraded condition in its durability
+health.
 The `2026-07-28` protocol does not allow those free-floating notifications;
 modern clients use the separately negotiated Tasks extension described below,
 or make an intentional `traecn_get_task` read when their host does not support
@@ -150,9 +163,13 @@ a `resultType: "task"` handle. The extension adds protocol methods, not tools:
 
 Respect `pollIntervalMs` when polling. Prefer a task-ID subscription when the
 host implements it: the acknowledgement and every notification carry
-`io.modelcontextprotocol/subscriptionId`, and reconnecting produces a fresh
-snapshot before durable event replay. On deliberate server shutdown, the
-listen request receives the standard empty, correlated result so official SDK
+`io.modelcontextprotocol/subscriptionId`. Each listen request has its own
+in-memory cursor and starts with fresh snapshots for exactly its task IDs.
+Events invalidate those snapshots; periodic status reconciliation also
+recovers missed updates or terminal persistence confirmation when no further
+event is emitted. On deliberate server shutdown, the listen request receives
+the standard empty, correlated result after already-started notification
+writes, so official SDK
 clients classify the close as graceful. A client that does not opt in always
 receives the ordinary complete tool result shape and can continue using the
 focused `traecn_get_task` tool. Streamable HTTP transport is not exposed.

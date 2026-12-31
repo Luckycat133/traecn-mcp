@@ -2,6 +2,7 @@
 
 const { WebSocketServer } = require('ws');
 const { secureCompare } = require('../shared/utils');
+const { PERSISTENCE_FLAGS, taskStatusProjection } = require('./task-state-projection');
 
 const WS_HEARTBEAT_INTERVAL = 30000;
 const WS_HEARTBEAT_TIMEOUT = 60000;
@@ -33,7 +34,6 @@ class WebSocketHandler {
     this.wss = null;
     this.taskSubscriptions = new Map();
     this.globalEventListeners = new Set();
-    this.heartbeatTimers = new Map();
     this.clients = new Set();
     this.upgradeAttempts = new Map();
   }
@@ -54,8 +54,17 @@ class WebSocketHandler {
   }
 
   _setupUpgrade(server) {
-    server.on('upgrade', (request, socket, head) => {
-      const pathname = new URL(request.url, `http://${request.headers.host}`).pathname;
+    this._upgradeServer = server;
+    const wss = this.wss;
+    this._upgradeHandler = (request, socket, head) => {
+      if (this.wss !== wss || !wss) { socket.destroy(); return; }
+      let pathname;
+      try {
+        pathname = new URL(request.url, `http://${request.headers.host}`).pathname;
+      } catch {
+        socket.destroy();
+        return;
+      }
 
       if (!pathname.startsWith('/ws')) {
         socket.destroy();
@@ -84,11 +93,13 @@ class WebSocketHandler {
         return;
       }
 
-      this.wss.handleUpgrade(request, socket, head, (ws) => {
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        if (this.wss !== wss) { ws.terminate(); return; }
         ws._context = context;
-        this.wss.emit('connection', ws, request);
+        wss.emit('connection', ws, request);
       });
-    });
+    };
+    server.on('upgrade', this._upgradeHandler);
   }
 
   _handleUpgradeAuth(request, context) {
@@ -262,6 +273,7 @@ class WebSocketHandler {
       ws,
       type: 'task',
       taskId,
+      taskIds: new Set([taskId]),
       subscribed: true
     };
 
@@ -278,16 +290,7 @@ class WebSocketHandler {
       message: `Subscribed to task updates for ${taskId}`
     });
 
-    if (task) {
-      this._sendTaskUpdate(taskId, task);
-    } else {
-      this._sendJson(ws, {
-        type: 'taskUpdate',
-        taskId,
-        status: 'not_found',
-        message: 'Task not found in queue'
-      });
-    }
+    this._sendJson(ws, this._buildTaskUpdate(taskId, task));
 
     ws.on('message', (data) => {
       try {
@@ -311,13 +314,14 @@ class WebSocketHandler {
     // the heartbeat timer is reset on every server-side ping (which the
     // client may never receive), so dead clients are never terminated.
     ws.on('pong', () => {
-      this._setHeartbeat(ws);
+      if (this.clients.has(clientInfo)) this._setHeartbeat(ws);
     });
 
     this._setHeartbeat(ws);
   }
 
   _handleTaskMessage(ws, taskId, msg, clientInfo) {
+    if (!this.clients.has(clientInfo)) return;
     switch (msg.type) {
       case 'ping':
         this._sendJson(ws, { type: 'pong', timestamp: Date.now() });
@@ -325,27 +329,12 @@ class WebSocketHandler {
         break;
       case 'unsubscribe': {
         clientInfo.subscribed = false;
-        const subs = this.taskSubscriptions.get(taskId);
-        if (subs) {
-          subs.delete(clientInfo);
-          if (subs.size === 0) {
-            this.taskSubscriptions.delete(taskId);
-          }
-        }
-        this._sendJson(ws, { type: 'unsubscribed', taskId });
+        this._unsubscribeFromTask(clientInfo, taskId);
         break;
       }
       case 'getStatus': {
         const task = this.gateway.taskQueue.get(taskId);
-        if (task) {
-          this._sendTaskUpdate(taskId, task);
-        } else {
-          this._sendJson(ws, {
-            type: 'taskUpdate',
-            taskId,
-            status: 'not_found'
-          });
-        }
+        this._sendJson(ws, this._buildTaskUpdate(taskId, task));
         break;
       }
       default:
@@ -357,6 +346,7 @@ class WebSocketHandler {
     const clientInfo = {
       ws,
       type: 'events',
+      taskIds: new Set(),
       subscribed: true
     };
 
@@ -387,25 +377,26 @@ class WebSocketHandler {
     });
 
     ws.on('pong', () => {
-      this._setHeartbeat(ws);
+      if (this.clients.has(clientInfo)) this._setHeartbeat(ws);
     });
 
     this._setHeartbeat(ws);
   }
 
   _handleGlobalMessage(ws, msg, clientInfo) {
+    if (!this.clients.has(clientInfo)) return;
     switch (msg.type) {
       case 'ping':
         this._sendJson(ws, { type: 'pong', timestamp: Date.now() });
         this._setHeartbeat(ws);
         break;
       case 'subscribe':
-        if (msg.taskId) {
+        if (typeof msg.taskId === 'string' && msg.taskId.trim()) {
           this._subscribeToTask(clientInfo, msg.taskId);
         }
         break;
       case 'unsubscribe':
-        if (msg.taskId) {
+        if (typeof msg.taskId === 'string' && msg.taskId.trim()) {
           this._unsubscribeFromTask(clientInfo, msg.taskId);
         }
         break;
@@ -415,24 +406,36 @@ class WebSocketHandler {
   }
 
   _subscribeToTask(clientInfo, taskId) {
+    if (!this.clients.has(clientInfo)) return;
+    if (!clientInfo.taskIds) clientInfo.taskIds = new Set();
+    clientInfo.taskIds.add(taskId);
     if (!this.taskSubscriptions.has(taskId)) {
       this.taskSubscriptions.set(taskId, new Set());
     }
     this.taskSubscriptions.get(taskId).add(clientInfo);
 
     const task = this.gateway.taskQueue.get(taskId);
-    if (task) {
-      this._sendTaskUpdate(taskId, task);
-    }
+    if (task) this._sendJson(clientInfo.ws, this._buildTaskUpdate(taskId, task));
 
     this._sendJson(clientInfo.ws, {
       type: 'subscribed',
       taskId,
+      ...(!task ? { status: 'not_found' } : {}),
       message: `Subscribed to task ${taskId}`
     });
   }
 
   _unsubscribeFromTask(clientInfo, taskId) {
+    this._removeTaskSubscription(clientInfo, taskId);
+    this._sendJson(clientInfo.ws, {
+      type: 'unsubscribed',
+      taskId,
+      message: `Unsubscribed from task ${taskId}`
+    });
+  }
+
+  _removeTaskSubscription(clientInfo, taskId) {
+    clientInfo.taskIds?.delete(taskId);
     const subs = this.taskSubscriptions.get(taskId);
     if (subs) {
       subs.delete(clientInfo);
@@ -440,11 +443,6 @@ class WebSocketHandler {
         this.taskSubscriptions.delete(taskId);
       }
     }
-    this._sendJson(clientInfo.ws, {
-      type: 'unsubscribed',
-      taskId,
-      message: `Unsubscribed from task ${taskId}`
-    });
   }
 
   _cleanupClient(clientInfo) {
@@ -454,24 +452,19 @@ class WebSocketHandler {
       this.globalEventListeners.delete(clientInfo);
     }
 
-    if (clientInfo.taskId) {
-      const subs = this.taskSubscriptions.get(clientInfo.taskId);
-      if (subs) {
-        subs.delete(clientInfo);
-        if (subs.size === 0) {
-          this.taskSubscriptions.delete(clientInfo.taskId);
-        }
-      }
+    for (const taskId of clientInfo.taskIds || (clientInfo.taskId ? [clientInfo.taskId] : [])) {
+      this._removeTaskSubscription(clientInfo, taskId);
     }
-
     this._clearHeartbeat(clientInfo.ws);
   }
 
   _setHeartbeat(ws) {
     this._clearHeartbeat(ws);
     const timer = setTimeout(() => {
+      ws._heartbeatTimer = null;
       ws.terminate();
     }, WS_HEARTBEAT_TIMEOUT);
+    timer.unref?.();
     ws._heartbeatTimer = timer;
   }
 
@@ -526,16 +519,34 @@ class WebSocketHandler {
   _sendTaskUpdate(taskId, task) {
     const subs = this.taskSubscriptions.get(taskId);
     if (!subs || subs.size === 0) return;
+    const message = this._buildTaskUpdate(taskId, task);
+    for (const clientInfo of subs) this._sendJson(clientInfo.ws, message);
+  }
 
+  _buildTaskUpdate(taskId, task) {
+    if (!task) return { type: 'taskUpdate', taskId, status: 'not_found', message: 'Task not found in queue' };
+    const { status, ...flags } = taskStatusProjection(task);
     const message = {
       type: 'taskUpdate',
       taskId,
-      status: task.status,
-      progress: this._calculateProgress(task),
-      timestamp: Date.now()
+      status,
+      progress: this._calculateProgress({ status }),
+      timestamp: Date.now(),
+      ...flags
     };
+    // Pending transitions are not confirmed; in particular do not expose
+    // stale approval identity or terminal success from a provisional snapshot.
+    if (status === 'queued') {
+      message.queueElapsed = Date.now() - task.createdAt;
+      message.deadline = task.deadline ?? null;
+      message.remaining = Number.isFinite(task.deadline) ? Math.max(0, task.deadline - Date.now()) : null;
+    }
+    if (Object.keys(flags).length) return message;
+    if (task.interactionRequestId && ['approval_required', 'awaiting_review'].includes(status)) {
+      message.interactionRequestId = task.interactionRequestId;
+    }
 
-    switch (task.status) {
+    switch (status) {
       case 'done':
         message.result = {
           text: task.result?.text || '',
@@ -547,11 +558,6 @@ class WebSocketHandler {
         break;
       case 'error':
         message.error = task.error;
-        break;
-      case 'queued':
-        message.queueElapsed = Date.now() - task.createdAt;
-        message.deadline = task.deadline;
-        message.remaining = Math.max(0, task.deadline - Date.now());
         break;
       case 'awaiting_review':
         message.result = {
@@ -571,9 +577,7 @@ class WebSocketHandler {
         break;
     }
 
-    for (const clientInfo of subs) {
-      this._sendJson(clientInfo.ws, message);
-    }
+    return message;
   }
 
   _calculateProgress(task) {
@@ -624,27 +628,19 @@ class WebSocketHandler {
       timestamp: Date.now()
     };
 
-    for (const clientInfo of this.globalEventListeners) {
-      this._sendJson(clientInfo.ws, message);
-    }
-
-    const taskSubs = this.taskSubscriptions.get(taskId);
-    if (taskSubs) {
-      for (const clientInfo of taskSubs) {
-        this._sendJson(clientInfo.ws, message);
-      }
-    }
+    const taskSubs = this.taskSubscriptions.get(taskId) || [];
+    const recipients = new Set([...this.globalEventListeners, ...taskSubs].map(client => client.ws));
+    for (const ws of recipients) this._sendJson(ws, message);
   }
 
   notifyTaskStatusChange(taskId, task) {
     this._sendTaskUpdate(taskId, task);
 
-    const globalMessage = {
-      type: 'taskStatusChanged',
-      taskId,
-      status: task.status,
-      timestamp: Date.now()
-    };
+    const update = this._buildTaskUpdate(taskId, task);
+    const globalMessage = { type: 'taskStatusChanged', taskId, status: update.status, timestamp: update.timestamp };
+    for (const key of PERSISTENCE_FLAGS) {
+      if (update[key]) globalMessage[key] = true;
+    }
 
     for (const clientInfo of this.globalEventListeners) {
       this._sendJson(clientInfo.ws, globalMessage);
@@ -666,6 +662,10 @@ class WebSocketHandler {
 
   close() {
     this._stopHeartbeat();
+    if (this._upgradeServer && this._upgradeHandler) this._upgradeServer.removeListener('upgrade', this._upgradeHandler);
+    this._upgradeServer = null;
+    this._upgradeHandler = null;
+    this.upgradeAttempts.clear();
 
     for (const clientInfo of this.clients) {
       try {

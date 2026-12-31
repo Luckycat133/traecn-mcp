@@ -223,7 +223,7 @@ asyncTest('TaskEventPump writes before acknowledging and resumes after the last 
     },
     async ackTaskEvent(clientId, eventId) {
       calls.push(['ack', clientId, eventId]);
-      return { data: { acknowledged: true } };
+      return { data: { acknowledged: true, clientId, eventId } };
     }
   };
   const pump = new TaskEventPump({
@@ -273,7 +273,7 @@ asyncTest('TaskEventPump baselines retained history for a new MCP client', async
     },
     async ackTaskEvent(clientId, eventId) {
       calls.push(['ack', clientId, eventId]);
-      return { data: { acknowledged: true } };
+      return { data: { acknowledged: true, clientId, eventId } };
     }
   };
   const pump = new TaskEventPump({
@@ -311,7 +311,7 @@ asyncTest('TaskEventPump preserves undelivered events for a returning MCP client
     },
     async ackTaskEvent(clientId, eventId) {
       calls.push(['ack', clientId, eventId]);
-      return { data: { acknowledged: true } };
+      return { data: { acknowledged: true, clientId, eventId } };
     }
   };
   const pump = new TaskEventPump({

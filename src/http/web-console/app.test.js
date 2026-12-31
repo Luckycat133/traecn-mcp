@@ -888,6 +888,212 @@ asyncTest('manual model switch is not rolled back by a hydration collected befor
   assert.strictEqual(controller.state.context.model,'new');
 });
 
+asyncTest('reconnect reconciles previously active tasks absent from the queue and unsubscribes confirmed terminal work', async () => {
+  let connected = true;
+  const reads = [];
+  const { controller, root, timers } = controllerDouble(async (url) => {
+    const path = new URL(url).pathname;
+    if (path === '/api/queue/status') return response(200, { tasks: connected ? [{ taskId: 'old', status: 'executing' }] : [] });
+    if (path === '/api/task/old') {
+      reads.push(path);
+      return response(200, connected ? { taskId: 'old', status: 'executing' } :
+        { taskId: 'old', status: 'done', result: { text: 'finished while offline' } });
+    }
+    return response(200, { tasks: [] });
+  });
+  const sockets = installSocketDouble(root);
+  controller.dispatch({ type: 'UPSERT_TASK', task: { taskId: 'old', status: 'executing' } });
+  controller.openSocket();
+  await sockets[0].emit('open');
+  connected = false;
+  sockets[0].emit('close');
+  const reconnectId = controller.socketReconnectTimer;
+  const reconnect = timers.get(reconnectId);
+  timers.delete(reconnectId);
+  reconnect();
+  await sockets[1].emit('open');
+  assert.ok(reads.length >= 2);
+  assert.equal(controller.state.tasks.old.status, 'done');
+  assert.equal(controller.state.tasks.old.result.text, 'finished while offline');
+  assert.ok(sockets[1].sent.some(msg => msg.type === 'unsubscribe' && msg.taskId === 'old'));
+  assert.equal(controller.subscribedTaskIds.has('old'), false);
+  controller.stopRealtime();
+});
+
+asyncTest('a terminal socket hint is not committed before authoritative persistence confirmation', async () => {
+  let confirmed = false;
+  const { controller } = controllerDouble(async (url) => {
+    if (new URL(url).pathname === '/api/task/task') return response(200, confirmed ?
+      { taskId: 'task', status: 'done', result: {text: 'confirmed'} } :
+      { taskId: 'task', status: 'executing', statePersistencePending: true, result: {text: 'unconfirmed'} });
+    return response(200, { tasks: [] });
+  });
+  controller.dispatch({ type: 'UPSERT_TASK', task: { taskId: 'task', status: 'executing' } });
+  await controller.handleSocketMessage(JSON.stringify({ type: 'taskStatusChanged', taskId: 'task', status: 'done' }));
+  assert.equal(controller.state.tasks.task.status, 'executing');
+  assert.equal(controller.state.tasks.task.statePersistencePending, true);
+  confirmed = true;
+  await controller.handleSocketMessage(JSON.stringify({ type: 'event', eventType: 'task.completed', data: { taskId: 'task', status: 'done' } }));
+  assert.equal(controller.state.tasks.task.status, 'done');
+  assert.equal(controller.state.tasks.task.result.text, 'confirmed');
+  assert.equal(controller.state.tasks.task.statePersistencePending, false);
+});
+
+asyncTest('latest detail request wins even when a delayed older approval has no timestamp', async () => {
+  const reads = [];
+  const { controller } = controllerDouble((url) => {
+    if (new URL(url).pathname === '/api/task/task') {
+      const item = deferred();
+      reads.push(item);
+      return item.promise;
+    }
+    return response(200, { tasks: [] });
+  });
+  const first = controller.fetchTask('task');
+  const second = controller.fetchTask('task');
+  assert.equal(reads.length, 2);
+  reads[1].resolve(response(200, { taskId: 'task', status: 'approval_required', interactionRequestId: 'new', result: { question: 'new question' } }));
+  await second;
+  reads[0].resolve(response(200, { taskId: 'task', status: 'approval_required', interactionRequestId: 'old', result: { command: 'old command' } }));
+  await first;
+  assert.equal(controller.state.tasks.task.interaction.interactionRequestId, 'new');
+  assert.equal(controller.state.tasks.task.interaction.command, null);
+  assert.equal(controller.state.tasks.task.interaction.question, 'new question');
+});
+
+asyncTest('detail snapshots cannot overwrite another task identity or inherit old interaction fields', async () => {
+  let payload = { taskId: 'other', status: 'done', result: { text: 'wrong result' } };
+  const { controller } = controllerDouble(async () => response(200, payload));
+  controller.dispatch({ type: 'UPSERT_TASK', task: {
+    taskId: 'task', status: 'approval_required', interactionRequestId: 'old',
+    result: { command: 'old command', buttons: ['Approve'], question: 'old question' }
+  } });
+  await controller.fetchTask('task');
+  assert.equal(controller.state.tasks.other, undefined);
+  payload = { taskId: 'task', status: 'approval_required', interactionRequestId: 'new', result: { question: 'new question' } };
+  await controller.fetchTask('task');
+  assert.equal(controller.state.tasks.task.interaction.command, null);
+  assert.deepStrictEqual(controller.state.tasks.task.interaction.buttons, []);
+  assert.equal(controller.state.tasks.task.result.command, undefined);
+});
+
+asyncTest('a superseded visibility epoch cannot apply its fallback queue or restart a timer', async () => {
+  const pending = deferred();
+  let signal;
+  const { controller, root, timers } = controllerDouble((_url, options) => {
+    signal = options.signal;
+    return pending.promise;
+  });
+  controller.startFallbackPolling();
+  const [id, tick] = [...timers][0];
+  timers.delete(id);
+  const polling = tick();
+  root.document.hidden = true;
+  controller.stopRealtime();
+  root.document.hidden = false;
+  const aborted = signal.aborted;
+  pending.resolve(response(200, { tasks: [{ taskId: 'retired', status: 'executing' }] }));
+  await polling;
+  assert.equal(aborted, true);
+  assert.deepStrictEqual(controller.state.tasks, {});
+  assert.equal(timers.size, 0);
+});
+
+asyncTest('queue reconciliation only marks absent work stale and retries failed reads while connected', async () => {
+  let detailReads = 0;
+  const { controller, root, timers } = controllerDouble(async (url) => {
+    const path = new URL(url).pathname;
+    if (path === '/api/queue/status') return response(200, { tasks: [] });
+    if (path === '/api/task/task') {
+      detailReads++;
+      return detailReads === 1 ? response(503, { error: 'temporarily unavailable' }) :
+        response(200, { taskId: 'task', status: 'done', result: { text: 'recovered' } });
+    }
+    return response(200, { tasks: [] });
+  });
+  controller.dispatch({ type: 'UPSERT_TASK', task: { taskId: 'task', status: 'executing' } });
+  const sockets = installSocketDouble(root);
+  controller.openSocket();
+  await sockets[0].emit('open');
+  assert.equal(controller.state.tasks.task.status, 'executing');
+  assert.equal(controller.state.tasks.task.stale, true);
+  assert.equal(detailReads, 1);
+  const retry = timers.get(controller.pollTimer);
+  assert.equal(typeof retry, 'function');
+  timers.delete(controller.pollTimer);
+  await retry();
+  assert.equal(detailReads, 2);
+  assert.equal(controller.state.tasks.task.status, 'done');
+  controller.stopRealtime();
+});
+
+asyncTest('a failed / missing subscription send never prevents HTTP reconciliation or retries', async () => {
+  const { controller, root } = controllerDouble(async (url) => {
+    const path = new URL(url).pathname;
+    if (path === '/api/queue/status') return response(200, { tasks: [{ taskId: 'task', status: 'executing' }] });
+    if (path === '/api/task/task') return response(200, { taskId: 'task', status: 'executing' });
+    return response(200, { tasks: [] });
+  });
+  controller.dispatch({ type: 'UPSERT_TASK', task: { taskId: 'task', status: 'queued' } });
+  const sockets = installSocketDouble(root);
+  controller.openSocket();
+  let attempts = 0;
+  sockets[0].send = data => {
+    if (++attempts === 1) throw new Error('socket send race');
+    sockets[0].sent.push(JSON.parse(data));
+  };
+  await sockets[0].emit('open');
+  assert.equal(controller.state.tasks.task.status, 'executing');
+  assert.ok(sockets[0].sent.some(msg => msg.type === 'subscribe' && msg.taskId === 'task'));
+  controller.stopRealtime();
+});
+
+asyncTest('an unknown completed task invalidation remains retryable if its first detail read fails', async () => {
+  let attempts = 0;
+  const { controller, root, timers } = controllerDouble(async url => {
+    const path = new URL(url).pathname;
+    if (path === '/api/queue/status') return response(503, {error:'queue unavailable'});
+    if (path === '/api/task/unseen') {
+      attempts++;
+      return attempts === 1 ? response(503, {error:'detail unavailable'}) :
+        response(200, {taskId:'unseen',status:'done',result:{text:'durable result'}});
+    }
+    return response(200,{tasks:[]});
+  });
+  const sockets = installSocketDouble(root);
+  controller.openSocket();
+  await sockets[0].emit('open');
+  await sockets[0].emit('message', {data:JSON.stringify({type:'event',eventType:'task.completed',data:{taskId:'unseen'}})});
+  assert.equal(attempts,1);
+  assert.equal(controller.state.tasks.unseen,undefined);
+  const timer=controller.pollTimer, tick=timers.get(timer); timers.delete(timer);
+  await tick();
+  assert.equal(attempts,2);
+  assert.equal(controller.state.tasks.unseen.result.text,'durable result');
+  controller.stopRealtime();
+});
+
+asyncTest('a connecting socket has fallback polling and a replaced reconnect timer cannot strand another connection', async () => {
+  const { controller, root, timers } = controllerDouble(async () => response(200,{tasks:[]}));
+  const sockets=installSocketDouble(root);
+  controller.openSocket();
+  assert.ok(controller.pollTimer, 'connecting socket needs a fallback poll');
+  sockets[0].emit('close');
+  const oldReconnect=controller.socketReconnectTimer;
+  const retired=timers.get(oldReconnect);
+  controller.openSocket(); // explicit reconnect before old timer fires
+  sockets[1].emit('error');
+  const fresh=controller.socketReconnectTimer;
+  assert.notEqual(fresh,oldReconnect);
+  retired();
+  assert.equal(controller.socketReconnectTimer,fresh);
+  const next=timers.get(fresh);
+  timers.delete(fresh);
+  next();
+  assert.equal(sockets.length,3);
+  controller.stopRealtime();
+});
+
 (async () => {
   await pendingAsyncTests();
   summary();

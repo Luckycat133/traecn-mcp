@@ -79,6 +79,12 @@
         this.socket = null;
         this.socketReconnectTimer = null;
         this.pollTimer = null;
+        this.realtimeAbort = new AbortController();
+        this.realtimeReconcile = null;
+        this.queueReadVersion = 0;
+        this.taskReads = new Map();
+        this.taskRefreshes = new Map();
+        this.pendingTaskRefreshIds = new Set();
         this.reconnectAttempt = 0;
         this.disconnectedByUser = false;
         this.sessionVersion = 0;
@@ -105,6 +111,8 @@
         this.submissionInFlight = false;
         this.sessionAbort.abort();
         this.sessionAbort = new AbortController();
+        this.taskReads.clear();
+        this.pendingTaskRefreshIds.clear();
         this.stopRealtime();
       }
 
@@ -284,11 +292,19 @@
         this.announce('已断开网关并清除当前标签页令牌。');
       }
 
-      stopRealtime() {
-        if (this.socketReconnectTimer) this.root.clearTimeout(this.socketReconnectTimer);
-        if (this.pollTimer) this.root.clearTimeout(this.pollTimer);
-        this.socketReconnectTimer = null;
+      retireRealtimeReads() {
+        if (this.pollTimer !== null) this.root.clearTimeout(this.pollTimer);
         this.pollTimer = null;
+        this.realtimeAbort.abort();
+        this.realtimeAbort = new AbortController();
+        this.realtimeReconcile = null;
+        this.taskRefreshes.clear();
+      }
+
+      stopRealtime() {
+        if (this.socketReconnectTimer !== null) this.root.clearTimeout(this.socketReconnectTimer);
+        this.socketReconnectTimer = null;
+        this.retireRealtimeReads();
         this.subscribedTaskIds.clear();
         if (this.socket) {
           const socket = this.socket;
@@ -323,6 +339,7 @@
           if (!isCurrent() || this.state.connection.auth !== 'ready') return;
 
           const contextRevision = this.contextRevision;
+          const queueReadVersion = ++this.queueReadVersion;
           const requests = [
             ['workspace', '/api/workspace'],
             ['models', '/api/models'],
@@ -340,6 +357,7 @@
             this.loadHistory(1, false, { hydration: true, signal: hydration.signal }),
           ]);
           if (!isCurrent()) return;
+          let queueRefresh = null;
           for (let index = 0; index < requests.length; index += 1) {
             const [kind] = requests[index];
             // A snapshot collected before a confirmed workspace/model/mode/
@@ -347,9 +365,17 @@
             if (contextRevision !== this.contextRevision &&
                 ['workspace', 'models', 'mode', 'conversations'].includes(kind)) continue;
             const result = results[index];
-            if (result.status === 'fulfilled') this.applyHydration(kind, result.value);
-            else this.handleHydrationError(kind, result.reason);
+            if (kind === 'queue' && queueReadVersion !== this.queueReadVersion) continue;
+            if (result.status === 'fulfilled') {
+              const applied = this.applyHydration(kind, result.value, { signal: hydration.signal });
+              if (kind === 'queue') queueRefresh = applied;
+            } else this.handleHydrationError(kind, result.reason);
           }
+          if (queueRefresh) {
+            try { await queueRefresh; }
+            catch (error) { if (isCurrent()) this.handleHydrationError('queue', error); }
+          }
+          if (!isCurrent()) return;
           this.dispatch({
             type: 'CONNECTION',
             connection: { auth: 'ready', lastSuccessAt: Date.now() },
@@ -361,7 +387,7 @@
         }
       }
 
-      applyHydration(kind, payload) {
+      applyHydration(kind, payload, options = {}) {
         if (kind === 'workspace') {
           this.catalog.workspace = payload;
           this.dispatch({
@@ -390,14 +416,7 @@
           this.dispatch({ type: 'CONTEXT', context: { conversation: active?.id || null } });
           return;
         }
-        if (kind === 'queue') {
-          const tasks = Array.isArray(payload?.tasks) ? payload.tasks : [];
-          this.dispatch({ type: 'HYDRATE_TASKS', tasks, authoritativeActive: true });
-          Promise.allSettled(tasks.map((task) => this.fetchTask(task.taskId))).then(() =>
-            this.render()
-          );
-          return;
-        }
+        if (kind === 'queue') return this.reconcileQueueSnapshot(payload, options);
         this.catalog[kind] = payload;
         this.render();
       }
@@ -419,7 +438,7 @@
       mergeHistoryTasks(items) {
         const historyItems = Array.isArray(items) ? items : [];
         for (const item of terminalHistoryTasks(historyItems)) {
-          if (this.state.tasks[item.taskId]) continue;
+          if (this.state.tasks[item.taskId] || State.isPersistencePending(item)) continue;
           this.state = State.reduceState(this.state, { type: 'UPSERT_TASK', task: item });
         }
         for (const item of historyItems) {
@@ -428,9 +447,10 @@
           this.state = State.reduceState(this.state, {
             type: 'UPSERT_TASK',
             task: {
-              ...item,
-              task: item.task || current.message,
+              taskId: item.taskId,
+              task: current.message || item.task || item.message,
               context: current.context,
+              stale: current.stale,
               revision: current._revision,
             },
           });
@@ -463,19 +483,20 @@
         }
       }
 
+      realtimeCurrent(epoch = this.realtimeAbort) {
+        return this.realtimeAbort === epoch && !epoch.signal.aborted &&
+          !this.disconnectedByUser && !this.document.hidden && this.state.connection.auth === 'ready';
+      }
+
       openSocket() {
-        if (
-          this.disconnectedByUser ||
-          this.state.connection.auth !== 'ready' ||
-          this.document.hidden
-        ) {
-          return;
-        }
+        if (!this.realtimeCurrent()) return;
         if (!this.root.WebSocket) {
           this.startFallbackPolling();
           return;
         }
         if (this.socket && this.socket.readyState < 2) return;
+        if (this.socketReconnectTimer !== null) this.root.clearTimeout(this.socketReconnectTimer);
+        this.socketReconnectTimer = null;
         try {
           const protocols = websocketProtocols(this.token, {
             TextEncoder: this.root.TextEncoder,
@@ -484,25 +505,36 @@
           const socket = new this.root.WebSocket(buildWebSocketUrl(this.location), protocols);
           this.socket = socket;
           this.subscribedTaskIds.clear();
-          socket.addEventListener('open', () => {
-            if (this.socket !== socket) return;
-            this.reconnectAttempt = 0;
-            this.dispatch({ type: 'SOCKET_OPEN', at: Date.now() });
-            this.subscribeKnownTasks();
-            if (this.pollTimer) this.root.clearTimeout(this.pollTimer);
-            this.pollTimer = null;
-          });
-          socket.addEventListener('message', (event) => {
-            if (this.socket === socket) this.handleSocketMessage(event.data);
-          });
-          socket.addEventListener('close', () => {
+          const lost = () => {
             if (this.socket !== socket) return;
             this.socket = null;
-            if (this.disconnectedByUser) return;
+            if (this.socketReconnectTimer !== null) this.root.clearTimeout(this.socketReconnectTimer);
+            this.socketReconnectTimer = null;
+            this.retireRealtimeReads();
+            this.subscribedTaskIds.clear();
+            try { if (socket.readyState < 2) socket.close(); } catch { /* socket already gone */ }
+            if (!this.realtimeCurrent()) return;
             this.dispatch({ type: 'SOCKET_CLOSED', attempt: this.reconnectAttempt });
             this.scheduleReconnect();
             this.startFallbackPolling();
+          };
+          socket.addEventListener('open', () => {
+            if (this.socket !== socket || !this.realtimeCurrent()) return;
+            this.reconnectAttempt = 0;
+            if (this.socketReconnectTimer !== null) this.root.clearTimeout(this.socketReconnectTimer);
+            this.socketReconnectTimer = null;
+            // An older fallback read is not proof of the newly opened stream.
+            this.retireRealtimeReads();
+            this.dispatch({ type: 'SOCKET_OPEN', at: Date.now() });
+            this.subscribeKnownTasks();
+            return this.reconcileRealtime();
           });
+          socket.addEventListener('message', (event) => {
+            if (this.socket === socket && this.realtimeCurrent()) {
+              return this.handleSocketMessage(event.data, { signal: this.realtimeAbort.signal });
+            }
+          });
+          socket.addEventListener('close', lost);
           socket.addEventListener('error', () => {
             if (this.socket !== socket) return;
             this.dispatch({
@@ -510,7 +542,10 @@
               code: 'socket_error',
               detail: { attempt: this.reconnectAttempt },
             });
+            lost();
           });
+          // An indefinitely connecting socket cannot suppress HTTP fallback.
+          this.startFallbackPolling();
         } catch (error) {
           if (error instanceof SessionChangedError) return;
           this.dispatch({
@@ -524,74 +559,119 @@
       }
 
       scheduleReconnect() {
-        if (this.disconnectedByUser || this.document.hidden || this.socketReconnectTimer) return;
+        if (!this.realtimeCurrent() || this.socketReconnectTimer !== null) return;
         const delay = reconnectDelay(this.reconnectAttempt);
+        const epoch = this.realtimeAbort;
         this.reconnectAttempt += 1;
-        this.socketReconnectTimer = this.root.setTimeout(() => {
+        const timer = this.root.setTimeout(() => {
+          if (this.socketReconnectTimer !== timer || !this.realtimeCurrent(epoch)) return;
           this.socketReconnectTimer = null;
           this.openSocket();
         }, delay);
+        this.socketReconnectTimer = timer;
       }
 
+      // Keep a low-frequency authoritative sweep even with a healthy socket.
+      // WebSockets are invalidations, not durable delivery: a lost status
+      // notification or a pending terminal confirmation should self-heal.
       startFallbackPolling() {
-        if (
-          this.disconnectedByUser ||
-          this.document.hidden ||
-          this.pollTimer ||
-          this.state.connection.auth !== 'ready'
-        ) {
-          return;
-        }
-        const sessionVersion = this.sessionVersion;
-        const tick = async () => {
-          if (sessionVersion !== this.sessionVersion) return;
+        if (!this.realtimeCurrent() || this.pollTimer !== null || this.realtimeReconcile) return;
+        const epoch = this.realtimeAbort;
+        const connected = this.socket?.readyState === 1;
+        const interval = connected || Date.now() - this.startedAt >= 300000 ? 15000 : 5000;
+        const timer = this.root.setTimeout(() => {
+          if (this.pollTimer !== timer || !this.realtimeCurrent(epoch)) return;
           this.pollTimer = null;
-          if (
-            this.disconnectedByUser ||
-            this.document.hidden ||
-            this.state.connection.auth !== 'ready' ||
-            this.state.connection.socket === 'open'
-          ) {
-            return;
-          }
+          return this.reconcileRealtime();
+        }, interval);
+        this.pollTimer = timer;
+      }
+
+      reconcileRealtime() {
+        const epoch = this.realtimeAbort;
+        if (!this.realtimeCurrent(epoch)) return;
+        if (this.realtimeReconcile) return this.realtimeReconcile;
+        const queueReadVersion = ++this.queueReadVersion;
+        const reconciliation = (async () => {
           try {
-            const queue = await this.request('/api/queue/status');
-            const tasks = Array.isArray(queue?.tasks) ? queue.tasks : [];
-            this.dispatch({ type: 'HYDRATE_TASKS', tasks, authoritativeActive: true });
-            await Promise.allSettled(tasks.map((task) => this.fetchTask(task.taskId)));
+            const queue = await this.request('/api/queue/status', { signal: epoch.signal });
+            if (!this.realtimeCurrent(epoch) || queueReadVersion !== this.queueReadVersion) return;
+            await this.reconcileQueueSnapshot(queue, { signal: epoch.signal });
           } catch (error) {
-            if (error instanceof SessionChangedError) return;
+            if (!this.realtimeCurrent(epoch) || error instanceof SessionChangedError) return;
             this.handleHydrationError('queue', error);
+            if (this.realtimeCurrent(epoch)) await this.readTaskDetails(this.trackedTaskIds(), { signal: epoch.signal });
           }
-          if (
-            sessionVersion !== this.sessionVersion ||
-            this.document.hidden ||
-            this.state.connection.auth !== 'ready' ||
-            this.state.connection.socket === 'open'
-          ) {
-            return;
-          }
-          const interval = Date.now() - this.startedAt < 300000 ? 5000 : 15000;
-          this.pollTimer = this.root.setTimeout(tick, interval);
+        })();
+        this.realtimeReconcile = reconciliation;
+        const finish = () => {
+          if (this.realtimeReconcile !== reconciliation) return;
+          this.realtimeReconcile = null;
+          if (this.realtimeCurrent(epoch)) this.startFallbackPolling();
         };
-        this.pollTimer = this.root.setTimeout(tick, 5000);
+        reconciliation.then(finish, finish);
+        return reconciliation;
+      }
+
+      trackedTaskIds() {
+        return new Set([
+          ...Object.values(this.state.tasks).filter(task => State.isActiveStatus(task.status)).map(task => task.taskId),
+          ...this.pendingTaskRefreshIds
+        ]);
+      }
+
+      async reconcileQueueSnapshot(queue, { signal } = {}) {
+        if (signal?.aborted) return;
+        if (!Array.isArray(queue?.tasks)) throw new Error('Invalid queue snapshot');
+        // Missing from the active queue does not mean missing from history.
+        // Carry every previously active task into the detail-read union.
+        const ids = this.trackedTaskIds();
+        const tasks = queue.tasks.filter(task => typeof task?.taskId === 'string' && task.taskId);
+        for (const task of tasks) ids.add(task.taskId);
+        this.dispatch({ type: 'HYDRATE_TASKS', tasks, authoritativeActive: true, discoveryOnly: true });
+        this.subscribeKnownTasks();
+        await this.readTaskDetails(ids, { signal });
+        if (!signal?.aborted) this.subscribeKnownTasks();
+      }
+
+      async readTaskDetails(ids, { signal } = {}) {
+        const remaining = ids.values();
+        const worker = async () => {
+          for (const taskId of remaining) {
+            if (signal?.aborted) return;
+            await this.fetchTask(taskId, { signal });
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(4, ids.size) }, worker));
       }
 
       subscribeKnownTasks() {
         if (!this.socket || this.socket.readyState !== 1) return;
         for (const task of Object.values(this.state.tasks)) {
           if (State.isActiveStatus(task.status)) this.subscribeTask(task.taskId);
+          else if (State.isTerminalStatus(task.status)) this.unsubscribeTask(task.taskId);
         }
       }
 
       subscribeTask(taskId) {
         if (!taskId || !this.socket || this.socket.readyState !== 1) return;
         if (this.subscribedTaskIds.has(taskId)) return;
-        this.socket.send(JSON.stringify({ type: 'subscribe', taskId }));
-        this.subscribedTaskIds.add(taskId);
+        try {
+          this.socket.send(JSON.stringify({ type: 'subscribe', taskId }));
+          this.subscribedTaskIds.add(taskId);
+        } catch { /* retry during reconciliation */ }
       }
 
-      async handleSocketMessage(raw) {
+      unsubscribeTask(taskId) {
+        if (!this.subscribedTaskIds.has(taskId) || this.socket?.readyState !== 1) return;
+        try {
+          this.socket.send(JSON.stringify({ type: 'unsubscribe', taskId }));
+          this.subscribedTaskIds.delete(taskId);
+        } catch { /* retry during reconciliation or clear on socket close */ }
+      }
+
+      async handleSocketMessage(raw, { signal = this.realtimeAbort.signal } = {}) {
+        if (signal.aborted) return;
         let event;
         try {
           event = JSON.parse(String(raw));
@@ -604,25 +684,54 @@
           return;
         }
         const classified = State.classifySocketEvent(event);
-        const previousStatus = classified.taskId
-          ? this.state.tasks[classified.taskId]?.status
-          : null;
         this.state = State.reduceSocketEvent(this.state, event);
-        if (classified.kind === 'refresh' && classified.taskId) {
-          await this.fetchTask(classified.taskId);
-        } else {
-          this.render();
-        }
-        const nextStatus = classified.taskId ? this.state.tasks[classified.taskId]?.status : null;
-        if (nextStatus && nextStatus !== previousStatus) {
-          this.announceStatus(classified.taskId, nextStatus);
+        this.render();
+        if (classified.taskId && (classified.kind === 'task' || classified.kind === 'refresh')) {
+          await this.queueTaskRefresh(classified.taskId, signal);
         }
       }
 
-      async fetchTask(taskId) {
-        if (!taskId) return null;
+      queueTaskRefresh(taskId, signal) {
+        // A terminal event for an unseen task can disappear from the active
+        // list immediately. Retain its identity until a detail read succeeds.
+        this.pendingTaskRefreshIds.add(taskId);
+        const existing = this.taskRefreshes.get(taskId);
+        if (existing?.signal === signal) {
+          existing.dirty = true;
+          return existing.promise;
+        }
+        const refresh = { signal, dirty: true, promise: null };
+        this.taskRefreshes.set(taskId, refresh);
+        refresh.promise = (async () => {
+          // A burst of socket hints needs at most one in-flight read per task
+          // and one trailing refresh. A superseded read must not publish.
+          while (refresh.dirty && !signal.aborted) {
+            refresh.dirty = false;
+            await this.fetchTask(taskId, { signal, isFresh: () => !refresh.dirty });
+          }
+        })();
+        const finish = () => {
+          if (this.taskRefreshes.get(taskId) === refresh) this.taskRefreshes.delete(taskId);
+        };
+        refresh.promise.then(finish, finish);
+        return refresh.promise;
+      }
+
+      async fetchTask(taskId, { signal, isFresh = () => true } = {}) {
+        if (!taskId || signal?.aborted) return null;
+        const sessionVersion = this.sessionVersion;
+        const latest = new AbortController();
+        this.taskReads.get(taskId)?.abort();
+        this.taskReads.set(taskId, latest);
+        const readSignal = signal ? AbortSignal.any([signal, latest.signal]) : latest.signal;
+        const isCurrent = () => !readSignal.aborted && sessionVersion === this.sessionVersion &&
+          this.taskReads.get(taskId) === latest && isFresh();
         try {
-          const payload = await this.request(`/api/task/${encodeURIComponent(taskId)}`);
+          const payload = await this.request(`/api/task/${encodeURIComponent(taskId)}`, { signal: readSignal });
+          if (!isCurrent()) return null;
+          if (payload?.taskId !== taskId || typeof payload.status !== 'string' || !payload.status.trim()) {
+            throw new Error('Invalid task detail identity or status');
+          }
           const prior = this.state.tasks[taskId];
           const draft = this.taskDrafts.get(taskId);
           const history = this.state.history.items.find((item) => item.taskId === taskId);
@@ -637,20 +746,25 @@
             context: draft?.context || prior?.context || history?.context,
           };
           const oldStatus = prior?.status;
-          this.dispatch({ type: 'UPSERT_TASK', task });
+          this.pendingTaskRefreshIds.delete(taskId);
+          this.dispatch({ type: 'UPSERT_TASK', task, authoritative: true });
           const newStatus = this.state.tasks[taskId]?.status;
           if (newStatus && newStatus !== oldStatus) this.announceStatus(taskId, newStatus);
           if (State.isTerminalStatus(newStatus)) {
             this.taskDrafts.delete(taskId);
-            this.loadHistory(1, false);
+            this.unsubscribeTask(taskId);
+            if (!State.isTerminalStatus(oldStatus)) this.loadHistory(1, false);
+          } else if (State.isActiveStatus(newStatus)) {
+            this.subscribeTask(taskId);
           }
           return task;
         } catch (error) {
-          if (error instanceof SessionChangedError) return;
-          if (!(error instanceof ApiError && error.status === 404)) {
-            this.handleHydrationError('task', error);
-          }
+          if (!isCurrent() || error instanceof SessionChangedError) return null;
+          this.dispatch({ type: 'MARK_TASK_STALE', taskId });
+          if (!(error instanceof ApiError && error.status === 404)) this.handleHydrationError('task', error);
           return null;
+        } finally {
+          if (this.taskReads.get(taskId) === latest) this.taskReads.delete(taskId);
         }
       }
 

@@ -12,6 +12,8 @@
  * continue to work unchanged.
  */
 
+const { taskStatusProjection } = require('../task-state-projection');
+
 const ROUTES = [
     {
       "method": "GET",
@@ -38,10 +40,9 @@ async function handleQueueStatus(req, res, ctx) {
 }
 function handleQueueStatusList(req, res, ctx) {
   const tasks = Array.from(ctx.taskQueue.entries())
-    .filter(([, t]) => !ctx._isTerminalTaskStatus(t.status))
     .map(([id, t]) => ({
     taskId: id,
-    status: t.status,
+    ...taskStatusProjection(t),
     createdAt: t.createdAt,
     currentModel: t.currentModel || null,
     fallbackModels: t.fallbackModels || [],
@@ -49,10 +50,9 @@ function handleQueueStatusList(req, res, ctx) {
     nextModelProbeAt: t.nextModelProbeAt || null,
     modelProbeResults: t.modelProbeResults || [],
     submittedToTrae: t.submittedToTrae === true,
-    submittedAt: t.submittedAt || null,
-    result: t.status === 'done' ? t.result : undefined,
-    error: t.status === 'error' ? t.error : undefined
-    }));
+    submittedAt: t.submittedAt || null
+    }))
+    .filter(task => !ctx._isTerminalTaskStatus(task.status));
   ctx._json(req, res, { tasks });
 }
 

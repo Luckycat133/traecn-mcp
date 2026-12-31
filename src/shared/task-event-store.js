@@ -7,6 +7,7 @@ const path = require('path');
 const { EventEmitter } = require('events');
 const { SnapshotStore } = require('./snapshot-store');
 const { getEnvWithFallback, parsePositiveInt } = require('./utils');
+const { eventSequence, eventCursor } = require('./task-event-cursor');
 
 const TASK_EVENT_STORE_SCHEMA_VERSION = 2;
 const CHECKSUM_ALGORITHM = 'sha256';
@@ -22,12 +23,6 @@ function defaultPersistencePath() {
     return path.join(os.homedir(), 'Library', 'Application Support', 'TRAECNclaw', 'task-events.json');
   }
   return path.join(os.homedir(), '.traecnclaw', 'task-events.json');
-}
-
-function eventSequence(eventId) {
-  const match = typeof eventId === 'string' && eventId.match(/^evt_([1-9]\d*)$/);
-  const value = match ? Number(match[1]) : 0;
-  return Number.isSafeInteger(value) && value > 0 ? value : 0;
 }
 
 function normalizeClientId(clientId) {
@@ -50,6 +45,8 @@ class TaskEventStore extends SnapshotStore {
     this.maxEvents = parsePositiveInt(options.maxEvents, 1000);
     this.events = [];
     this.acknowledged = Object.create(null);
+    this.emptyClientRegistrations = new Set();
+    this.emptyClientRegistrationRecoveryRequired = false;
     this.sequence = 0;
     this._pendingSnapshot = null;
     this._restoreBlocked = false;
@@ -84,7 +81,24 @@ class TaskEventStore extends SnapshotStore {
 
     const primary = this._loadCandidate(primaryPath, 'primary');
     if (primary) {
-      this._applyDocument(primary.document);
+      this._applyDocument(primary.document, primary.registrationError);
+      if (primary.registrationError || !primary.document.emptyClientRegistrations) {
+        // The original v2 event payload is valid. Recover only independently
+        // proven zero registrations from the previous snapshot; never replace
+        // the newer event list or guess which other client IDs were registered.
+        // An older binary can also rewrite v2 without its optional extension.
+        const previous = this._readCandidate(backupPath);
+        if (previous.ok && !previous.registrationError) {
+          const priorExtension = previous.document.emptyClientRegistrations;
+          for (const id of priorExtension?.clientIds || []) {
+            if (!Object.prototype.hasOwnProperty.call(this.acknowledged, id)) {
+              this.emptyClientRegistrations.add(id);
+              this.emptyClientRegistrationRecoveryRequired = true;
+            }
+          }
+          if (priorExtension?.recoveryRequired) this.emptyClientRegistrationRecoveryRequired = true;
+        }
+      }
       this._removeIfExists(tempPath);
       this._removeIfExists(`${backupPath}.tmp`);
       if (primary.legacy) this._rewriteRecoveredSnapshot('legacy');
@@ -93,7 +107,7 @@ class TaskEventStore extends SnapshotStore {
 
     const backup = this._loadCandidate(backupPath, 'backup');
     if (backup) {
-      this._applyDocument(backup.document);
+      this._applyDocument(backup.document, backup.registrationError);
       // Each committed log rotation adds at most one event. The missing
       // primary may already have exposed its next ID to a client; reserve
       // that ID instead of reusing it for a different event.
@@ -107,7 +121,7 @@ class TaskEventStore extends SnapshotStore {
     const temp = this._loadCandidate(tempPath, 'temp');
     if (temp) {
       this._recoveryTempPath = tempPath;
-      this._applyDocument(temp.document);
+      this._applyDocument(temp.document, temp.registrationError);
       this._removeIfExists(`${backupPath}.tmp`);
       this._rewriteRecoveredSnapshot('temp');
       return;
@@ -158,7 +172,8 @@ class TaskEventStore extends SnapshotStore {
       lastPersistError: this.lastPersistError ? { ...this.lastPersistError } : null,
       lastLoadError: this.lastLoadError ? { ...this.lastLoadError } : null,
       lastRecovery: this.lastRecovery ? { ...this.lastRecovery } : null,
-      durabilityDegraded: this.eventStoreWritable === false
+      emptyClientRegistrationRecoveryRequired: this.emptyClientRegistrationRecoveryRequired,
+      durabilityDegraded: this.emptyClientRegistrationRecoveryRequired || this.eventStoreWritable === false
         || (this.lastLoadError !== null && this.lastRecovery === null)
     };
   }
@@ -168,6 +183,7 @@ class TaskEventStore extends SnapshotStore {
       sequence: this.sequence,
       events: this.events.slice(),
       acknowledged: Object.assign(Object.create(null), this.acknowledged),
+      emptyClientRegistrations: new Set(this.emptyClientRegistrations)
     };
   }
 
@@ -175,6 +191,7 @@ class TaskEventStore extends SnapshotStore {
     this.sequence = state.sequence;
     this.events = state.events.slice();
     this.acknowledged = Object.assign(Object.create(null), state.acknowledged);
+    this.emptyClientRegistrations = new Set(state.emptyClientRegistrations);
   }
 
   _commitMutation(previous, operation) {
@@ -246,13 +263,15 @@ class TaskEventStore extends SnapshotStore {
 
   list(options = {}) {
     const clientId = normalizeClientId(options.clientId);
-    const clientKnown = Object.prototype.hasOwnProperty.call(this.acknowledged, clientId);
-    const acknowledgedCursor = clientKnown ? this.acknowledged[clientId] : null;
+    const hasAcknowledgedEvent = Object.prototype.hasOwnProperty.call(this.acknowledged, clientId);
+    const clientKnown = hasAcknowledgedEvent || this.emptyClientRegistrations.has(clientId);
+    const acknowledgedCursor = hasAcknowledgedEvent ? this.acknowledged[clientId] : null;
     const afterSequence = this._effectiveCursor(clientId, options.after);
     const limit = Math.min(parsePositiveInt(options.limit, 20), 100);
     const events = this.events
       .filter(event => eventSequence(event.eventId) > afterSequence)
-      .slice(0, limit);
+      .slice(0, limit)
+      .map(event => ({ ...event }));
     const lastReturnedSequence = events.length > 0
       ? eventSequence(events[events.length - 1].eventId)
       : afterSequence;
@@ -260,8 +279,15 @@ class TaskEventStore extends SnapshotStore {
       clientId,
       clientKnown,
       acknowledgedCursor,
+      ...(this.emptyClientRegistrationRecoveryRequired ? { registrationStateUnavailable: true } : {}),
       events,
-      cursor: events.length > 0 ? events[events.length - 1].eventId : (afterSequence > 0 ? `evt_${afterSequence}` : null),
+      // Capture the high-water for this exact read. First-time consumers
+      // can baseline without accidentally swallowing arrivals during a
+      // multi-page scan; a reconnect can explicitly detect a rewound log.
+      latestCursor: eventCursor(this.sequence),
+      effectiveAfterCursor: eventCursor(afterSequence),
+      cursorReset: eventSequence(options.after) > this.sequence,
+      cursor: events.length > 0 ? events[events.length - 1].eventId : eventCursor(afterSequence),
       hasMore: this.events.some(event => eventSequence(event.eventId) > lastReturnedSequence)
     };
   }
@@ -277,7 +303,7 @@ class TaskEventStore extends SnapshotStore {
     return Math.max(acknowledgedSequence, safeRequestedSequence);
   }
 
-  ack(clientId, eventId) {
+  ack(clientId, eventId, options = {}) {
     const normalizedClientId = normalizeClientId(clientId);
     if (!this._confirmPendingMutation().ok) {
       return {
@@ -285,6 +311,23 @@ class TaskEventStore extends SnapshotStore {
         eventId: this.acknowledged[normalizedClientId] || null,
         error: 'TASK_EVENT_STORE_UNAVAILABLE'
       };
+    }
+    // Explicit genesis registration is a durable acknowledgement of no
+    // events. It distinguishes a returning client from a brand new client
+    // without swallowing an event appended between list and registration.
+    if (eventId === null && options.baseline === true) {
+      if (!Object.prototype.hasOwnProperty.call(this.acknowledged, normalizedClientId) &&
+          !this.emptyClientRegistrations.has(normalizedClientId)) {
+        if (this.emptyClientRegistrationRecoveryRequired) {
+          return { acknowledged: false, clientId: normalizedClientId, eventId: null, error: 'TASK_EVENT_REGISTRATION_RECOVERY_REQUIRED' };
+        }
+        const previous = this._snapshotState();
+        this.emptyClientRegistrations.add(normalizedClientId);
+        if (!this._commitMutation(previous, { kind: 'ack', clientId: normalizedClientId, eventId: null })) {
+          return { acknowledged: false, clientId: normalizedClientId, eventId: null, error: 'TASK_EVENT_STORE_UNAVAILABLE' };
+        }
+      }
+      return { acknowledged: true, clientId: normalizedClientId, eventId: this.acknowledged[normalizedClientId] || null };
     }
     const nextSequence = eventSequence(eventId);
     if (nextSequence <= 0 || nextSequence > this.sequence) {
@@ -294,6 +337,7 @@ class TaskEventStore extends SnapshotStore {
     if (nextSequence > currentSequence) {
       const previous = this._snapshotState();
       this.acknowledged[normalizedClientId] = eventId;
+      this.emptyClientRegistrations.delete(normalizedClientId);
       if (!this._commitMutation(previous, { kind: 'ack', clientId: normalizedClientId, eventId })) {
         return {
           acknowledged: false,
@@ -321,12 +365,31 @@ class TaskEventStore extends SnapshotStore {
       algorithm: CHECKSUM_ALGORITHM,
       digest: this._checksum(payload, serializedPayload)
     };
-    return `${serializedPayload.slice(0, -1)},"checksum":${JSON.stringify(checksum)}}\n`;
+    // Keep the original v2 payload/checksum readable by older binaries.
+    // An optional independently checksummed extension records only clients
+    // whose confirmed baseline is still zero. The digest binds the extension
+    // to precisely this primary event snapshot.
+    const clientIds = [...this.emptyClientRegistrations].sort();
+    const recovery = this.emptyClientRegistrationRecoveryRequired ? { recoveryRequired: true } : {};
+    const extension = clientIds.length || recovery.recoveryRequired ? {
+      clientIds,
+      ...recovery,
+      checksum: {
+        algorithm: CHECKSUM_ALGORITHM,
+        digest: this._checksum({ eventChecksum: checksum.digest, clientIds, ...recovery })
+      }
+    } : null;
+    const extra = extension ? `,"emptyClientRegistrations":${JSON.stringify(extension)}` : '';
+    return `${serializedPayload.slice(0, -1)},"checksum":${JSON.stringify(checksum)}${extra}}\n`;
   }
 
-  _applyDocument(document = {}) {
+  _applyDocument(document = {}, registrationError = false) {
     this.events = document.events.slice();
     this.acknowledged = Object.assign(Object.create(null), document.acknowledged);
+    const extension = document.schemaVersion === TASK_EVENT_STORE_SCHEMA_VERSION && !registrationError
+      ? document.emptyClientRegistrations : null;
+    this.emptyClientRegistrations = new Set(extension?.clientIds || []);
+    this.emptyClientRegistrationRecoveryRequired = registrationError || extension?.recoveryRequired === true;
     this.sequence = document.sequence;
   }
 
@@ -369,7 +432,11 @@ class TaskEventStore extends SnapshotStore {
       if (!matches) {
         return { ok: false, error: `checksum mismatch in ${path.basename(filePath)}` };
       }
-      return { ok: true, document: parsed, legacy: false };
+      // Extension corruption does not invalidate the independently checked
+      // original event payload. Keep its events and fail closed on uncertain
+      // client baselines rather than rolling the whole log back.
+      const registrationError = !this._validEmptyClientRegistrations(parsed, expected);
+      return { ok: true, document: parsed, legacy: false, registrationError };
     } catch (error) {
       return this._candidateReadFailure(error);
     }
@@ -395,6 +462,24 @@ class TaskEventStore extends SnapshotStore {
       const sequence = eventSequence(eventId);
       return sequence > 0 && sequence <= document.sequence;
     });
+  }
+
+  _validEmptyClientRegistrations(document, eventChecksum) {
+    if (!Object.prototype.hasOwnProperty.call(document, 'emptyClientRegistrations')) return true;
+    const extension = document.emptyClientRegistrations;
+    const ids = extension?.clientIds;
+    const digest = extension?.checksum?.digest;
+    if (!Array.isArray(ids) || extension?.checksum?.algorithm !== CHECKSUM_ALGORITHM ||
+        typeof digest !== 'string' || !/^[a-f0-9]{64}$/.test(digest) ||
+        (Object.prototype.hasOwnProperty.call(extension, 'recoveryRequired') && extension.recoveryRequired !== true)) return false;
+    const seen = new Set();
+    for (const id of ids) {
+      if (typeof id !== 'string' || !id.trim() || id !== normalizeClientId(id) || seen.has(id) ||
+          Object.prototype.hasOwnProperty.call(document.acknowledged, id)) return false;
+      seen.add(id);
+    }
+    const recovery = extension.recoveryRequired ? { recoveryRequired: true } : {};
+    return digest === this._checksum({ eventChecksum, clientIds: ids, ...recovery });
   }
 
   _checksum(payload, serialized = JSON.stringify(payload)) {

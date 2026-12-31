@@ -84,7 +84,8 @@
   }
 
   function isPersistencePending(task) {
-    return task?.statePersistencePending === true || task?.cancelPersistencePending === true;
+    return task?.statePersistencePending === true || task?.cancelPersistencePending === true ||
+      task?.acceptancePersistencePending === true || task?.submissionPending === true;
   }
 
   function normalizeOption(option) {
@@ -139,7 +140,7 @@
   function normalizeResult(payload, previous = null) {
     const value = asObject(payload);
     const explicit = hasOwn(value, 'result') ? value.result : previous;
-    if (explicit === null || explicit === undefined) return previous || null;
+    if (explicit === null || explicit === undefined) return null;
     if (typeof explicit === 'string') {
       return { text: explicit, stable: null, elapsedMs: null, timedOut: false };
     }
@@ -155,16 +156,22 @@
     };
   }
 
+  function explicitInteractionIdentity(payload) {
+    const result = asObject(payload.result);
+    if (hasOwn(payload, 'interactionRequestId')) return asString(payload.interactionRequestId);
+    if (hasOwn(result, 'interactionRequestId')) return asString(result.interactionRequestId);
+    return undefined;
+  }
+
   function normalizeInteraction(payload, status, previous = null) {
     if (status !== 'approval_required') return null;
     const value = asObject(payload);
     const result = asObject(value.result);
-    const prior = asObject(previous);
+    const identity = explicitInteractionIdentity(value);
+    const prior = identity !== undefined && identity !== previous?.interactionRequestId
+      ? {} : asObject(previous);
     return {
-      interactionRequestId: asString(
-        value.interactionRequestId || result.interactionRequestId,
-        prior.interactionRequestId || null
-      ),
+      interactionRequestId: identity === undefined ? prior.interactionRequestId || null : identity,
       dialogType: asString(result.dialogType || value.dialogType, prior.dialogType || null),
       question: asString(result.question || value.question, prior.question || null),
       command: asString(result.command || value.command, prior.command || null),
@@ -190,7 +197,7 @@
     );
   }
 
-  function normalizeTask(payload, previous = null) {
+  function normalizeTask(payload, previous = null, { authoritative = false } = {}) {
     const value = asObject(payload);
     const prior = asObject(previous);
     const taskId = asString(value.taskId || value.id, prior.taskId || null);
@@ -205,13 +212,19 @@
       hasOwn(value, 'cancelPersistencePending') || snapshotUpdate
         ? value.cancelPersistencePending === true
         : prior.cancelPersistencePending === true;
-    const pending = statePersistencePending || cancelPersistencePending;
+    const acceptancePersistencePending =
+      hasOwn(value, 'acceptancePersistencePending') || snapshotUpdate
+        ? value.acceptancePersistencePending === true : prior.acceptancePersistencePending === true;
+    const submissionPending =
+      hasOwn(value, 'submissionPending') || snapshotUpdate
+        ? value.submissionPending === true : prior.submissionPending === true;
+    const pending = statePersistencePending || cancelPersistencePending || acceptancePersistencePending || submissionPending;
     let status = normalizeStatus(value.status, prior.status || 'unknown');
     if (pending && isTerminalStatus(status)) {
       status = isActiveStatus(prior.status) ? prior.status : 'executing';
     }
     const revision = taskRevision(value, prior);
-    if (prior.taskId && revision && prior._revision && revision < prior._revision) return previous;
+    if (!authoritative && prior.taskId && revision && prior._revision && revision < prior._revision) return previous;
     if (prior.taskId && isTerminalStatus(prior.status) && !isTerminalStatus(status))
       return previous;
 
@@ -219,14 +232,17 @@
       ? value.createdAt
       : prior.createdAt || value.timestamp || null;
     const createdAtMs = toTimestamp(createdAt, asNumber(value.createdAtMs, prior.createdAtMs || 0));
-    const result = normalizeResult(value, prior.result || null);
+    const identity = explicitInteractionIdentity(value);
+    const identityChanged = identity !== undefined && identity !== prior.interaction?.interactionRequestId;
+    const resetResult = authoritative || identityChanged || (snapshotUpdate && status !== prior.status);
+    const result = pending ? null : normalizeResult(value, resetResult ? null : prior.result || null);
     const message = asString(
       value.task || value.message || value.title || value.summary,
       prior.message || null
     );
-    const error = hasOwn(value, 'error')
+    const error = pending ? null : hasOwn(value, 'error')
       ? asString(value.error || asObject(value.error).message)
-      : prior.error || null;
+      : resetResult ? null : prior.error || null;
 
     return {
       ...prior,
@@ -242,9 +258,11 @@
       error,
       statePersistencePending,
       cancelPersistencePending,
+      acceptancePersistencePending,
+      submissionPending,
       reviewRequired: value.reviewRequired === true || status === 'awaiting_review',
       context: normalizeContext(value, prior.context),
-      interaction: pending ? null : normalizeInteraction(value, status, prior.interaction),
+      interaction: pending ? null : normalizeInteraction(value, status, authoritative || identityChanged ? null : prior.interaction),
       queueDetails: hasOwn(value, 'queueDetails')
         ? asObject(value.queueDetails)
         : prior.queueDetails || null,
@@ -294,11 +312,11 @@
     };
   }
 
-  function withTask(state, payload) {
+  function withTask(state, payload, options = {}) {
     const taskId = asString(asObject(payload).taskId || asObject(payload).id);
     if (!taskId) return state;
     const previous = state.tasks[taskId] || null;
-    const task = normalizeTask(payload, previous);
+    const task = normalizeTask(payload, previous, options);
     if (!task || task === previous) return state;
     return {
       ...state,
@@ -373,14 +391,23 @@
           },
         };
       case 'UPSERT_TASK':
-        return withTask(state, input.task);
+        return withTask(state, input.task, { authoritative: input.authoritative === true });
+      case 'MARK_TASK_STALE': {
+        const task = state.tasks[input.taskId];
+        if (!task || isTerminalStatus(task.status) || task.stale) return state;
+        return { ...state, tasks: { ...state.tasks, [task.taskId]: { ...task, stale: true } } };
+      }
       case 'HYDRATE_TASKS': {
         let next = state;
         const seen = new Set();
         for (const payload of Array.isArray(input.tasks) ? input.tasks : []) {
           const taskId = asString(asObject(payload).taskId || asObject(payload).id);
           if (taskId) seen.add(taskId);
-          next = withTask(next, { ...asObject(payload), stale: false });
+          // A queue list is discovery, not a complete status/interaction read.
+          // Existing detailed snapshots must not be overwritten by an older
+          // list response or lose pending flags while a detail read is underway.
+          if (input.discoveryOnly && next.tasks[taskId]) continue;
+          next = withTask(next, { ...asObject(payload), stale: input.discoveryOnly === true });
         }
         if (input.authoritativeActive === true) {
           const tasks = { ...next.tasks };
@@ -490,6 +517,9 @@
     const taskId = asString(nested.taskId || value.taskId);
 
     if (eventType === 'connected') return { kind: 'connected', taskId: null, payload: null };
+    if (eventType === 'subscribed' && value.status === 'not_found') {
+      return { kind: 'refresh', taskId, payload: { taskId } };
+    }
     if (eventType === 'subscribed' || eventType === 'unsubscribed' || eventType === 'pong') {
       return { kind: 'control', taskId, payload: null };
     }
@@ -501,6 +531,13 @@
       eventType === 'approvalRequired' ||
       eventType === 'task_completed' ||
       eventType === 'task_failed' ||
+      eventType === 'task.completed' ||
+      eventType === 'task.error' ||
+      eventType === 'task.cancelled' ||
+      eventType === 'task.queue_timeout' ||
+      eventType === 'task.review_rejected' ||
+      eventType === 'task.review_required' ||
+      eventType === 'task.approval_required' ||
       eventType === 'task_cancelled' ||
       eventType === 'review_required'
     ) {
@@ -521,11 +558,8 @@
     if (classified.kind === 'connected') {
       return reduceState(state, { type: 'SOCKET_OPEN', at: Date.now() });
     }
-    if (classified.kind === 'task') {
-      return reduceState(state, { type: 'UPSERT_TASK', task: classified.payload });
-    }
-    if (classified.kind === 'refresh' && classified.taskId) {
-      return reduceState(state, { type: 'UPSERT_TASK', task: classified.payload });
+    if (classified.kind === 'task' || classified.kind === 'refresh') {
+      return reduceState(state, { type: 'MARK_TASK_STALE', taskId: classified.taskId });
     }
     if (classified.kind === 'unknown') {
       return reduceState(state, {

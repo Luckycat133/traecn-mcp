@@ -203,7 +203,7 @@ asyncTest('TaskSubscriptionPump never emits another task result', async () => {
     },
     async ackTaskEvent(clientId, eventId) {
       calls.push(['ack', clientId, eventId]);
-      return { data: { acknowledged: true } };
+      return { data: { acknowledged: true, clientId, eventId } };
     }
   };
   const pump = new TaskSubscriptionPump({
@@ -271,7 +271,7 @@ asyncTest('TaskSubscriptionPump baselines history before emitting the current ta
     },
     async ackTaskEvent(clientId, eventId) {
       calls.push(['ack', clientId, eventId]);
-      return { data: { acknowledged: true } };
+      return { data: { acknowledged: true, clientId, eventId } };
     }
   };
   const pump = new TaskSubscriptionPump({

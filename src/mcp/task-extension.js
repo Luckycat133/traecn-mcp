@@ -102,7 +102,7 @@ function gatewayToolResult(snapshot = {}) {
 }
 
 function hasPendingTaskPersistence(snapshot) {
-  return Boolean(snapshot?.statePersistencePending || snapshot?.cancelPersistencePending);
+  return Boolean(snapshot?.statePersistencePending || snapshot?.cancelPersistencePending || snapshot?.acceptancePersistencePending || snapshot?.submissionPending);
 }
 
 function taskInputDescriptor(snapshot = {}) {
@@ -276,14 +276,14 @@ class McpTaskAdapter {
     return { resultType: 'task', ...seed };
   }
 
-  async _getGatewaySnapshot(taskId) {
+  async _getGatewaySnapshot(taskId, options = {}) {
     const normalizedTaskId = typeof taskId === 'string' ? taskId.trim() : '';
     if (!normalizedTaskId) throw new McpProtocolError(-32602, 'taskId is required');
-    const response = await this._requestGateway('getTaskStatus', normalizedTaskId);
+    const response = await this._requestGateway('getTaskStatus', normalizedTaskId, ...(options.signal ? [{ signal: options.signal }] : []));
     if (Number(response?.status) === 404) {
       throw new McpProtocolError(-32602, `Failed to retrieve task: ${normalizedTaskId} was not found`);
     }
-    if (Number(response?.status) >= 400) {
+    if (response?.status !== undefined && Number(response.status) !== 200) {
       throw new McpProtocolError(-32603, 'Failed to retrieve task from the gateway');
     }
     const snapshot = response && response.data !== undefined ? response.data : response;
@@ -296,8 +296,8 @@ class McpTaskAdapter {
     return { ...snapshot, taskId: normalizedTaskId };
   }
 
-  async get(taskId) {
-    return detailedTaskFromGateway(await this._getGatewaySnapshot(taskId));
+  async get(taskId, options = {}) {
+    return detailedTaskFromGateway(await this._getGatewaySnapshot(taskId, options));
   }
 
   _assertMutationSucceeded(response, action) {

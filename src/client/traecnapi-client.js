@@ -132,10 +132,13 @@ class TraeCNApiClient {
     return this._request('GET', `/api/task-events?${params.toString()}`, null, options);
   }
 
-  async ackTaskEvent(clientId, eventId) {
+  async ackTaskEvent(clientId, eventId, options = {}) {
     if (!clientId) throw new Error('clientId is required');
-    if (!eventId) throw new Error('eventId is required');
-    return this._request('POST', '/api/task-events/ack', { clientId, eventId });
+    const genesis = eventId === null && options.baseline === true;
+    if (!eventId && !genesis) throw new Error('eventId is required');
+    return this._request('POST', '/api/task-events/ack', {
+      clientId, eventId, ...(genesis ? { baseline: true } : {})
+    }, options);
   }
 
   async createConfirmationPlan(command, params = {}, options = {}) {
@@ -259,9 +262,9 @@ class TraeCNApiClient {
 
   async getTaskStatus(taskId, options = {}) {
     const path = '/api/task/' + encodeURIComponent(taskId);
-    if (!options.detailLevel || options.detailLevel === 'result') return this._request('GET', path);
+    if (!options.detailLevel || options.detailLevel === 'result') return this._request('GET', path, null, options);
     const params = new URLSearchParams({ detailLevel: options.detailLevel });
-    return this._request('GET', `${path}?${params.toString()}`);
+    return this._request('GET', `${path}?${params.toString()}`, null, options);
   }
 
   async waitForTask(taskId, options = {}) {

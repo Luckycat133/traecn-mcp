@@ -35,7 +35,10 @@
 
     function taskStatusLabel(task) {
       if (State.isPersistencePending(task)) {
-        return task.cancelPersistencePending ? '取消等待确认' : '等待保存状态';
+        if (task.cancelPersistencePending) return '取消等待确认';
+        if (task.acceptancePersistencePending) return '任务接收等待确认';
+        if (task.submissionPending) return '提交等待确认';
+        return '等待保存状态';
       }
       return STATUS_LABELS[task.status] || task.status;
     }

@@ -22,6 +22,9 @@ function durabilitySubStoreSchema(writableKey) {
       lastPersistError: { type: 'object', nullable: true },
       lastLoadError: { type: 'object', nullable: true },
       lastRecovery: { type: 'object', nullable: true },
+      ...(writableKey === 'eventStoreWritable' ? {
+        emptyClientRegistrationRecoveryRequired: { type: 'boolean', description: 'Uncertain zero-cursor registrations are blocked pending recovery; independently valid event records remain readable.' },
+      } : {}),
       durabilityDegraded: { type: 'boolean' },
     },
   };

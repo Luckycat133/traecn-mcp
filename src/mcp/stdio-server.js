@@ -5,9 +5,11 @@
  * 从 mcp-server.js 拆分，保持单一职责。
  */
 
+const crypto = require('crypto');
 const { createMcpHandlers, envContext } = require('./handler');
 const { setTimeout: sleep } = require('timers/promises');
 const { TraeCNApiClient } = require('../client/traecnapi-client');
+const { eventSequence, eventCursor } = require('../shared/task-event-cursor');
 const { McpProtocolError, assertModernRequest, isModernRequest, modernResult, requestMeta } = require('./protocol');
 const {
   SUBSCRIPTION_ID_META_KEY,
@@ -25,6 +27,7 @@ const TASK_EVENT_FIELDS = Object.freeze([
   'attentionRequired',
   'resultAvailable',
   'sessionId',
+  'interactionRequestId',
   'summary'
 ]);
 
@@ -194,12 +197,12 @@ function isJsonRpcNotification(message) {
 
 function stableMcpClientId(clientInfo = {}, env = process.env) {
   const configured = String(env.TRAECN_MCP_CLIENT_ID || '').trim();
-  if (configured) return configured;
+  if (configured) return configured.slice(0, 200);
   const name = String(clientInfo.name || '').trim().toLowerCase();
   const normalized = name
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '');
-  return normalized || 'traecn-mcp-client';
+  return normalized.slice(0, 200) || 'traecn-mcp-client';
 }
 
 function taskEventNotification(event = {}) {
@@ -241,8 +244,90 @@ function subscriptionClosedResult(subscriptionId) {
 
 function assertTaskEventResponse(response, operation) {
   if (response?.status !== undefined && Number(response.status) !== 200) {
-    throw new Error(`Task event ${operation} failed with HTTP ${response.status}`);
+    const error = new Error(`Task event ${operation} failed with HTTP ${response.status}`);
+    error.status = Number(response.status);
+    throw error;
   }
+}
+
+function responsePayload(response) {
+  return response && response.data !== undefined ? response.data : response;
+}
+
+function checkedCursor(value, label) {
+  if (value === null || value === undefined) return 0;
+  const sequence = eventSequence(value);
+  if (!sequence) throw new Error(`Invalid task event ${label} cursor`);
+  return sequence;
+}
+
+function validateEventPage(response, requested, clientId, requiresRegistration) {
+  assertTaskEventResponse(response, 'request');
+  const payload = responsePayload(response);
+  if (!payload || typeof payload !== 'object' || !Array.isArray(payload.events)) {
+    throw new Error('Invalid task event page');
+  }
+  if (payload.clientId !== undefined && payload.clientId !== clientId) {
+    throw new Error('Task event page belongs to a different client');
+  }
+  if (requiresRegistration && payload.registrationStateUnavailable === true && payload.clientKnown === false) {
+    throw new Error('Task event client registration recovery is required');
+  }
+  const requestedSequence = checkedCursor(requested, 'requested');
+  const acknowledged = checkedCursor(payload.acknowledgedCursor, 'acknowledged');
+  const latestKnown = Object.prototype.hasOwnProperty.call(payload, 'latestCursor');
+  const latest = checkedCursor(payload.latestCursor, 'latest');
+  const effectiveKnown = Object.prototype.hasOwnProperty.call(payload, 'effectiveAfterCursor');
+  const effective = effectiveKnown
+    ? checkedCursor(payload.effectiveAfterCursor, 'effective')
+    : Math.max(requestedSequence, acknowledged);
+  const reset = payload.cursorReset === true;
+  if (reset) {
+    if (!latestKnown || !effectiveKnown || requestedSequence <= latest || effective > latest || effective !== acknowledged) {
+      throw new Error('Invalid task event cursor reset');
+    }
+  } else if (effective !== Math.max(requestedSequence, acknowledged)) {
+    throw new Error('Task event effective cursor is not explained by its request or acknowledgement');
+  }
+  if (latestKnown && (effective > latest || acknowledged > latest)) {
+    throw new Error('Task event cursor exceeds the log high-water');
+  }
+
+  let last = effective;
+  for (const event of payload.events) {
+    const sequence = eventSequence(event?.eventId);
+    if (!event || typeof event !== 'object' || typeof event.taskId !== 'string' ||
+        !event.taskId.trim() || sequence <= last || (latestKnown && sequence > latest)) {
+      throw new Error('Invalid or unordered task event page');
+    }
+    last = sequence;
+  }
+  if (Object.prototype.hasOwnProperty.call(payload, 'cursor') &&
+      checkedCursor(payload.cursor, 'returned') !== last) {
+    throw new Error('Task event response cursor does not match its page');
+  }
+  if (payload.hasMore === true && (!payload.events.length || last <= effective ||
+      (latestKnown && last >= latest))) {
+    throw new Error('Task event cursor did not advance');
+  }
+  return {
+    payload, events: payload.events, reset,
+    effectiveCursor: eventCursor(effective), nextCursor: eventCursor(last),
+    latestKnown, latestCursor: eventCursor(latest)
+  };
+}
+
+function assertEventAcknowledged(response, clientId, eventId) {
+  assertTaskEventResponse(response, 'acknowledgement');
+  const payload = responsePayload(response);
+  const confirmedSequence = eventSequence(payload?.eventId);
+  const validCursor = eventId === null
+    ? payload?.eventId === null || confirmedSequence > 0
+    : confirmedSequence >= eventSequence(eventId) && confirmedSequence > 0;
+  if (payload?.acknowledged !== true || payload.clientId !== clientId || !validCursor) {
+    throw new Error('Task event acknowledgement does not confirm the requested client cursor');
+  }
+  return payload.eventId;
 }
 
 class TaskEventPump {
@@ -252,81 +337,157 @@ class TaskEventPump {
     this.write = options.write || writeMessage;
     this.waitMs = Number.isFinite(options.waitMs) ? options.waitMs : 25000;
     this.limit = Number.isFinite(options.limit) ? options.limit : 20;
-    this.retryMs = Number.isFinite(options.retryMs) ? options.retryMs : 1000;
+    this.retryMs = Number.isFinite(options.retryMs) && options.retryMs > 0 ? options.retryMs : 1000;
     this.cursor = options.after || null;
+    this.acknowledgeEvents = options.acknowledgeEvents !== false;
     this.historyPrimed = false;
     this.running = false;
     this.stopped = false;
     this.abortController = new AbortController();
     this.loopPromise = null;
+    this._primePromise = null;
+    this._pollPromise = null;
+    this._writePromise = null;
+    this._pendingAck = null;
+    this._lastPollProgress = false;
   }
 
-  async primeCursor() {
-    if (this.stopped) return this.cursor;
-    if (this.historyPrimed) return this.cursor;
+  _requestOptions(options) {
+    return this.running ? { ...options, signal: this.abortController.signal } : options;
+  }
+
+  async _readPage(cursor, limit, waitMs) {
+    const request = { limit, waitMs, ...(cursor ? { after: cursor } : {}) };
+    const response = await this.client.listTaskEvents(this.clientId, this._requestOptions(request));
+    if (this.stopped) return null;
+    return validateEventPage(response, cursor, this.clientId, this.acknowledgeEvents);
+  }
+
+  async _ackPending() {
+    const pending = this._pendingAck;
+    if (!pending || this.stopped) return false;
+    let confirmedCursor = pending.eventId;
+    if (this.acknowledgeEvents) {
+      const genesis = pending.eventId === null && pending.baseline;
+      const extra = this.running || genesis ? [{
+        ...(this.running ? { signal: this.abortController.signal } : {}),
+        ...(genesis ? { baseline: true } : {})
+      }] : [];
+      const response = await this.client.ackTaskEvent(this.clientId, pending.eventId, ...extra);
+      if (this.stopped) return false;
+      try {
+        confirmedCursor = assertEventAcknowledged(response, this.clientId, pending.eventId);
+      } catch (error) {
+        if (error.status !== 404 || pending.eventId === null) throw error;
+        // A recovered older log may no longer contain an already written
+        // event. Only a server-confirmed rewind can retire this impossible
+        // receipt; do not repeatedly retry a future ACK forever.
+        const page = await this._readPage(pending.eventId, 1, 0);
+        if (!page || !page.reset) throw error;
+        this.cursor = page.effectiveCursor;
+        this._pendingAck = null;
+        if (pending.baseline) this.historyPrimed = true;
+        return true;
+      }
+    }
+    this.cursor = confirmedCursor;
+    this._pendingAck = null;
+    if (pending.baseline) this.historyPrimed = true;
+    return true;
+  }
+
+  primeCursor() {
+    if (this._primePromise) return this._primePromise;
+    const operation = this._primeCursor();
+    this._primePromise = operation;
+    const clear = () => { if (this._primePromise === operation) this._primePromise = null; };
+    operation.then(clear, clear);
+    return operation;
+  }
+
+  async _primeCursor() {
+    if (this.stopped || this.historyPrimed) return this.cursor;
+    if (this._pendingAck?.baseline) {
+      await this._ackPending();
+      return this.cursor;
+    }
     let cursor = this.cursor;
-    while (true) {
-      const request = { limit: 100, waitMs: 0 };
-      if (this.running) request.signal = this.abortController.signal;
-      if (cursor) request.after = cursor;
-      const response = await this.client.listTaskEvents(this.clientId, request);
-      if (this.stopped) return this.cursor;
-      assertTaskEventResponse(response, 'request');
-      const payload = response && response.data !== undefined ? response.data : response;
-      if (payload?.clientKnown !== false) {
+    for (let pages = 0; pages < 1000; pages++) {
+      const page = await this._readPage(cursor, 100, 0);
+      if (!page) return this.cursor;
+      if (page.payload.clientKnown !== false) {
+        if (page.reset) this.cursor = page.effectiveCursor;
         this.historyPrimed = true;
         return this.cursor;
       }
-      const events = payload && Array.isArray(payload.events) ? payload.events : [];
-      for (const event of events) {
-        if (!event.eventId) throw new Error('Task event is missing eventId');
+      // Use the first read's immutable high-water when supported. Older
+      // gateway versions can still page their retained history safely.
+      cursor = page.latestKnown ? page.latestCursor : page.nextCursor;
+      if (!page.latestKnown && page.payload.hasMore === true) continue;
+      if (cursor || page.latestKnown) {
+        this._pendingAck = { eventId: cursor, baseline: true };
+        await this._ackPending();
+      } else {
+        this.cursor = null;
+        this.historyPrimed = true;
       }
-      const nextCursor = events.length > 0
-        ? events[events.length - 1].eventId
-        : (payload?.cursor || cursor);
-      const progressed = Boolean(nextCursor && nextCursor !== cursor);
-      if (nextCursor) cursor = nextCursor;
-      if (payload?.hasMore !== true) break;
-      if (!progressed) {
-        throw new Error('Task event cursor did not advance while priming MCP client');
-      }
+      return this.cursor;
     }
-    if (cursor) {
-      if (this.stopped) return this.cursor;
-      const ack = await this.client.ackTaskEvent(this.clientId, cursor);
-      assertTaskEventResponse(ack, 'acknowledgement');
-    }
-    this.cursor = cursor;
-    this.historyPrimed = true;
-    return this.cursor;
+    throw new Error('Task event history exceeded the supported priming window');
   }
 
-  async pollOnce() {
+  pollOnce() {
+    if (this._pollPromise) return this._pollPromise;
+    const operation = this._pollOnce();
+    this._pollPromise = operation;
+    const clear = () => { if (this._pollPromise === operation) this._pollPromise = null; };
+    operation.then(clear, clear);
+    return operation;
+  }
+
+  async _pollOnce() {
     if (this.stopped) return 0;
-    const request = { limit: this.limit, waitMs: this.waitMs };
-    if (this.running) request.signal = this.abortController.signal;
-    if (this.cursor) request.after = this.cursor;
-    const response = await this.client.listTaskEvents(this.clientId, request);
-    if (this.stopped) return 0;
-    assertTaskEventResponse(response, 'request');
-    const payload = response && response.data !== undefined ? response.data : response;
-    const events = payload && Array.isArray(payload.events) ? payload.events : [];
+    if (this._primePromise) await this._primePromise;
+    this._lastPollProgress = false;
+    if (this._pendingAck) {
+      if (!await this._ackPending() || this.stopped) return 0;
+      this._lastPollProgress = true;
+    }
+    const page = await this._readPage(this.cursor, this.limit, this.waitMs);
+    if (!page) return 0;
+    this.cursor = page.effectiveCursor;
     let delivered = 0;
-    for (const event of events) {
+    for (const event of page.events) {
       if (this.stopped) break;
-      if (!event.eventId) throw new Error('Task event is missing eventId');
+      // The store can legitimately confirm a later durable ACK if another
+      // connection using the same configured client ID already advanced it.
+      if (eventSequence(event.eventId) <= eventSequence(this.cursor)) continue;
       delivered += await this._deliverEvent(event);
       if (this.stopped) break;
-      const ack = await this.client.ackTaskEvent(this.clientId, event.eventId);
-      assertTaskEventResponse(ack, 'acknowledgement');
-      this.cursor = event.eventId;
+      // A transport-successful message is never sent again merely because
+      // its durable ACK was unavailable. A process crash can still replay
+      // an unacknowledged event (the public at-least-once contract).
+      this._pendingAck = { eventId: event.eventId, baseline: false };
+      if (!await this._ackPending()) break;
+      this._lastPollProgress = true;
     }
     return delivered;
   }
 
+  async _writeNotification(message) {
+    if (this.stopped) return false;
+    const pending = Promise.resolve(this.write(message));
+    this._writePromise = pending;
+    try { await pending; return true; }
+    finally { if (this._writePromise === pending) this._writePromise = null; }
+  }
+
+  drainWrites() {
+    return this._writePromise?.catch(() => {}) || Promise.resolve();
+  }
+
   async _deliverEvent(event) {
-    await Promise.resolve(this.write(taskEventNotification(event)));
-    return 1;
+    return await this._writeNotification(taskEventNotification(event)) ? 1 : 0;
   }
 
   start() {
@@ -335,14 +496,24 @@ class TaskEventPump {
     this.running = true;
     this.loopPromise = (async () => {
       while (this.running) {
-        try {
-          await this.primeCursor();
-          await this.deliverInitialSnapshots?.();
-          await this.pollOnce();
-        } catch {
-          if (this.running) {
-            await sleep(this.retryMs, undefined, { signal: this.abortController.signal }).catch(() => {});
-          }
+        const startedAt = Date.now();
+        let retry = false;
+        try { await this.primeCursor(); } catch { retry = true; }
+        if (!this.running) break;
+        // A subscription's owned status reads do not depend on a healthy
+        // event log; even a priming or long-poll outage must not starve them.
+        try { await this.deliverInitialSnapshots?.(); } catch { retry = true; }
+        if (!this.running) break;
+        if (this.historyPrimed) {
+          try { await this.pollOnce(); } catch { retry = true; }
+        }
+        if (!this.running) break;
+        try { await this.reconcileSnapshots?.(); } catch { retry = true; }
+        if (this.running && (retry || !this._lastPollProgress)) {
+          // A successful but immediate empty page (old gateway, closed
+          // long-poll, or recovered cursor) must not cause a hot loop.
+          const delay = retry ? this.retryMs : Math.max(0, this.retryMs - (Date.now() - startedAt));
+          if (delay > 0) await sleep(delay, undefined, { signal: this.abortController.signal }).catch(() => {});
         }
       }
     })();
@@ -356,6 +527,15 @@ class TaskEventPump {
   }
 }
 
+function snapshotFingerprint(task) {
+  // The gateway's fallback timestamps can vary across identical reads.
+  // Deduplicate semantic task state, including the exact input request.
+  return crypto.createHash('sha256').update(JSON.stringify({
+    taskId: task.taskId, status: task.status, statusMessage: task.statusMessage,
+    result: task.result, inputRequests: task.inputRequests, metadata: task.metadata
+  })).digest('hex');
+}
+
 class TaskSubscriptionPump extends TaskEventPump {
   constructor(options = {}) {
     super(options);
@@ -364,63 +544,69 @@ class TaskSubscriptionPump extends TaskEventPump {
     this.taskIds = new Set((options.taskIds || []).map(value => String(value)));
     this.deliveredInitialTaskIds = new Set();
     this.initialSnapshotsDelivered = false;
-    this.historyPrimed = false;
+    this.lastSnapshots = new Map();
   }
 
-  async primeCursor() {
-    if (this.stopped) return this.cursor;
-    if (this.historyPrimed) return this.cursor;
+  async _primeCursor() {
+    if (this.stopped || this.historyPrimed) return this.cursor;
     let cursor = this.cursor;
-    while (true) {
-      const request = { limit: 100, waitMs: 0 };
-      if (this.running) request.signal = this.abortController.signal;
-      if (cursor) request.after = cursor;
-      const response = await this.client.listTaskEvents(this.clientId, request);
-      if (this.stopped) return this.cursor;
-      assertTaskEventResponse(response, 'request');
-      const payload = response && response.data !== undefined ? response.data : response;
-      const events = payload && Array.isArray(payload.events) ? payload.events : [];
-      for (const event of events) {
-        if (!event.eventId) throw new Error('Task event is missing eventId');
-      }
-      const nextCursor = events.length > 0
-        ? events[events.length - 1].eventId
-        : (payload?.cursor || cursor);
-      const progressed = Boolean(nextCursor && nextCursor !== cursor);
-      if (nextCursor) cursor = nextCursor;
-      if (payload?.hasMore !== true) break;
-      if (!progressed) {
-        throw new Error('Task event cursor did not advance while priming subscription');
-      }
+    for (let pages = 0; pages < 1000; pages++) {
+      const page = await this._readPage(cursor, 100, 0);
+      if (!page) return this.cursor;
+      cursor = page.latestKnown ? page.latestCursor : page.nextCursor;
+      if (!page.latestKnown && page.payload.hasMore === true) continue;
+      this.cursor = cursor;
+      this.historyPrimed = true;
+      return this.cursor;
     }
-    this.cursor = cursor;
-    this.historyPrimed = true;
-    return this.cursor;
+    throw new Error('Task event history exceeded the supported subscription priming window');
   }
 
-  async deliverInitialSnapshots() {
+  async _refreshSnapshot(taskId) {
     if (this.stopped) return 0;
-    if (this.initialSnapshotsDelivered) return 0;
-    let delivered = 0;
-    for (const taskId of this.taskIds) {
+    const extra = this.running ? [{ signal: this.abortController.signal }] : [];
+    const task = await this.taskAdapter.get(taskId, ...extra);
+    if (this.stopped) return 0;
+    if (!task || task.taskId !== taskId) throw new Error('Task subscription received a mismatched task identifier');
+    const previous = this.lastSnapshots.get(taskId);
+    if (['completed', 'cancelled'].includes(previous?.status) && task.status !== previous.status) return 0;
+    const fingerprint = snapshotFingerprint(task);
+    if (previous?.fingerprint === fingerprint) return 0;
+    if (!await this._writeNotification(taskSubscriptionNotification(task, this.subscriptionId))) return 0;
+    this.lastSnapshots.set(taskId, { fingerprint, status: task.status });
+    this.deliveredInitialTaskIds.add(taskId);
+    return 1;
+  }
+
+  async _refreshTasks(taskIds) {
+    let delivered = 0, firstError;
+    for (const taskId of taskIds) {
       if (this.stopped) break;
-      if (this.deliveredInitialTaskIds.has(taskId)) continue;
-      const task = await this.taskAdapter.get(taskId);
-      if (this.stopped) break;
-      await Promise.resolve(this.write(taskSubscriptionNotification(task, this.subscriptionId)));
-      this.deliveredInitialTaskIds.add(taskId);
-      delivered += 1;
+      try { delivered += await this._refreshSnapshot(taskId); }
+      catch (error) { firstError ||= error; }
     }
     this.initialSnapshotsDelivered = this.deliveredInitialTaskIds.size === this.taskIds.size;
+    if (firstError && !this.stopped) throw firstError;
     return delivered;
   }
 
-  async _deliverEvent(event) {
-    if (!this.taskIds.has(String(event.taskId))) return 0;
-    const task = await this.taskAdapter.get(event.taskId);
+  async deliverInitialSnapshots() {
+    if (this.stopped || this.initialSnapshotsDelivered) return 0;
+    return this._refreshTasks([...this.taskIds].filter(id => !this.deliveredInitialTaskIds.has(id)));
+  }
+
+  async reconcileSnapshots() {
     if (this.stopped) return 0;
-    await Promise.resolve(this.write(taskSubscriptionNotification(task, this.subscriptionId)));
-    return 1;
+    // Events are invalidations, not authoritative snapshots. A terminal
+    // event can predate the history/queue commit. Recheck every still-live
+    // subscribed task even when no new event is appended after recovery.
+    return this._refreshTasks([...this.taskIds].filter(id =>
+      !['completed', 'cancelled'].includes(this.lastSnapshots.get(id)?.status)));
+  }
+
+  async _deliverEvent(event) {
+    if (!this.taskIds.has(event.taskId)) return 0;
+    return this._refreshSnapshot(event.taskId);
   }
 }
 
@@ -433,6 +619,8 @@ function startStdioServer(options = {}) {
     || (pumpOptions => new TaskSubscriptionPump(pumpOptions));
   let taskEventPump = null;
   const taskSubscriptions = new Map();
+  const subscriptionNonce = crypto.randomBytes(16).toString('hex');
+  let subscriptionGeneration = 0;
   let stopPromise = null;
   let stopped = false;
   let protocolEra = null;
@@ -472,6 +660,7 @@ function startStdioServer(options = {}) {
       try {
         // Never deliver the final response ahead of its acknowledgement.
         await subscription.acknowledgement;
+        await subscription.pump?.drainWrites?.();
         await Promise.resolve(write(
           subscriptionClosedResult(subscription.subscriptionId),
           subscription.framing
@@ -534,13 +723,18 @@ function startStdioServer(options = {}) {
               if (taskIds.length === 0) return;
               const gatewayClient = clientFactory(envContext());
               const clientInfo = requestMeta(request)?.['io.modelcontextprotocol/clientInfo'] || {};
-              const clientId = `${stableMcpClientId(clientInfo)}:task-sub:${typeof subscriptionId}:${String(subscriptionId)}`.slice(0, 200);
+              const baseId = stableMcpClientId(clientInfo);
+              const scope = crypto.createHash('sha256').update(JSON.stringify([
+                baseId, subscriptionNonce, ++subscriptionGeneration, subscriptionId
+              ])).digest('hex').slice(0, 32);
+              const clientId = `${baseId.slice(0, 140)}:task-sub:${scope}`;
               subscription.pump = taskSubscriptionPumpFactory({
                 client: gatewayClient,
                 taskAdapter: taskAdapterFactory(gatewayClient),
                 clientId,
                 subscriptionId,
                 taskIds,
+                acknowledgeEvents: false,
                 write: message => write(message, frame.framing)
               });
               subscription.pump.start();
@@ -595,7 +789,8 @@ function startStdioServer(options = {}) {
       if (taskEventPump) taskEventPump.stop();
       const subscriptions = [...taskSubscriptions.values()];
       taskSubscriptions.clear();
-      await Promise.all(subscriptions.map(closeSubscription));
+      // Retire every reader before waiting for any transport write.
+      await Promise.all([taskEventPump?.drainWrites?.(), ...subscriptions.map(closeSubscription)]);
     })();
     return stopPromise;
   };

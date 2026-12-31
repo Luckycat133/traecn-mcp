@@ -37,14 +37,15 @@ async function handleListTaskEvents(req, res, ctx) {
 
 async function handleAckTaskEvent(req, res, ctx) {
   const body = await parseBody(req);
-  if (!body.clientId || !body.eventId) {
+  const genesis = body.baseline === true && body.eventId === null;
+  if (!body.clientId || (!body.eventId && !genesis)) {
     ctx._json(req, res, { error: 'clientId and eventId are required' }, 400);
     return;
   }
-  const result = ctx.taskEventStore.ack(body.clientId, body.eventId);
+  const result = ctx.taskEventStore.ack(body.clientId, body.eventId, { baseline: genesis });
   const status = result.acknowledged
     ? 200
-    : (result.error === 'TASK_EVENT_STORE_UNAVAILABLE' ? 503 : 404);
+    : (['TASK_EVENT_STORE_UNAVAILABLE', 'TASK_EVENT_REGISTRATION_RECOVERY_REQUIRED'].includes(result.error) ? 503 : 404);
   ctx._json(req, res, result, status);
 }
 

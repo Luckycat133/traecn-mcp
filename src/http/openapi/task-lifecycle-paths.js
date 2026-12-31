@@ -117,15 +117,19 @@ function buildQueueAndTaskLifecyclePaths() {
               clientId: { type: 'string' },
               clientKnown: {
                 type: 'boolean',
-                description: 'Whether this client has a durable acknowledgement cursor.',
+                description: 'Whether this client has registered a durable cursor, including the empty genesis cursor.',
               },
               acknowledgedCursor: {
                 type: 'string',
                 nullable: true,
-                description: 'The last event durably delivered to this client.',
+                description: 'The last event durably delivered to this client, or null for an empty baseline.',
               },
               events: { type: 'array', items: objectSchema({ eventId: { type: 'string' }, type: { type: 'string' }, taskId: { type: 'string' }, status: { type: 'string' }, createdAt: { type: 'string', format: 'date-time' }, terminal: { type: 'boolean' }, attentionRequired: { type: 'boolean' }, resultAvailable: { type: 'boolean' }, sessionId: { type: 'string', nullable: true }, interactionRequestId: { type: 'string', description: 'Identity of the exact review or approval checkpoint, present for attention events.' }, summary: { type: 'string', maxLength: 240 } }) },
               cursor: { type: 'string', nullable: true },
+              latestCursor: { type: 'string', nullable: true, description: 'High-water captured by this read, including retained cursor gaps.' },
+              effectiveAfterCursor: { type: 'string', nullable: true, description: 'Effective starting cursor after durable acknowledgement and reset.' },
+              cursorReset: { type: 'boolean', description: 'Requested cursor was ahead of the recovered event log and was reset.' },
+              registrationStateUnavailable: { type: 'boolean', description: 'Zero-cursor registration recovery is required; do not baseline an uncertain client.' },
               hasMore: { type: 'boolean' },
             }),
           },
@@ -140,7 +144,8 @@ function buildQueueAndTaskLifecyclePaths() {
           requestBody: jsonObjectBody(
             {
               clientId: { type: 'string' },
-              eventId: { type: 'string' },
+              eventId: { type: 'string', nullable: true, description: 'Event cursor, or null with baseline=true to register an empty starting cursor.' },
+              baseline: { type: 'boolean', description: 'Explicit registration of an empty genesis cursor; never advances past concurrent arrivals.' },
             },
             { requiredFields: ['clientId', 'eventId'], requiredBody: true }
           ),

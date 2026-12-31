@@ -291,7 +291,7 @@
         ].filter(Boolean);
         for (const value of contextValues) context.append(this.element('span', '', value));
         card.append(context);
-        if (task.status === 'approval_required' && !State.isPersistencePending(task)) {
+        if (task.status === 'approval_required' && !task.stale && !State.isPersistencePending(task)) {
           this.renderInteraction(card, task);
         } else if (task.result?.text || task.error) {
           card.append(this.element('p', 'task-summary', task.error || task.result.text));
@@ -311,7 +311,7 @@
             );
           }
         }
-        if (task.status === 'awaiting_review' && !State.isPersistencePending(task)) {
+        if (task.status === 'awaiting_review' && !task.stale && !State.isPersistencePending(task)) {
           actions.append(
             this.button('拒绝', 'button button-danger', () =>
               this.taskAction(task, 'review', {

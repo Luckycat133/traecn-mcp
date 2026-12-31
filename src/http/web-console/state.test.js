@@ -319,5 +319,35 @@ test('locking protected state retains only stale task projections', () => {
   assert.strictEqual(state.tasks['task-visible'].stale, true);
 });
 
+test('new interaction identity and explicit null cannot inherit prior approval payload or result', () => {
+  const old = stateApi.normalizeTask({
+    taskId: 'i', status: 'approval_required', interactionRequestId: 'old',
+    result: { question: 'old', command: 'old', buttons: ['OldApprove'], text: 'prior' }
+  });
+  const next = stateApi.normalizeTask({
+    taskId: 'i', status: 'approval_required', interactionRequestId: 'new', result: { question: 'new' }
+  }, old);
+  assert.equal(next.interaction.command, null);
+  assert.deepStrictEqual(next.interaction.buttons, []);
+  assert.equal(next.result.command, undefined);
+  const cleared = stateApi.normalizeTask({ taskId: 'i', status: 'approval_required', interactionRequestId: null, result: null }, next);
+  assert.equal(cleared.interaction.interactionRequestId, null);
+  assert.equal(cleared.result, null);
+});
+
+test('acceptance and submission persistence are pending task states', () => {
+  for (const flag of ['acceptancePersistencePending', 'submissionPending']) {
+    const task = stateApi.normalizeTask({ taskId: 'p', status: 'executing', [flag]: true });
+    assert.equal(task[flag], true);
+    assert.equal(stateApi.isPersistencePending(task), true);
+  }
+});
+
+test('actual durable completion events classify as refresh hints', () => {
+  for (const eventType of ['task.completed', 'task.error', 'task.cancelled', 'task.queue_timeout', 'task.review_rejected', 'task.review_required', 'task.approval_required']) {
+    assert.equal(stateApi.classifySocketEvent({ type: 'event', eventType, data: { taskId: 'x' } }).kind, 'refresh');
+  }
+});
+
 summary();
 if (runner.failed > 0) process.exitCode = 1;

@@ -1,0 +1,28 @@
+'use strict';
+
+const PERSISTENCE_FLAGS = [
+  'statePersistencePending',
+  'cancelPersistencePending',
+  'acceptancePersistencePending',
+  'submissionPending'
+];
+const ACTIVE_STATUSES = new Set(['queued', 'executing', 'approval_required', 'awaiting_review']);
+
+// Queue and socket snapshots are hints of the same task lifecycle. Until a
+// transition is durable, expose the last confirmed active state and flags,
+// never the provisional terminal/interaction payload.
+function taskStatusProjection(task) {
+  let status = task.status;
+  if (task.statePersistencePending || task.cancelPersistencePending) {
+    status = task.statePersistencePending?.previousStatus ||
+      task.cancelPersistencePending?.previousStatus || status;
+    if (!ACTIVE_STATUSES.has(status)) status = 'executing';
+  }
+  const projection = { status };
+  for (const flag of PERSISTENCE_FLAGS) {
+    if (task[flag]) projection[flag] = true;
+  }
+  return projection;
+}
+
+module.exports = { PERSISTENCE_FLAGS, taskStatusProjection };
