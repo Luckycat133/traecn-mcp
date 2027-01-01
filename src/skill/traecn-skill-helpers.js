@@ -2,6 +2,11 @@
 
 const { TraeCNSkillError } = require('./errors');
 const { KNOWN_MODELS } = require('../shared/models');
+const { setTimeout: delay } = require('node:timers/promises');
+const {
+  normalizeResult, normalizeQueueResult, normalizePollResult, normalizeCancelResult,
+  normalizeWaitResult, receiptNeedsObservation, confirmedReceiptId
+} = require('./task-results');
 
 const DEFAULT_POLL_MAX_ATTEMPTS = 40;
 const DEFAULT_POLL_INTERVAL_MS = 5000;
@@ -32,9 +37,12 @@ function isSkillError(cause) {
   return cause instanceof TraeCNSkillError || Boolean(cause && cause.name === 'TraeCNSkillError');
 }
 
-function rethrowOrWrapTaskError(cause, context) {
+function rethrowOrWrapTaskError(cause, context, signal) {
   if (isSkillError(cause)) {
     throw cause;
+  }
+  if (signal?.aborted || cause?.name === 'AbortError') {
+    throw TraeCNSkillError.localRequestAborted(context);
   }
   throw TraeCNSkillError.taskFailed(cause, context);
 }
@@ -48,76 +56,6 @@ function normalizeStatus(data) {
     version: d.version || null,
     mock: d.mockBridge || false
   };
-}
-
-function normalizeResult(data) {
-  const d = unwrapResponse(data) || {};
-  if (d.ok === false || d.error) {
-    return {
-      ok: false,
-      error: d.error || 'TASK_FAILED',
-      code: d.code || null,
-      message: d.message || null,
-      status: d.status || 'failed'
-    };
-  }
-  if (d.status === 'queued') {
-    return {
-      ok: true,
-      queued: true,
-      taskId: d.taskId,
-      status: 'queued'
-    };
-  }
-  return {
-    ok: true,
-    text: d.text || '',
-    status: d.stable ? 'stable' : 'unstable',
-    elapsed: d.elapsedMs || 0,
-    process: d.processText || null
-  };
-}
-
-function normalizeQueueResult(data) {
-  const d = unwrapResponse(data) || {};
-  if (d.ok === false || d.error) {
-    return {
-      ok: false,
-      error: d.error || 'TASK_FAILED',
-      code: d.code || null,
-      message: d.message || null,
-      status: d.status || 'failed'
-    };
-  }
-  return {
-    ok: true,
-    queued: true,
-    taskId: d.taskId,
-    status: d.status,
-    queue: d.queueDetails || null
-  };
-}
-
-function normalizePollResult(data) {
-  const d = unwrapResponse(data) || {};
-  const status = d.status || 'queued';
-  const result = { ok: true, status };
-  if (status === 'done' && d.result) {
-    result.text = d.result.text;
-    result.elapsed = d.result.elapsedMs;
-  }
-  if (d.elapsed) {
-    result.elapsed = d.elapsed;
-  }
-  if (d.error) {
-    result.error = d.error;
-    result.ok = false;
-  }
-  return result;
-}
-
-function normalizeCancelResult(_data) {
-  return { ok: true, cancelled: true };
 }
 
 function normalizeSettings(data) {
@@ -191,33 +129,21 @@ function normalizeSection(section) {
   return SETTINGS_SECTIONS[section.toLowerCase()] || section;
 }
 
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
+function sleep(ms, signal) {
+  return delay(ms, undefined, { signal });
 }
 
+// The two legacy submit routes share the same body options. The local
+// queue adapter explicitly requests durable background tracking by default.
 function buildDelegateOptions(opts, overrides = {}) {
   return {
     projectPath: opts.projectPath,
-    includeProcessText: opts.includeProcess,
-    reviewRequired: opts.reviewRequired,
-    autoContinue: opts.autoContinue,
-    followupTasks: opts.followupTasks,
-    completionChecks: opts.completionChecks,
-    notifyUrl: opts.notifyUrl,
-    fallbackModels: opts.fallbackModels,
-    autoModelFallback: opts.autoModelFallback,
-    modelProbeIntervalMs: opts.modelProbeIntervalMs,
-    ...overrides
-  };
-}
-
-function buildQueueOptions(opts, overrides = {}) {
-  return {
-    projectPath: opts.projectPath,
+    sessionId: opts.sessionId,
     chatId: opts.chatId,
-    waitForQueue: opts.waitForQueue !== false,
+    waitForQueue: opts.waitForQueue,
     background: opts.background,
     forceBackground: opts.forceBackground,
+    includeProcessText: opts.includeProcessText === true || opts.includeProcess === true,
     reviewRequired: opts.reviewRequired,
     autoContinue: opts.autoContinue,
     followupTasks: opts.followupTasks,
@@ -234,8 +160,18 @@ function buildQueueOptions(opts, overrides = {}) {
     soloChatTitleIncludes: opts.soloChatTitleIncludes,
     soloChatTextIncludes: opts.soloChatTextIncludes,
     newChat: opts.newChat,
+    signal: opts.signal,
+    idempotencyKey: opts.idempotencyKey,
     ...overrides
   };
+}
+
+function buildQueueOptions(opts, overrides = {}) {
+  return buildDelegateOptions(opts, {
+    waitForQueue: opts.waitForQueue !== false,
+    background: opts.background !== false,
+    ...overrides
+  });
 }
 
 function buildVibeQueueOptions(input = {}) {
@@ -265,32 +201,43 @@ function buildVibeQueueOptions(input = {}) {
 }
 
 async function delegateWithPoll(skill, task, delegateOpts, pollOpts = {}) {
-  const result = await skill.client.delegate(task, delegateOpts);
-  const d = unwrapResponse(result) || {};
+  const submissionSequence = pollOpts.submissionSequence ?? skill._beginSubmission();
+  const signal = pollOpts.signal || delegateOpts.signal;
+  signal?.throwIfAborted();
+  const response = await skill.client.delegate(task, { ...delegateOpts, returnResponse: true });
+  const taskId = confirmedReceiptId(response);
+  if (taskId) skill._rememberTaskId(taskId, submissionSequence);
+  if (signal?.aborted) throw TraeCNSkillError.localRequestAborted({ taskId });
+  if (!taskId || !receiptNeedsObservation(response)) return response;
 
-  if (d.status === 'queued') {
-    const taskId = d.taskId;
-    if (taskId) skill._lastTaskId = taskId;
-    const maxAttempts = pollOpts.pollMaxAttempts || DEFAULT_POLL_MAX_ATTEMPTS;
-    const interval = pollOpts.pollIntervalMs || DEFAULT_POLL_INTERVAL_MS;
-
-    for (let i = 0; i < maxAttempts; i++) {
-      await skill._sleep(interval);
-      const poll = await skill.client.getTaskStatus(taskId);
-      const pd = unwrapResponse(poll) || {};
-      const status = pd.status;
-
-      if (status === 'done') {
-        return pd.result || pd;
-      }
-      if (status === 'error' || status === 'queue_timeout' || status === 'cancelled') {
-        return poll;
-      }
-    }
-    throw TraeCNSkillError.queueTimeout(taskId, maxAttempts);
+  const maxAttempts = Number.isSafeInteger(pollOpts.pollMaxAttempts) && pollOpts.pollMaxAttempts > 0
+    ? pollOpts.pollMaxAttempts : DEFAULT_POLL_MAX_ATTEMPTS;
+  const pollMs = pollOpts.pollIntervalMs || DEFAULT_POLL_INTERVAL_MS;
+  let observed;
+  try {
+    observed = await skill.client.waitForTask(taskId, {
+      signal,
+      pollMs,
+      timeoutMs: pollOpts.timeoutMs,
+      waitTimeoutMs: pollOpts.waitTimeoutMs,
+      maxAttempts,
+      initialDelay: true,
+      delay: (ms, waitSignal) => skill._sleep(ms, waitSignal)
+      // Do not replay gateway-owned auto-approval here. An explicit local
+      // wait option can request a scoped decision through waitForTask.
+    });
+    if (observed?.taskId !== taskId) throw new Error('Wait result did not match the accepted task');
+  } catch (cause) {
+    rethrowOrWrapTaskError(cause, { taskId }, signal || skill.client.signal);
   }
-
-  return result;
+  if (observed.wait?.timedOut || observed.wait?.attemptLimitReached) {
+    throw TraeCNSkillError.queueTimeout(taskId, observed.wait.attempts);
+  }
+  // Compatibility for the private helper's earlier direct-content return;
+  // retain the exact taskId and authoritative status for the result mapper.
+  return observed.status === 'done' && observed.result
+    ? { ...observed, text: observed.result.text }
+    : observed;
 }
 
 module.exports = {
@@ -305,6 +252,7 @@ module.exports = {
   normalizeQueueResult,
   normalizePollResult,
   normalizeCancelResult,
+  normalizeWaitResult,
   normalizeSettings,
   normalizeSetResult,
   normalizeApproveResult,

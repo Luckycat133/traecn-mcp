@@ -103,9 +103,50 @@ class TraeCNSkillError extends Error {
    */
   static queueTimeout(taskId, attempts) {
     return new TraeCNSkillError(
-      `Queue timeout for task ${taskId} after ${attempts} attempts`,
+      `Queue timeout for task ${taskId} after ${attempts} attempts (local wait only; the task may continue)`,
       'QUEUE_TIMEOUT',
       { taskId, attempts }
+    );
+  }
+
+  static taskNotCompleted(result, details = {}) {
+    return new TraeCNSkillError(
+      'Task has not returned confirmed final text. Inspect its existing taskId instead of submitting it again.',
+      'TASK_NOT_COMPLETED',
+      { ...details, taskId: result?.taskId, status: result?.status }
+    );
+  }
+
+  static taskNotAccepted(result, details = {}) {
+    return new TraeCNSkillError(
+      result?.completed === true
+        ? 'Gateway completed without a tracked task ID. Use the structured result; do not repeat the submission to obtain an ID.'
+        : 'Gateway did not confirm a durable task ID. Do not assume the submission was accepted.',
+      'TASK_NOT_ACCEPTED',
+      { ...details, taskId: result?.taskId, status: result?.status, completed: result?.completed, error: result?.error }
+    );
+  }
+
+  static contextConflict(fields) {
+    return new TraeCNSkillError(
+      'The shared Skill uses another gateway context. Reset it or create a separate TraeCNSkill instance.',
+      'CONTEXT_CONFLICT',
+      { fields }
+    );
+  }
+
+  static contextChanged() {
+    return new TraeCNSkillError(
+      'The prepared Skill session changed. Recheck the workspace before submitting a task.',
+      'CONTEXT_CHANGED'
+    );
+  }
+
+  static localRequestAborted(details = {}) {
+    return new TraeCNSkillError(
+      'The local request or wait was aborted; this does not cancel a gateway task.',
+      'LOCAL_REQUEST_ABORTED',
+      details
     );
   }
 

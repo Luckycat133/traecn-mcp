@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const { TraeCNApiClient, DEFAULT_TASK_POLL_MS, isTerminalTaskStatus } = require('../src/client/traecnapi-client');
+const { resultError } = require('../src/client/task-observation');
 
 function createTraecnCliWait(deps) {
   const { color, loadConfig, apiRequest, hasCompletionChecks } = deps;
@@ -400,8 +401,13 @@ async function cmdWait(args) {
     } else {
       const wait = result.wait || {};
       const status = result.status || 'unknown';
-      const statusColor = status === 'done' ? 'green' : isTerminalTaskStatus(status) ? 'yellow' : 'cyan';
-      console.log(color(statusColor, `Task ${options.taskId} ended at status: ${status}`));
+      const confirmedStop = wait.terminal === true;
+      const statusColor = confirmedStop && status === 'done' && !resultError(result)
+        ? 'green' : isTerminalTaskStatus(status) ? 'yellow' : 'cyan';
+      const description = confirmedStop
+        ? `Task ${options.taskId} ended at status: ${status}`
+        : `Local wait for ${options.taskId} stopped before confirmation; latest status: ${status}`;
+      console.log(color(statusColor, description));
       console.log(color('dim', `Attempts: ${wait.attempts || 0}, elapsed: ${wait.elapsedMs || 0}ms`));
       if (options.logFile) console.log(color('dim', `Evidence log: ${path.resolve(options.logFile)}`));
       const text = result.result && result.result.text ? result.result.text : result.text;
@@ -409,12 +415,11 @@ async function cmdWait(args) {
         console.log('');
         console.log(color('white', text));
       }
-      if (result.error) {
-        console.error(color('red', result.error));
-      }
+      const failure = resultError(result);
+      if (failure) console.error(color('red', failure));
     }
 
-    if (result.wait && result.wait.timedOut) process.exit(2);
+    if (result.wait?.timedOut || result.wait?.attemptLimitReached) process.exit(2);
     // Cancelled history only means rejected with both markers on its last step.
     if (result.taskId === options.taskId
       && result.fromHistory === true
@@ -425,7 +430,8 @@ async function cmdWait(args) {
       process.exitCode = 1;
       return;
     }
-    if (['error', 'queue_timeout', 'review_rejected', 'not_found'].includes(String(result.status || '').toLowerCase())) {
+    if (['error', 'queue_timeout', 'review_rejected', 'not_found'].includes(String(result.status || '').toLowerCase()) ||
+        (result.status === 'done' && resultError(result))) {
       process.exit(1);
     }
   } catch (err) {

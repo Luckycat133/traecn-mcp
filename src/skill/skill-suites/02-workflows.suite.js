@@ -188,7 +188,7 @@ test('cancel returns ok on success', async () => {
   const { TraeCNSkill } = require('../traecn-skill');
   const skill = new TraeCNSkill();
   skill._lastTaskId = 'c1';
-  skill.client.cancelTask = async () => ({ data: {} });
+  skill.client.cancelTask = async taskId => ({ status: 200, data: { taskId, status: 'cancelled' } });
 
   const result = await skill.cancel();
   expect(result.ok).toBe(true);

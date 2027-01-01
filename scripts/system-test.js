@@ -9,6 +9,9 @@ const path = require('path');
 const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'traecnclaw-system-test-'));
 
 process.env.TRAECN_ENABLE_MOCK_BRIDGE = '1';
+process.env.TRAECN_AUTO_START_TRAE = '0';
+process.env.TRAECN_AUTO_RECOVER = '0';
+process.env.TRAECN_AUTO_CHECK_IN = '0';
 process.env.TRAECN_GATEWAY_TOKEN = 'system-test-token';
 process.env.TRAECN_RATE_LIMIT_MAX_REQUESTS = '1000';
 process.env.TRAECN_ACTIVE_QUEUE_PERSISTENCE_PATH = path.join(dataRoot, 'queue.json');
@@ -21,6 +24,7 @@ require('node:test').mock.method(require('../src/cdp/discovery'), 'resolveCDPEnd
   throw new Error('No desktop in system fixture');
 });
 const { startGateway } = require('../src/http/gateway');
+const { TraeCNSkill } = require('../src/skill/traecn-skill');
 
 function request(port, method, path, body = null, headers = {}) {
   return new Promise((resolve, reject) => {
@@ -62,9 +66,10 @@ function request(port, method, path, body = null, headers = {}) {
 
 (async () => {
   let server;
+  let gateway;
   let close;
   try {
-    ({ server, close } = await startGateway({ host: '127.0.0.1', port: 0 }));
+    ({ server, gateway, close } = await startGateway({ host: '127.0.0.1', port: 0 }));
     const port = server.address().port;
     const auth = { Authorization: 'Bearer system-test-token' };
 
@@ -221,9 +226,63 @@ function request(port, method, path, body = null, headers = {}) {
     assert.strictEqual(dialog.status, 200);
     assert.strictEqual(dialog.data.hasDialog, false);
 
+    // Exercise the actual JavaScript compatibility API over the real mock
+    // gateway, not an invented task engine in the client.
+    const skill = new TraeCNSkill({ host: '127.0.0.1', port, token: 'system-test-token' });
+    const sentBefore = gateway.driver.sentMessages.length;
+    const submitted = await skill.queue('isolated Skill task', {
+      mode: 'solo',
+      idempotencyKey: 'system-skill-queue-fixture'
+    });
+    assert.strictEqual(submitted.ok, true);
+    assert.strictEqual(submitted.queued, true);
+    assert.ok(submitted.taskId, 'queue facade must produce a durable ID even when the gateway is idle');
+    const replayed = await skill.queue('isolated Skill task', {
+      mode: 'solo',
+      idempotencyKey: 'system-skill-queue-fixture'
+    });
+    assert.strictEqual(replayed.taskId, submitted.taskId, 'same key must not create another task');
+    // Advance the existing 15-second gateway polling loop explicitly in
+    // this fixture. No production timeouts or polling intervals change.
+    let firstSnapshot;
+    const observedFirst = new Promise(resolve => { firstSnapshot = resolve; });
+    const waiting = skill.wait(submitted.taskId, {
+      pollMs: 25, timeoutMs: 10000, onSnapshot: firstSnapshot
+    });
+    await Promise.race([
+      observedFirst,
+      waiting.then(() => { throw new Error('Skill wait ended before an observed task snapshot'); })
+    ]);
+    for (let i = 0; i < 4 && gateway.taskQueue.get(submitted.taskId)?.status !== 'done'; i++) {
+      await gateway._pollBackgroundOnce();
+    }
+    const completed = await waiting;
+    assert.strictEqual(completed.ok, true, JSON.stringify(completed.wait));
+    assert.strictEqual(completed.completed, true);
+    assert.strictEqual(completed.status, 'done');
+    assert.match(completed.result.text, /^Mock response from TraeCN\./);
+    assert.strictEqual(gateway.driver.sentMessages.length, sentBefore + 1, 'idempotent Skill retry executes once');
+    const managedMode = await request(port, 'GET', '/api/detect-mode', null, auth);
+    assert.strictEqual(managedMode.data.mode, 'solo', 'gateway prepares the queued task mode');
+
+    const checkpoint = await skill.run('isolated Skill review', {
+      reviewRequired: true, pollIntervalMs: 25, pollMaxAttempts: 400
+    });
+    assert.strictEqual(checkpoint.ok, true);
+    assert.strictEqual(checkpoint.completed, false);
+    assert.strictEqual(checkpoint.status, 'awaiting_review');
+    assert.ok(checkpoint.taskId);
+    const cancelled = await skill.cancel(checkpoint.taskId);
+    assert.strictEqual(cancelled.ok, true);
+    assert.strictEqual(cancelled.cancelled, true);
+    const cancelledSnapshot = await skill.poll(checkpoint.taskId);
+    assert.strictEqual(cancelledSnapshot.status, 'cancelled');
+    assert.strictEqual(cancelledSnapshot.ok, false);
+    console.log('[system-test] Skill queue / exact replay / wait / attention / cancellation PASS');
+
     console.log('[system-test] PASS');
   } catch (err) {
-    console.error('[system-test] FAIL:', err.message);
+    console.error('[system-test] FAIL:', err.stack || err.message);
     process.exitCode = 1;
   } finally {
     // Always go through the gateway's full shutdown path — that drains

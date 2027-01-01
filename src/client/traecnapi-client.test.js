@@ -546,7 +546,7 @@ test('TraeCNApiClient constructor accepts custom options', () => {
       const client = new TraeCNApiClient();
       client.getTaskStatus = async () => {
         now += 20;
-        return { status: 200, data: { status: ++reads === 1 ? 'running' : 'done' } };
+        return { status: 200, data: { taskId: 'unlimited', status: ++reads === 1 ? 'running' : 'done' } };
       };
       const result = await client.waitForTask('unlimited', { timeoutMs: 0, waitTimeoutMs: 10, pollMs: 1 });
       assert.strictEqual(result.wait.timedOut, false);

@@ -106,6 +106,20 @@ try {
   const packaged = JSON.parse(extract.stdout);
   assert.strictEqual(packaged.name, PUBLIC_PACKAGE_NAME);
   assert.strictEqual(packaged.version, source.version);
+  // The split waiter/result modules and client declaration must travel
+  // with the public API; a local source pass alone would miss a broken tarball.
+  for (const file of [
+    'src/client/task-observation.js',
+    'src/client/task-waiter.js',
+    'src/client/traecnapi-client.d.ts',
+    'src/skill/task-results.js',
+    'src/skill/traecn-skill.d.ts',
+    'src/skill/simple-api.d.ts'
+  ]) {
+    const member = spawnSync('tar', ['-xOzf', archive, 'package/' + file]);
+    assert.strictEqual(member.status, 0, member.stderr.toString());
+    assert.deepStrictEqual(member.stdout, fs.readFileSync(path.join(__dirname, '..', file)), file);
+  }
   assert.deepStrictEqual(fs.readdirSync(outDir), [filename]);
 } finally {
   fs.rmSync(fixture, { recursive: true, force: true });

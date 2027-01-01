@@ -332,17 +332,17 @@ test('TraeCNApiClient constructor accepts custom options', () => {
     const port = await createMockServer((req, res) => {
       urls.push(req.url);
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      if (req.url === '/api/dialog/status') {
-        res.end(JSON.stringify({ hasDialog: true, dialogType: 'review_scope_question' }));
-        return;
-      }
-      if (req.url === '/api/dialog/approve') {
+      if (req.url === '/api/task/task_dialog/interaction') {
         res.end(JSON.stringify({ success: true }));
         return;
       }
       taskCalls++;
       if (taskCalls === 1) {
-        res.end(JSON.stringify({ taskId: 'task_dialog', status: 'approval_required' }));
+        res.end(JSON.stringify({
+          taskId: 'task_dialog', status: 'approval_required', interactionRequestId: 'scope-1',
+          result: { dialogType: 'review_scope_question', question: 'Review Scope',
+            options: ['Latest commit changes', 'Current workspace changes'] }
+        }));
         return;
       }
       res.end(JSON.stringify({ taskId: 'task_dialog', status: 'done', result: { text: 'approved' } }));
@@ -353,8 +353,9 @@ test('TraeCNApiClient constructor accepts custom options', () => {
       autoApproveDialog: 'auto'
     });
     assert.strictEqual(result.status, 'done');
-    assert.ok(urls.includes('/api/dialog/status'));
-    assert.ok(urls.includes('/api/dialog/approve'));
+    assert.ok(urls.includes('/api/task/task_dialog/interaction'));
+    assert.ok(!urls.includes('/api/dialog/status'));
+    assert.ok(!urls.includes('/api/dialog/approve'));
     server.close();
   });
 

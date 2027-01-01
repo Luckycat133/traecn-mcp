@@ -1,6 +1,9 @@
 'use strict';
 
 const { TraeCNApiClient } = require('../client/traecnapi-client');
+const { validTaskId, responseEnvelope, successfulHttp, hasFailure } = require('../client/task-observation');
+const { confirmedReceiptId } = require('./task-results');
+const { combineSignals } = require('../client/task-waiter');
 const { TraeCNSkillError } = require('./errors');
 const { buildCodeReviewTask } = require('./review');
 const { KNOWN_MODELS } = require('../shared/models');
@@ -12,6 +15,7 @@ const {
   normalizeQueueResult,
   normalizePollResult,
   normalizeCancelResult,
+  normalizeWaitResult,
   normalizeSettings,
   normalizeSetResult,
   normalizeApproveResult,
@@ -25,6 +29,13 @@ const {
   buildVibeQueueOptions,
   delegateWithPoll
 } = require('./traecn-skill-helpers');
+
+function checkedMode(mode, allowed = ['solo', 'ide']) {
+  if (typeof mode !== 'string' || !allowed.includes(mode.toLowerCase())) {
+    throw TraeCNSkillError.invalidMode(String(mode), allowed);
+  }
+  return mode.toLowerCase();
+}
 
 /**
  * TraeCN Skill 主类
@@ -42,6 +53,11 @@ class TraeCNSkill {
     this.client = new TraeCNApiClient(context);
     /** @type {string|null} 当前会话 ID */
     this._sessionId = null;
+    this._sessionProjectPath = null;
+    this._sessionEpoch = 0;
+    this._sessionSequence = 0;
+    this._submissionSequence = 0;
+    this._lastAcceptedSequence = 0;
     /** @type {string|null} 最后执行的任务 ID */
     this._lastTaskId = null;
   }
@@ -101,46 +117,97 @@ class TraeCNSkill {
    * @returns {Promise<object>} 运行结果
    */
   async run(task, opts = {}) {
-    const {
-      projectPath,
-      autoWait = true,
-      mode = null,
-      pollMaxAttempts,
-      pollIntervalMs
-    } = opts;
-
-    if (mode) {
-      await this.switchMode(mode).catch(() => {});
-    }
-
-    if (projectPath && !this._sessionId) {
-      try {
-        const session = await this.client.createSession({ projectPath });
-        this._sessionId = session.data?.sessionId || session.sessionId;
-      } catch {
-        // 静默失败，继续执行
-      }
-    }
-
-    // 集中收集 delegate 选项，避免 run/queue 两处分别罗列导致漂移
-    const delegateOpts = this._buildDelegateOptions(opts, { sessionId: this._sessionId });
+    const { autoWait = true, mode = null, pollMaxAttempts, pollIntervalMs } = opts;
+    const submissionSequence = this._beginSubmission();
+    const sessionEpoch = this._sessionEpoch;
+    const signal = combineSignals(opts.signal, this.client.signal);
+    let acceptedId = null;
+    let preparedSessionId = null;
 
     try {
-      let result;
-      if (autoWait) {
-        result = await this._delegateWithPoll(task, delegateOpts, { pollMaxAttempts, pollIntervalMs });
-      } else {
-        result = await this.client.delegate(task, delegateOpts);
+      signal?.throwIfAborted();
+      const desiredMode = mode === null ? null : checkedMode(mode);
+      if (desiredMode) {
+        const response = await this.switchMode(desiredMode, { signal });
+        const { data, httpStatus } = responseEnvelope(response);
+        if (!successfulHttp(httpStatus, [200]) || hasFailure(data) ||
+          (httpStatus === 200 && data.success !== true) ||
+          (typeof data.mode === 'string' && data.mode.toLowerCase() !== desiredMode)) {
+          throw new Error('Requested TraeCN mode was not confirmed');
+        }
       }
 
-      if (result.taskId) {
-        this._lastTaskId = result.taskId;
-      }
+      preparedSessionId = await this._prepareRunSession({ ...opts, signal }, submissionSequence, sessionEpoch);
+      signal?.throwIfAborted();
+      if (this._sessionEpoch !== sessionEpoch) throw TraeCNSkillError.contextChanged();
+      const delegateOpts = this._buildDelegateOptions(opts, { sessionId: preparedSessionId, signal, desiredMode });
+      const result = autoWait
+        ? await this._delegateWithPoll(task, delegateOpts, {
+          pollMaxAttempts, pollIntervalMs, submissionSequence,
+          timeoutMs: opts.timeoutMs, waitTimeoutMs: opts.waitTimeoutMs, signal
+        })
+        : await this.client.delegate(task, { ...delegateOpts, returnResponse: true });
 
+      acceptedId = confirmedReceiptId(result);
+      if (acceptedId) this._rememberTaskId(acceptedId, submissionSequence);
+      signal?.throwIfAborted();
       return this._normalizeResult(result);
     } catch (cause) {
-      rethrowOrWrapTaskError(cause, { task });
+      rethrowOrWrapTaskError(cause, {
+        task,
+        ...(acceptedId ? { taskId: acceptedId } : {}),
+        ...(preparedSessionId ? { sessionId: preparedSessionId } : {}),
+        ...(opts.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : {})
+      }, signal);
     }
+  }
+
+  _beginSubmission() {
+    return ++this._submissionSequence;
+  }
+
+  _rememberTaskId(taskId, sequence) {
+    if (validTaskId(taskId) && sequence >= this._lastAcceptedSequence) {
+      this._lastTaskId = taskId;
+      this._lastAcceptedSequence = sequence;
+    }
+  }
+
+  _invalidateSession() {
+    this._sessionEpoch++;
+    this._sessionId = null;
+    this._sessionProjectPath = null;
+  }
+
+  _sessionForOptions(opts) {
+    if (opts.sessionId !== undefined && opts.sessionId !== null && opts.sessionId !== '') {
+      if (!validTaskId(opts.sessionId)) throw new Error('sessionId must be a non-empty string');
+      return opts.sessionId;
+    }
+    // Never borrow the cached session from a different explicitly requested
+    // workspace. A request without projectPath retains the legacy fallback.
+    return !opts.projectPath || opts.projectPath === this._sessionProjectPath
+      ? this._sessionId : null;
+  }
+
+  async _prepareRunSession(opts, sequence, epoch) {
+    const current = this._sessionForOptions(opts);
+    if (current || !opts.projectPath) return current;
+    const response = await this.client.createSession({ projectPath: opts.projectPath }, { signal: opts.signal });
+    const { data, httpStatus } = responseEnvelope(response);
+    if (!successfulHttp(httpStatus, [200, 201]) || hasFailure(data) || !validTaskId(data.sessionId)) {
+      throw new Error('Gateway did not confirm the requested project session');
+    }
+    opts.signal?.throwIfAborted();
+    if (this._sessionEpoch !== epoch) throw TraeCNSkillError.contextChanged();
+    // Each caller uses its own captured ID. A delayed older prepare cannot
+    // overwrite the newer workspace's default session for subsequent calls.
+    if (sequence >= this._sessionSequence) {
+      this._sessionId = data.sessionId;
+      this._sessionProjectPath = opts.projectPath;
+      this._sessionSequence = sequence;
+    }
+    return data.sessionId;
   }
 
   /**
@@ -151,20 +218,24 @@ class TraeCNSkill {
    * @returns {Promise<object>} 队列结果
    */
   async queue(task, opts = {}) {
-    const { sessionId, includeProcessText, includeProcess } = opts;
-
+    const submissionSequence = this._beginSubmission();
+    const signal = combineSignals(opts.signal, this.client.signal);
     try {
+      signal?.throwIfAborted();
+      const desiredMode = opts.mode == null ? null : checkedMode(opts.mode);
+      if (desiredMode && opts.background === false && opts.forceBackground !== true) {
+        throw TraeCNSkillError.taskNotAccepted({ status: 'failed', error: 'A queued mode requires durable background execution' });
+      }
       const delegateOpts = this._buildQueueOptions(opts, {
-        sessionId: sessionId || this._sessionId,
-        includeProcessText: includeProcessText === true || includeProcess === true
+        sessionId: this._sessionForOptions(opts), signal, desiredMode
       });
-
-      const result = await this.client.delegateAsync(task, delegateOpts);
-
-      this._lastTaskId = result.taskId || result.data?.taskId;
-      return this._normalizeQueueResult(result);
+      const response = await this.client.delegateAsync(task, delegateOpts);
+      const result = this._normalizeQueueResult(response);
+      if (result.ok) this._rememberTaskId(result.taskId, submissionSequence);
+      signal?.throwIfAborted();
+      return result;
     } catch (cause) {
-      rethrowOrWrapTaskError(cause, { task });
+      rethrowOrWrapTaskError(cause, { task }, signal);
     }
   }
 
@@ -182,7 +253,7 @@ class TraeCNSkill {
 
     try {
       const result = await this.client.getTaskStatus(id);
-      return this._normalizePollResult(result);
+      return this._normalizePollResult(result, id);
     } catch (cause) {
       rethrowOrWrapTaskError(cause, { taskId: id });
     }
@@ -196,18 +267,17 @@ class TraeCNSkill {
    */
   async wait(taskId = null, opts = {}) {
     const id = taskId || this._lastTaskId;
-    if (!id) {
-      throw TraeCNSkillError.taskIdMissing();
-    }
+    if (!id) throw TraeCNSkillError.taskIdMissing();
+    const signal = combineSignals(opts.signal, this.client.signal);
 
     try {
-      const result = await this.client.waitForTask(id, opts);
-      return {
-        ok: !['error', 'queue_timeout', 'review_rejected', 'not_found'].includes(String(result.status || '').toLowerCase()),
-        ...result
-      };
+      signal?.throwIfAborted();
+      const result = await this.client.waitForTask(id, { ...opts, signal });
+      signal?.throwIfAborted();
+      if (result?.taskId !== id) throw new Error('Wait result did not match the requested task identity');
+      return normalizeWaitResult(result);
     } catch (cause) {
-      rethrowOrWrapTaskError(cause, { taskId: id });
+      rethrowOrWrapTaskError(cause, { taskId: id }, signal);
     }
   }
 
@@ -225,7 +295,7 @@ class TraeCNSkill {
 
     try {
       const result = await this.client.cancelTask(id);
-      return this._normalizeCancelResult(result);
+      return this._normalizeCancelResult(result, id);
     } catch (cause) {
       rethrowOrWrapTaskError(cause, { taskId: id, action: 'cancel' });
     }
@@ -237,7 +307,10 @@ class TraeCNSkill {
    */
   async newChat() {
     const result = await this.client.newChat();
-    this._sessionId = null;
+    const { data, httpStatus } = responseEnvelope(result);
+    if (successfulHttp(httpStatus, [200]) && !hasFailure(data) && (data.success === true || data.ok === true)) {
+      this._invalidateSession();
+    }
     return result;
   }
 
@@ -250,12 +323,18 @@ class TraeCNSkill {
   }
 
   async submitSoloChatTask(task, opts = {}) {
+    const submissionSequence = this._beginSubmission();
+    const signal = combineSignals(opts.signal, this.client.signal);
     try {
-      const result = await this.client.submitSoloChatTask(task, opts);
-      this._lastTaskId = result.taskId || result.data?.taskId;
-      return this._normalizeQueueResult(result);
+      signal?.throwIfAborted();
+      if (opts.mode != null) checkedMode(opts.mode, ['solo']);
+      const response = await this.client.submitSoloChatTask(task, { ...opts, signal });
+      const result = this._normalizeQueueResult(response);
+      if (result.ok) this._rememberTaskId(result.taskId, submissionSequence);
+      signal?.throwIfAborted();
+      return result;
     } catch (cause) {
-      rethrowOrWrapTaskError(cause, { task });
+      rethrowOrWrapTaskError(cause, { task }, signal);
     }
   }
 
@@ -265,15 +344,8 @@ class TraeCNSkill {
    * @returns {Promise<object>} 切换结果
    * @throws {TraeCNSkillError} 如果模式不是 'solo' 或 'ide'
    */
-  async switchMode(mode) {
-    if (typeof mode !== 'string') {
-      throw TraeCNSkillError.invalidMode(String(mode), ['solo', 'ide']);
-    }
-    const normalized = mode.toLowerCase();
-    if (normalized !== 'solo' && normalized !== 'ide') {
-      throw TraeCNSkillError.invalidMode(mode, ['solo', 'ide']);
-    }
-    return await this.client.switchMode(normalized);
+  async switchMode(mode, options = {}) {
+    return this.client.switchMode(checkedMode(mode), false, options);
   }
 
   /**
@@ -354,7 +426,12 @@ class TraeCNSkill {
    * @returns {Promise<object>} 打开结果
    */
   async openProject(projectPath, options = {}) {
-    return await this.client.openProject(projectPath, options);
+    const response = await this.client.openProject(projectPath, options);
+    const { data, httpStatus } = responseEnvelope(response);
+    if (successfulHttp(httpStatus, [200]) && !hasFailure(data) && (data.success === true || data.ok === true)) {
+      this._invalidateSession();
+    }
+    return response;
   }
 
   /**
@@ -386,8 +463,8 @@ class TraeCNSkill {
   _normalizeStatus(data) { return normalizeStatus(data); }
   _normalizeResult(data) { return normalizeResult(data); }
   _normalizeQueueResult(data) { return normalizeQueueResult(data); }
-  _normalizePollResult(data) { return normalizePollResult(data); }
-  _normalizeCancelResult(data) { return normalizeCancelResult(data); }
+  _normalizePollResult(data, taskId) { return normalizePollResult(data, taskId); }
+  _normalizeCancelResult(data, taskId) { return normalizeCancelResult(data, taskId); }
   _normalizeSettings(data) { return normalizeSettings(data); }
   _normalizeSetResult(data) { return normalizeSetResult(data); }
   _normalizeApproveResult(data) { return normalizeApproveResult(data); }
@@ -395,7 +472,7 @@ class TraeCNSkill {
   _normalizeQueueStatus(data) { return normalizeQueueStatus(data); }
   _normalizeModel(model) { return normalizeModel(model); }
   _normalizeSection(section) { return normalizeSection(section); }
-  _sleep(ms) { return sleep(ms); }
+  _sleep(ms, signal) { return sleep(ms, signal); }
 
   async _delegateWithPoll(task, delegateOpts, pollOpts = {}) {
     return delegateWithPoll(this, task, delegateOpts, pollOpts);
@@ -422,6 +499,14 @@ class TraeCNSkill {
   static getSharedInstance(context) {
     if (!TraeCNSkill._sharedInstance) {
       TraeCNSkill._sharedInstance = new TraeCNSkill(context);
+    } else if (context && typeof context === 'object') {
+      const specified = ['host', 'port', 'token', 'timeout', 'signal'].filter(key => Object.hasOwn(context, key));
+      if (specified.length) {
+        const wanted = new TraeCNApiClient(context);
+        const current = TraeCNSkill._sharedInstance.client;
+        const conflicts = specified.filter(key => wanted[key] !== current[key]);
+        if (conflicts.length) throw TraeCNSkillError.contextConflict(conflicts);
+      }
     }
     return TraeCNSkill._sharedInstance;
   }

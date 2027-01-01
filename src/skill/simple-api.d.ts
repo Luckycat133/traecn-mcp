@@ -29,7 +29,7 @@ import {
 export { TraeCNSkill };
 
 /**
- * 获取 Skill 实例（单例模式）
+ * 获取 Skill 实例（单例模式；显式不同的网关上下文会被拒绝）
  * @param context - 上下文配置对象
  */
 export declare function getSkill(context?: SkillOptions): TraeCNSkill;
@@ -42,14 +42,14 @@ export declare function reset(): void;
 // ==================== 描述性函数名 ====================
 
 /**
- * 运行任务
+ * 运行任务（仅返回已确认的最终文本；等待输入或未确认任务会抛出带 taskId 的错误）
  * @param task - 任务描述
  * @param opts - 运行选项
  */
 export declare function runTask(task: string, opts?: RunTaskOptions): Promise<string>;
 
 /**
- * 队列任务（异步执行）
+ * 队列任务（默认持久化后台执行；仅返回已确认的 taskId）
  * @param task - 任务描述
  * @param opts - 运行选项
  */

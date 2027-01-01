@@ -1,39 +1,14 @@
 'use strict';
 
-const { defaultQuestionDialogAnswer } = require('../shared/interaction-choice');
-
 const http = require('http');
-const {
-  normalizeWaitDurationMs: normalizeWaitMs,
-  pickFirstWaitOption,
-} = require('../http/queue-wait-policy');
 const { readStreamWithLimit } = require('../shared/http-body');
+const { TERMINAL_TASK_STATUSES, isTerminalTaskStatus } = require('./task-observation');
+const { DEFAULT_TASK_POLL_MS, combineSignals, waitForTask } = require('./task-waiter');
 
 const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_PORT = 8788;
 const DEFAULT_TIMEOUT = 120000;
-const DEFAULT_TASK_POLL_MS = 30000;
-const DEFAULT_TASK_WAIT_TIMEOUT_MS = 0;
 const MAX_RESPONSE_BYTES = 1024 * 1024;
-const TERMINAL_TASK_STATUSES = Object.freeze([
-  'done',
-  'error',
-  'cancelled',
-  'queue_timeout',
-  'review_rejected',
-  'awaiting_review',
-  'approval_required',
-  'not_found'
-]);
-
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
-
-function isTerminalTaskStatus(status) {
-  return TERMINAL_TASK_STATUSES.includes(String(status || '').toLowerCase());
-}
-
 function delegationBody(task, options) {
   const body = { task };
   if (options.projectPath) body.projectPath = options.projectPath;
@@ -51,6 +26,16 @@ function delegationBody(task, options) {
   if (Array.isArray(options.fallbackModels)) body.fallbackModels = options.fallbackModels;
   if (options.autoModelFallback === true) body.autoModelFallback = true;
   if (options.modelProbeIntervalMs !== undefined) body.modelProbeIntervalMs = options.modelProbeIntervalMs;
+  if (options.allowAutoStart) body.allowAutoStart = true;
+  if (options.chatId) body.chatId = options.chatId;
+  if (options.soloChat && typeof options.soloChat === 'object') body.soloChat = options.soloChat;
+  if (Number.isInteger(options.soloChatIndex)) body.soloChatIndex = options.soloChatIndex;
+  if (options.soloChatTitleIncludes) body.soloChatTitleIncludes = options.soloChatTitleIncludes;
+  if (options.soloChatTextIncludes) body.soloChatTextIncludes = options.soloChatTextIncludes;
+  if (options.newChat === false) body.newChat = false;
+  if (options.desiredMode === 'solo' || options.desiredMode === 'ide') body.desiredMode = options.desiredMode;
+  if (options.maxQueueWaitMs !== undefined) body.maxQueueWaitMs = options.maxQueueWaitMs;
+  if (options.queueMaxWaitMs !== undefined) body.queueMaxWaitMs = options.queueMaxWaitMs;
   return body;
 }
 
@@ -65,8 +50,7 @@ class TraeCNApiClient {
 
   _request(method, path, body = null, options = {}) {
     return new Promise((resolve, reject) => {
-      const signal = options.signal && this.signal && options.signal !== this.signal
-        ? AbortSignal.any([options.signal, this.signal]) : options.signal || this.signal;
+      const signal = combineSignals(options.signal, this.signal);
       signal?.throwIfAborted();
       const data = body ? JSON.stringify(body) : null;
       const headers = {
@@ -203,27 +187,7 @@ class TraeCNApiClient {
   }
 
   async submitSoloChatTask(task, options = {}) {
-    const body = { task };
-    if (options.projectPath) body.projectPath = options.projectPath;
-    if (options.chatId) body.chatId = options.chatId;
-    if (options.soloChat && typeof options.soloChat === 'object') body.soloChat = options.soloChat;
-    if (Number.isInteger(options.soloChatIndex)) body.soloChatIndex = options.soloChatIndex;
-    if (options.soloChatTitleIncludes) body.soloChatTitleIncludes = options.soloChatTitleIncludes;
-    if (options.soloChatTextIncludes) body.soloChatTextIncludes = options.soloChatTextIncludes;
-    if (options.newChat === false) body.newChat = false;
-    if (options.includeProcessText) body.includeProcessText = true;
-    if (options.reviewRequired === true) body.reviewRequired = true;
-    if (options.autoContinue === true) body.autoContinue = true;
-    if (Array.isArray(options.followupTasks)) body.followupTasks = options.followupTasks;
-    if (options.completionChecks && typeof options.completionChecks === 'object') body.completionChecks = options.completionChecks;
-    if (options.autoApproveDialog !== undefined) body.autoApproveDialog = options.autoApproveDialog;
-    if (options.notifyUrl) body.notifyUrl = options.notifyUrl;
-    if (Array.isArray(options.fallbackModels)) body.fallbackModels = options.fallbackModels;
-    if (options.autoModelFallback === true) body.autoModelFallback = true;
-    if (options.modelProbeIntervalMs !== undefined) body.modelProbeIntervalMs = options.modelProbeIntervalMs;
-    if (options.maxQueueWaitMs !== undefined) body.maxQueueWaitMs = options.maxQueueWaitMs;
-    if (options.queueMaxWaitMs !== undefined) body.queueMaxWaitMs = options.queueMaxWaitMs;
-    return this._request('POST', '/api/solo/chats/submit', body);
+    return this._request('POST', '/api/solo/chats/submit', delegationBody(task, options), options);
   }
 
   async submitTask(input = {}, options = {}) {
@@ -250,24 +214,19 @@ class TraeCNApiClient {
     return this._request('POST', '/api/interactions/resolve', input);
   }
 
+  async createSession(input = {}, options = {}) {
+    return this._request('POST', '/api/sessions', input, options);
+  }
+
   async delegate(task, options = {}) {
-    const body = delegationBody(task, options);
-    if (options.allowAutoStart) body.allowAutoStart = true;
-    const response = await this._request('POST', '/api/delegate', body);
-    return response.data || response;
+    const response = await this._request('POST', '/api/delegate', delegationBody(task, options), options);
+    // Keep the public legacy raw-result form. The structured Skill adapter
+    // must retain HTTP status as evidence for task acceptance/completion.
+    return options.returnResponse === true ? response : response.data || response;
   }
 
   async delegateAsync(task, options = {}) {
-    const body = delegationBody(task, options);
-    if (options.chatId) body.chatId = options.chatId;
-    if (options.soloChat && typeof options.soloChat === 'object') body.soloChat = options.soloChat;
-    if (Number.isInteger(options.soloChatIndex)) body.soloChatIndex = options.soloChatIndex;
-    if (options.soloChatTitleIncludes) body.soloChatTitleIncludes = options.soloChatTitleIncludes;
-    if (options.soloChatTextIncludes) body.soloChatTextIncludes = options.soloChatTextIncludes;
-    if (options.newChat === false) body.newChat = false;
-    if (options.maxQueueWaitMs !== undefined) body.maxQueueWaitMs = options.maxQueueWaitMs;
-    if (options.queueMaxWaitMs !== undefined) body.queueMaxWaitMs = options.queueMaxWaitMs;
-    return this._request('POST', '/api/delegate-async', body);
+    return this._request('POST', '/api/delegate-async', delegationBody(task, options), options);
   }
 
   async getTaskStatus(taskId, options = {}) {
@@ -278,124 +237,7 @@ class TraeCNApiClient {
   }
 
   async waitForTask(taskId, options = {}) {
-    if (!taskId) {
-      throw new Error('taskId is required');
-    }
-
-    const pollMs = normalizeWaitMs(
-      pickFirstWaitOption(options.pollMs, options.pollIntervalMs),
-      DEFAULT_TASK_POLL_MS
-    );
-    const timeoutMs = normalizeWaitMs(
-      pickFirstWaitOption(options.timeoutMs, options.waitTimeoutMs),
-      DEFAULT_TASK_WAIT_TIMEOUT_MS,
-      { allowZero: true }
-    );
-    const startedAt = Date.now();
-    const deadline = timeoutMs > 0 ? startedAt + timeoutMs : 0;
-    const autoApproveDialog = options.autoApproveDialog || options.approveDialogAction || null;
-    let attempts = 0;
-    let lastSnapshot;
-    let lastStatus = 'unknown';
-    let lastResolvedInteractionId = null;
-    let lastAttemptedInteractionId = null;
-    const expired = () => deadline && Date.now() >= deadline;
-    const timedOut = () => ({
-      taskId,
-      status: lastStatus,
-      wait: { terminal: false, timedOut: true, attempts,
-        elapsedMs: Date.now() - startedAt, pollMs, timeoutMs },
-      lastSnapshot
-    });
-
-    while (true) {
-      if (attempts > 0 && expired()) return timedOut();
-      attempts++;
-      const response = await this.getTaskStatus(taskId);
-      const data = response.data || {};
-      const status = response.status === 404 ? 'not_found' : (data.status || 'unknown');
-      const persistencePending = Boolean(data.statePersistencePending || data.cancelPersistencePending ||
-        data.acceptancePersistencePending || data.submissionPending || data.interactionResolutionPending || data.batchControlPending);
-      const elapsedMs = Date.now() - startedAt;
-      lastSnapshot = data;
-      lastStatus = status;
-      let approvedDialog = false;
-
-      if (typeof options.onSnapshot === 'function') {
-        await options.onSnapshot({
-          type: 'task_status',
-          at: new Date().toISOString(),
-          taskId,
-          status,
-          httpStatus: response.status,
-          attempt: attempts,
-          elapsedMs,
-          data
-        });
-      }
-
-      if (!persistencePending && status === 'approval_required' && autoApproveDialog) {
-        if (expired()) return timedOut();
-        const interactionRequestId = typeof data.interactionRequestId === 'string' ? data.interactionRequestId.trim() : '';
-        const dialog = data.result || {};
-        if (interactionRequestId && data.taskId === taskId) {
-          if (interactionRequestId === lastResolvedInteractionId) approvedDialog = true;
-          else if (interactionRequestId !== lastAttemptedInteractionId) {
-            const action = typeof autoApproveDialog === 'string' ? autoApproveDialog : 'auto';
-            const negative = ['deny', 'dismiss', 'cancel'].includes(action.toLowerCase());
-            const isCommand = Boolean(dialog.command || ['command', 'command_execution', 'command_approval'].includes(dialog.dialogType));
-            const labels = (Array.isArray(dialog.options) ? dialog.options : [])
-              .map(option => typeof option === 'string' ? option : option?.label).filter(Boolean);
-            const answer = defaultQuestionDialogAnswer(dialog, action);
-            const mutation = negative ? { action: action.toLowerCase() === 'deny' ? 'deny' : 'dismiss' }
-              : !isCommand && ['review_scope_question', 'question'].includes(dialog.dialogType) && labels.includes(answer)
-                ? { action: 'answer', answer } : null;
-            if (mutation) {
-              if (typeof options.onSnapshot === 'function') await options.onSnapshot({
-                type: 'dialog_status', at: new Date().toISOString(), taskId, status,
-                httpStatus: response.status, attempt: attempts, elapsedMs,
-                data: { ...dialog, hasDialog: true, interactionRequestId }
-              });
-              if (expired()) return timedOut();
-              lastAttemptedInteractionId = interactionRequestId;
-              const approvalResponse = await this.resolveTaskInteraction(taskId, { ...mutation, interactionRequestId });
-              if (typeof options.onSnapshot === 'function') await options.onSnapshot({
-                type: 'dialog_approval', at: new Date().toISOString(), taskId, status,
-                action: mutation.action, httpStatus: approvalResponse.status,
-                attempt: attempts, elapsedMs: Date.now() - startedAt, data: approvalResponse.data || {}
-              });
-              if (approvalResponse.status === 200 && approvalResponse.data?.success === true) {
-                lastResolvedInteractionId = interactionRequestId;
-              }
-              // Refresh once after any attempted mutation; never repeat a
-              // native click from a stale task snapshot or global dialog.
-              approvedDialog = true;
-            }
-          }
-        }
-      }
-
-      if (!approvedDialog && !persistencePending && isTerminalTaskStatus(status)) {
-        return {
-          ...data,
-          taskId: data.taskId || taskId,
-          status,
-          wait: {
-            terminal: true,
-            timedOut: false,
-            attempts,
-            elapsedMs,
-            pollMs,
-            timeoutMs
-          }
-        };
-      }
-
-      if (expired()) return timedOut();
-      const interval = approvedDialog ? Math.min(pollMs, 3000) : pollMs;
-      const remainingMs = deadline ? Math.max(0, deadline - Date.now()) : interval;
-      await sleep(Math.min(interval, remainingMs));
-    }
+    return waitForTask(this, taskId, options);
   }
 
   async adoptCurrentTask(options = {}) {
@@ -439,8 +281,8 @@ class TraeCNApiClient {
     return this._request('POST', '/api/trae/review-gate', { action });
   }
 
-  async switchMode(mode, allowAutoStart = false) {
-    return this._request('POST', '/api/switch-mode', { mode, allowAutoStart });
+  async switchMode(mode, allowAutoStart = false, options = {}) {
+    return this._request('POST', '/api/switch-mode', { mode, allowAutoStart }, options);
   }
 
   async switchModel(model, options = {}) {

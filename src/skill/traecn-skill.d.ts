@@ -2,7 +2,7 @@
  * TraeCN Skill Module Type Definitions
  */
 
-import { TraeCNApiClient } from '../client/traecnapi-client';
+import { TraeCNApiClient, ClientOptions, ClientTaskWaitOptions, ClientTaskWaitResult } from '../client/traecnapi-client';
 
 // 已知模型列表
 export declare const KNOWN_MODELS: string[];
@@ -11,7 +11,7 @@ export declare const KNOWN_MODELS: string[];
 export declare const SETTINGS_SECTIONS: { [key: string]: string };
 
 // Skill 配置选项
-export interface SkillOptions {
+export interface SkillOptions extends ClientOptions {
   [key: string]: any;
 }
 
@@ -43,6 +43,13 @@ export interface RunTaskOptions {
   pollMaxAttempts?: number;
   /** _delegateWithPoll 轮询间隔毫秒（默认 5000） */
   pollIntervalMs?: number;
+  /** Local observation deadline after durable acceptance; zero is unlimited. */
+  timeoutMs?: number;
+  waitTimeoutMs?: number;
+  /** Local abort; does not cancel an already accepted gateway task. */
+  signal?: AbortSignal;
+  /** Reuse the same key and arguments when retrying an uncertain submission. */
+  idempotencyKey?: string;
   soloChat?: { index?: number; titleIncludes?: string; textIncludes?: string };
   soloChatIndex?: number;
   soloChatTitleIncludes?: string;
@@ -54,14 +61,7 @@ export interface RunTaskOptions {
   diff?: string;
 }
 
-export interface WaitTaskOptions {
-  pollMs?: number;
-  pollIntervalMs?: number;
-  timeoutMs?: number;
-  waitTimeoutMs?: number;
-  autoApproveDialog?: boolean | string;
-  approveDialogAction?: string;
-}
+export interface WaitTaskOptions extends ClientTaskWaitOptions {}
 
 export interface CompletionChecks {
   requiredFiles?: string[];
@@ -102,56 +102,65 @@ export interface StatusResult {
   mock: boolean;
 }
 
-// 运行任务结果
-export interface RunResult {
-  ok: boolean;
-  text: string;
-  status: string;
-  elapsed: number;
-  process: string | null;
-  queued?: boolean;
+// Task identity and persistence flags appear on structured observations.
+export interface TaskReceiptFields {
   taskId?: string;
+  status?: string;
+  error?: string;
+  code?: string | null;
+  message?: string | null;
+  httpStatus?: number;
+  statePersistencePending?: boolean;
+  cancelPersistencePending?: boolean;
+  acceptancePersistencePending?: boolean;
+  submissionPending?: boolean;
+  interactionResolutionPending?: boolean;
+  interactionRecoveryRequired?: boolean;
+  batchControlPending?: boolean;
+  interactionRequestId?: string;
+  result?: any;
 }
 
-// 队列结果
-export interface QueueResult {
+// 运行任务结果: queued, attention, and provisional results have no final text.
+export interface RunResult extends TaskReceiptFields {
   ok: boolean;
-  queued: boolean;
-  taskId: string;
-  status: string;
-  queue: any | null;
-}
-
-// 轮询结果
-export interface PollResult {
-  ok: boolean;
+  completed: boolean;
   status: string;
   text?: string;
   elapsed?: number;
-  error?: string;
+  process?: string | null;
+  queued?: boolean;
 }
 
-export interface WaitResult {
+// 队列结果: a rejected or explicitly untracked result has no taskId.
+export interface QueueResult extends TaskReceiptFields {
   ok: boolean;
-  taskId: string;
+  queued: boolean;
   status: string;
-  wait: {
-    terminal: boolean;
-    timedOut: boolean;
-    attempts: number;
-    elapsedMs: number;
-    pollMs: number;
-    timeoutMs: number;
-  };
-  result?: any;
-  error?: string;
-  lastSnapshot?: any;
+  queue?: any | null;
+  completed?: boolean;
+  text?: string;
 }
 
-// 取消结果
-export interface CancelResult {
+// 轮询结果
+export interface PollResult extends TaskReceiptFields {
+  ok: boolean;
+  completed: boolean;
+  status: string;
+  text?: string;
+  elapsed?: number;
+}
+
+export interface WaitResult extends ClientTaskWaitResult {
+  ok: boolean;
+  completed: boolean;
+}
+
+// 取消结果: cancelled describes durable gateway status, not native stop proof.
+export interface CancelResult extends TaskReceiptFields {
   ok: boolean;
   cancelled: boolean;
+  stopResult?: any;
 }
 
 // 设置结果
@@ -247,6 +256,9 @@ export declare class TraeCNSkill {
    */
   constructor(context?: SkillOptions);
 
+  static getSharedInstance(context?: SkillOptions): TraeCNSkill;
+  static resetSharedInstance(): void;
+
   /**
    * 获取 TraeCN 连接状态
    * @param allowAutoStart - 是否允许自动启动
@@ -317,7 +329,7 @@ export declare class TraeCNSkill {
    * @param mode - 模式名称 ('solo' 或 'ide')，忽略大小写
    * @throws {TraeCNSkillError} 当 mode 不是 'solo' 或 'ide' 时抛出 INVALID_MODE
    */
-  switchMode(mode: string): Promise<any>;
+  switchMode(mode: string, options?: { signal?: AbortSignal }): Promise<any>;
 
   /**
    * 切换模型
@@ -373,4 +385,10 @@ export declare class TraeCNSkill {
    * 启动无人值守 vibe coding 工作流
    */
   vibeWorkflow(input: VibeWorkflowOptions): Promise<QueueResult>;
+}
+
+export declare class TraeCNSkillError extends Error {
+  code: string;
+  details: Record<string, any>;
+  constructor(message: string, code: string, details?: Record<string, any>);
 }

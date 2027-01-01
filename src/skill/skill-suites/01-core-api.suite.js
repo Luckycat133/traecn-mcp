@@ -574,7 +574,7 @@ test('_normalizeCancelResult should create correct format', () => {
   const { TraeCNSkill } = require('../traecn-skill');
   const skill = new TraeCNSkill();
 
-  const result = skill._normalizeCancelResult({ data: {} });
+  const result = skill._normalizeCancelResult({ status: 200, data: { taskId: 'fixture', status: 'cancelled' } }, 'fixture');
   expect(result.ok).toBe(true);
   expect(result.cancelled).toBe(true);
 });

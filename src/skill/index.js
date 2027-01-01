@@ -7,6 +7,7 @@
 
 const { TraeCNSkill, TraeCNSkillError } = require('./traecn-skill');
 const promptLayers = require('./prompt-layers');
+const { completedText, acceptedTaskId } = require('./task-results');
 
 // ============ 核心层 (Core Layer) ============
 // 最基础的功能，所有AI都应该使用
@@ -50,10 +51,7 @@ async function runTask(task, opts = {}) {
   const skill = getSkill();
   try {
     const result = await skill.run(task, opts);
-    if (result.error) {
-      throw TraeCNSkillError.taskFailed(result.error, { task });
-    }
-    return result.text;
+    return completedText(result, { task });
   } catch (error) {
     if (error instanceof TraeCNSkillError || (error && error.name === 'TraeCNSkillError')) throw error;
     throw TraeCNSkillError.taskFailed(error.message, { task });
@@ -82,7 +80,7 @@ async function checkStatus() {
 
 async function queueTask(task, opts = {}) {
   const skill = getSkill();
-  return withSkillError('队列任务失败', { task }, () => skill.queue(task, opts).then(r => r.taskId));
+  return withSkillError('队列任务失败', { task }, async () => acceptedTaskId(await skill.queue(task, opts), { task }));
 }
 
 async function pollTask(taskId = null) {
@@ -99,7 +97,7 @@ async function reviewCode(input, opts = {}) {
   const skill = getSkill();
   return withSkillError('代码审查失败', { input }, async () => {
     const result = await skill.reviewCode(input, opts);
-    return opts.queue === true ? result.taskId : result.text;
+    return opts.queue === true ? acceptedTaskId(result, { input }) : completedText(result, { input });
   });
 }
 
@@ -235,7 +233,7 @@ const batch = {
     for (const taskId of taskIds) {
       try {
         const result = await pollTask(taskId);
-        results.push({ taskId, result, success: true });
+        results.push({ taskId, result, success: result?.ok !== false, ...(result?.ok === false ? { error: result.error || 'Task observation failed' } : {}) });
       } catch (error) {
         results.push({ taskId, error: error.message, success: false });
       }

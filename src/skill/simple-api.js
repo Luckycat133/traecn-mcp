@@ -18,6 +18,7 @@ const layered = require('./index');
 const { TraeCNSkill } = require('./traecn-skill');
 const { buildCodeReviewTask } = require('./review');
 const promptLayers = require('./prompt-layers');
+const { acceptedTaskId } = require('./task-results');
 
 function _skill() {
   return TraeCNSkill.getSharedInstance();
@@ -75,7 +76,7 @@ async function planOperation(command, params = {}, options = {}) {
 }
 async function vibeWorkflow(input = {}, options = {}) {
   const result = await _skill().vibeWorkflow({ ...input, ...options });
-  return result.taskId;
+  return acceptedTaskId(result, { task: input.task });
 }
 
 // ── Flat single-letter aliases (kept for backward compatibility) ─────────

@@ -1,6 +1,7 @@
 'use strict';
 
 const { toolDefinitions } = require('./tool-definitions');
+const { combineSignals } = require('../../src/client/task-waiter');
 
 const PLUGIN_ID = 'traecnclaw';
 
@@ -63,7 +64,11 @@ function register(openClaw) {
         async execute(_toolCallId, params, signal) {
           if (signal) signal.throwIfAborted();
           try {
-            return toToolResult(await tool.handler(params || {}, clientOptions));
+            const requestSignal = combineSignals(clientOptions.signal, signal);
+            const context = requestSignal ? { ...clientOptions, signal: requestSignal } : clientOptions;
+            const result = await tool.handler(params || {}, context);
+            requestSignal?.throwIfAborted();
+            return toToolResult(result);
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
             return {

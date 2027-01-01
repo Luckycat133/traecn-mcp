@@ -22,7 +22,7 @@ const result = await runTask('分析这个项目的架构');     // returns resp
 | `./skill` (or `./`) | `traecn-skill.js` | Need the `TraeCNSkill` class instance, shared singleton, or `_sessionId`/`_lastTaskId` state |
 | `./advanced` | `index.js` | Namespaced layers: `advanced`, `config`, `dialog`, `batch`, `promptLayers` |
 
-All three share one process-wide singleton via `TraeCNSkill.getSharedInstance()`, so `reset()` in one affects the others.
+All three share one process-wide singleton via `TraeCNSkill.getSharedInstance()`, so `reset()` in one affects the others. Calls without connection options reuse that instance; explicitly selecting a different host, port, token, timeout, or signal raises `CONTEXT_CONFLICT` instead of silently using an older gateway or credentials. Use a separate `new TraeCNSkill(context)` for simultaneous independent gateways.
 
 ## Skill progression
 
@@ -51,10 +51,35 @@ const text = await runTask('编写一个快速排序函数', { projectPath: '/wo
 const { queueTask, waitTask, pollTask } = require('./src/skill/simple-api');
 
 const taskId = await queueTask('耗时的代码审查任务');
-const result = await waitTask(taskId, { pollMs: 30000, timeoutMs: 0 });  // blocks until terminal/review point
+const result = await waitTask(taskId, { pollMs: 30000, timeoutMs: 0 });
+if (result.completed) console.log(result.result?.text);
+else console.log(result.status, result.wait); // may be input/review, timeout, or failure
 // or non-blocking:
-const status = await pollTask(taskId);  // { ok, status: 'done'|'queued'|'executing'|'error', text?, elapsed? }
+const status = await pollTask(taskId);  // { ok, completed, status, taskId?, text?, elapsed? }
 ```
+
+A local wait stops upon a confirmed terminal state or unresolved review/input
+checkpoint. `wait.terminal` means the observer reached such a stop point;
+only `completed` indicates a confirmed successful task. A timeout or an
+`AbortSignal` bounds local HTTP, polling delays and asynchronous snapshot
+callbacks, **not** execution of the gateway task. Continue observing the same
+task ID; do not submit the instruction again. An in-flight interaction request
+may have reached the gateway before local cancellation; refresh its exact
+checkpoint rather than repeating a decision. Explicit local auto-answering
+never repeats an attempted interaction ID or approves a command implicitly.
+
+`queueTask` requests durable background execution by default, including when
+the gateway is idle. For a retry of the same uncertain submission, supply the
+same `idempotencyKey` and original arguments. An unaccepted busy response
+without a task ID is an error, not a successful queue receipt. An explicitly
+synchronous compatibility call (`background: false`) may complete without a
+task ID; inspect its structured `skill.queue(...)` result rather than
+resubmitting just to obtain a handle.
+
+`runTask` and non-queued `reviewCode` return confirmed final text only. For
+structured queued, pending, unstable, or attention results, call
+`skill.run(...)` or inspect the original task through `pollTask`/`waitTask`.
+The errors include any known task ID for reconciliation.
 
 ### Settings, dialogs, mode — 进阶
 
@@ -127,11 +152,12 @@ const polled = await batch.pollTasks([taskIdA, taskIdB]); // returns [{ taskId, 
 
 `runTask(task, opts)` / `queueTask(task, opts)` accept (see `RunTaskOptions` in `traecn-skill.d.ts` for the full list):
 
-- `projectPath`, `mode` (`'solo'`/`'ide'`), `autoWait` (default `true`)
+- `projectPath`, explicit `sessionId`, `mode` (`'solo'`/`'ide'`), `autoWait` (default `true`). A requested run mode and project session must be confirmed before submission; a queued mode is persisted for gateway-side preparation.
 - `includeProcess`, `reviewRequired`, `autoContinue`, `followupTasks`, `completionChecks`
 - `autoApproveDialog`, `notifyUrl`, `fallbackModels`, `autoModelFallback`, `modelProbeIntervalMs`
 - `waitForQueue`, `background`, `forceBackground`, `maxQueueWaitMs` (queue only)
-- `pollMaxAttempts`, `pollIntervalMs` — override `_delegateWithPoll` defaults (40 attempts × 5000 ms) when `autoWait` is true
+- `pollMaxAttempts`, `pollIntervalMs` — bound the shared waiter (40 attempts × 5000 ms by default) when `autoWait` is true. `timeoutMs`/legacy `waitTimeoutMs` also bound the observation after acceptance; `0` means no wall deadline.
+- `signal` cancels a local request/wait, and `idempotencyKey` preserves the identity of an explicit submission retry.
 - Solo targeting: `soloChat`, `soloChatIndex`, `soloChatTitleIncludes`, `soloChatTextIncludes`, `newChat`
 
 Model and section names support fuzzy/alias matching via `KNOWN_MODELS` and `SETTINGS_SECTIONS` (re-exported from `traecn-skill.js`). Model matching prefers exact (case-insensitive) → prefix → substring, returning the first match in `KNOWN_MODELS` order.
@@ -146,7 +172,11 @@ Errors are wrapped in `TraeCNSkillError` with stable codes. The basic/advanced/c
 | `UNKNOWN_MODEL` | `switchModel` cannot resolve the name | Inspect `error.details.availableModels` |
 | `INVALID_MODE` | `switchMode` receives a value other than `solo`/`ide` | Use `'solo'` or `'ide'` |
 | `TASK_FAILED` | Underlying delegate/queue call rejected, or `run` returned `result.error` | Inspect `error.details` and `error.message` |
-| `QUEUE_TIMEOUT` | `_delegateWithPoll` exhausted `pollMaxAttempts` | Increase `pollMaxAttempts`/`pollIntervalMs`, or poll manually |
+| `QUEUE_TIMEOUT` | The local automatic observation exhausted its attempt/deadline budget | Continue observing the same `error.details.taskId`; the gateway task may continue |
+| `TASK_NOT_COMPLETED` | A text-only facade reached an input/review checkpoint or unconfirmed result | Inspect the existing task ID instead of resubmitting |
+| `TASK_NOT_ACCEPTED` | A task-ID facade did not receive a durable task ID | Inspect the returned status/error; do not assume acceptance or repeat completed work |
+| `LOCAL_REQUEST_ABORTED` | A caller cancelled its local request/wait | Reconcile any known task ID; local abort is not gateway cancellation |
+| `CONTEXT_CONFLICT` / `CONTEXT_CHANGED` | An explicit connection differs from the shared instance, or a prepared session was retired | Create an independent instance/reset, or recheck workspace before submitting |
 | `CONNECTION_ERROR` | Gateway/TraeCN unreachable | Run `npm run doctor` |
 
 Inspect `error.code` and `error.details` for recovery.
