@@ -588,12 +588,16 @@ asyncTest('Gateway restart-debug confirmed branch uses restart dependencies and 
     getEnvWithFallback: () => '17777',
     restartTraeCNWithDebug: async (options) => {
       restartOptions = options;
+      assert.strictEqual(clientClosed,false);
+      await options.beforeQuit();
+      assert.strictEqual(clientClosed,true);
       return { ok: true, pid: 12345 };
     },
     discoverTarget: async () => ({ target: { id: 'target-1', type: 'page', url: 'http://127.0.0.1' } }),
     describeCDPSurface: targets => ({ count: targets.length, primary: targets[0] })
   });
 
+  const timing=require('node:test').mock.method(performance,'now',()=>1000);
   try {
     const req = new Readable({
       read() {
@@ -611,6 +615,7 @@ asyncTest('Gateway restart-debug confirmed branch uses restart dependencies and 
 
     await gateway._handleRestartTraeDebug(req, {});
   } finally {
+    timing.mock.restore();
     traeControl.setRestartDebugDepsForTest();
     restoreEnv('TRAECN_REMOTE_DEBUGGING_PORT', previousPort);
   }
@@ -619,7 +624,14 @@ asyncTest('Gateway restart-debug confirmed branch uses restart dependencies and 
   assert.strictEqual(responseData.ok, true);
   assert.strictEqual(responseData.requestedPort, '17777');
   assert.strictEqual(responseData.connected, true);
-  assert.deepStrictEqual(restartOptions, { projectPath: '/tmp/project', profileMode: 'existing', quitTimeoutMs: 10, pollMs: 5 });
+  const { beforeQuit,signal,trackNative,...reviewedOptions }=restartOptions;
+  assert.deepStrictEqual(reviewedOptions, {
+    projectPath:'/tmp/project',profileMode:'existing',quitTimeoutMs:10,pollMs:5,
+    cdpTimeoutMs:20000,remotePort:'17777'
+  });
+  assert.strictEqual(typeof beforeQuit,'function');
+  assert.strictEqual(typeof trackNative,'function');
+  assert.ok(signal instanceof AbortSignal);
   assert.strictEqual(clientClosed, true);
   assert.strictEqual(gateway.client, null);
   assert.strictEqual(gateway.driver, null);
@@ -639,6 +651,7 @@ asyncTest('Gateway restart-debug describes the flat discovered page target', asy
     discoverTarget: async () => ({ id: 'native-page', url: 'vscode-file://vscode-app/workbench/workbench.html',
       webSocketDebuggerUrl: 'ws://127.0.0.1:17777/devtools/page/native-page' })
   });
+  const timing=require('node:test').mock.method(performance,'now',()=>1000);
   try {
     const req = Readable.from([JSON.stringify({
       confirmationPhrase: 'restart-trae-cn-with-debug-existing-profile', cdpWaitMs: 5
@@ -646,6 +659,7 @@ asyncTest('Gateway restart-debug describes the flat discovered page target', asy
     req.headers = { 'content-type': 'application/json' };
     await gateway._handleRestartTraeDebug(req, {});
   } finally {
+    timing.mock.restore();
     traeControl.setRestartDebugDepsForTest();
     restoreEnv('TRAECN_REMOTE_DEBUGGING_PORT', previousPort);
   }

@@ -9,6 +9,7 @@ const { TraeCNAutomationError } = require('./errors');
 const { CDPClient } = require('./client');
 const { getEnvWithFallback } = require('../shared/utils');
 const { runtimeDefault } = require('../config/runtime-schema');
+const { raceAbort } = require('../shared/operation-deadline');
 const {
   CDP_REQUEST_TIMEOUT_MS, MAX_CDP_RESPONSE_BYTES, positiveBound, normalizePort,
   normalizeDebuggerURL, validTargetId, remainingMs, metadataHTTP, metadataWS,
@@ -113,11 +114,12 @@ async function fetchCDPTargets(host, port, wsPath, options = {}) {
   try {
     return normalizeTargetList(await metadataHTTP(host, port, '/json/list', options), host, port);
   } catch (httpError) {
+    options.signal?.throwIfAborted();
     if (wsPath && remainingMs(options.deadlineAt) > 0) {
       try {
         const value = await metadataWS(host, port, wsPath, 'Target.getTargets', options);
         return normalizeTargetList(value?.targetInfos, host, port, true);
-      } catch { /* retain the original HTTP diagnostic */ }
+      } catch { options.signal?.throwIfAborted(); /* retain the original HTTP diagnostic */ }
     }
     throw httpError;
   }
@@ -127,11 +129,12 @@ async function fetchCDPVersion(host, port, wsPath, options = {}) {
   try {
     return versionObject(await metadataHTTP(host, port, '/json/version', options));
   } catch (httpError) {
+    options.signal?.throwIfAborted();
     if (wsPath && remainingMs(options.deadlineAt) > 0) {
       try {
         const result = await metadataWS(host, port, wsPath, 'Browser.getVersion', options);
         return normalizeWSVersion(result, host, port, wsPath);
-      } catch { /* retain the original HTTP diagnostic */ }
+      } catch { options.signal?.throwIfAborted(); /* retain the original HTTP diagnostic */ }
     }
     throw httpError;
   }
@@ -179,6 +182,7 @@ function uniquePorts(...groups) {
 }
 
 async function resolveCDPEndpoint(options = {}) {
+  options.signal?.throwIfAborted();
   const deadlineAt = discoveryDeadline(options);
   const timeoutMs = positiveBound(options.requestTimeoutMs, CDP_REQUEST_TIMEOUT_MS, 60000);
   const host = options.host || getEnvWithFallback(
@@ -213,10 +217,11 @@ async function resolveCDPEndpoint(options = {}) {
   let firstReachable = null;
 
   for (const port of ports) {
+    options.signal?.throwIfAborted();
     if (remainingMs(deadlineAt) <= 0) break;
     const wsPath = wsPathByPort[String(port)] || '';
     try {
-      const version = await fetchCDPVersion(host, port, wsPath, { timeoutMs, deadlineAt });
+      const version = await fetchCDPVersion(host, port, wsPath, { timeoutMs, deadlineAt, signal:options.signal });
       const endpoint = { host, port, version, isTraeCN: isTraeCNVersion(version), wsPathByPort };
       if (endpoint.isTraeCN) {
         const browserUrl = normalizeDebuggerURL(version.webSocketDebuggerUrl, host, port);
@@ -233,6 +238,7 @@ async function resolveCDPEndpoint(options = {}) {
       if (!firstReachable) firstReachable = endpoint;
       if (endpoint.isTraeCN) return endpoint;
     } catch (err) {
+      options.signal?.throwIfAborted();
       lastError = err;
       if (String(port) === String(configuredPort)) {
         configuredPortError = err;
@@ -240,6 +246,7 @@ async function resolveCDPEndpoint(options = {}) {
     }
   }
 
+  options.signal?.throwIfAborted();
   if (firstReachable) return firstReachable;
 
   const cause = configuredPortError || lastError;
@@ -291,7 +298,8 @@ function scoreTarget(target, titleKeywords) {
   return score;
 }
 
-async function probeTarget(candidate, deadlineAt, configuredTimeout) {
+async function probeTarget(candidate, deadlineAt, configuredTimeout, signal) {
+  signal?.throwIfAborted();
   const timeoutMs = Math.min(configuredTimeout, remainingMs(deadlineAt));
   if (!(timeoutMs > 0)) throw new Error('CDP readiness probe timed out');
   const client = new CDPClient(candidate.webSocketDebuggerUrl, {
@@ -302,9 +310,10 @@ async function probeTarget(candidate, deadlineAt, configuredTimeout) {
   });
   let timer;
   try {
-    const readiness = await Promise.race([
+    const readiness = await raceAbort(Promise.race([
       (async () => {
         await client.connect();
+        signal?.throwIfAborted();
         const check = await client.send('Runtime.evaluate', {
           expression: `
             ({
@@ -327,7 +336,8 @@ async function probeTarget(candidate, deadlineAt, configuredTimeout) {
       new Promise((_, reject) => {
         timer = setTimeout(() => reject(new Error('CDP readiness probe timed out')), timeoutMs);
       })
-    ]);
+    ]),signal);
+    signal?.throwIfAborted();
     return { candidate, readiness };
   } finally {
     clearTimeout(timer);
@@ -341,19 +351,21 @@ async function probeCandidates(candidates, options, deadlineAt) {
   const results = [];
   let next = 0;
   const worker = async () => {
-    while (next < candidates.length && remainingMs(deadlineAt) > 0) {
+    while (!options.signal?.aborted && next < candidates.length && remainingMs(deadlineAt) > 0) {
       const index = next++;
       const candidate = candidates[index];
-      try { results[index] = await probeTarget(candidate, deadlineAt, timeoutMs); }
+      try { results[index] = await probeTarget(candidate, deadlineAt, timeoutMs,options.signal); }
       catch { /* An unavailable page is not a successful readiness observation. */ }
     }
   };
   await Promise.all(Array.from({ length: Math.min(concurrency, candidates.length) }, worker));
+  options.signal?.throwIfAborted();
   // A truncated scan is not equivalent to ranking all available candidates.
   return { results: results.filter(Boolean), complete: next === candidates.length };
 }
 
 async function discoverTarget(options = {}) {
+  options.signal?.throwIfAborted();
   const deadlineAt = discoveryDeadline(options);
   const requestTimeoutMs = positiveBound(options.requestTimeoutMs, CDP_REQUEST_TIMEOUT_MS, 60000);
   const host = getEnvWithFallback('TRAECN_CDP_HOST', 'TRAE_CDP_HOST', runtimeDefault('TRAECN_CDP_HOST'));
@@ -367,7 +379,7 @@ async function discoverTarget(options = {}) {
 
   const endpoint = await resolveCDPEndpoint({
     host: options.host || host, port: options.port || port,
-    strictPort: options.strictPort, requestTimeoutMs, deadlineAt
+    strictPort: options.strictPort, requestTimeoutMs, deadlineAt,signal:options.signal
   });
   const effectiveHost = endpoint.host;
   const effectivePort = endpoint.port;
@@ -381,8 +393,9 @@ async function discoverTarget(options = {}) {
   try {
     targets = await fetchCDPTargets(effectiveHost, effectivePort,
       (endpoint.wsPathByPort && endpoint.wsPathByPort[String(effectivePort)]) || '',
-      { timeoutMs: requestTimeoutMs, deadlineAt });
+      { timeoutMs: requestTimeoutMs, deadlineAt,signal:options.signal });
   } catch (err) {
+    options.signal?.throwIfAborted();
     throw TraeCNAutomationError.connectionFailed(effectiveHost, effectivePort, err.message);
   }
 
@@ -451,6 +464,7 @@ async function discoverTarget(options = {}) {
 }
 
 async function connectToTarget(targetInfo, options = {}) {
+  options?.signal?.throwIfAborted();
   let wsUrl = targetInfo?.webSocketDebuggerUrl;
   if (!wsUrl) throw new Error('Target has no WebSocket debugger URL');
   if (targetInfo.cdpHost !== undefined || targetInfo.cdpPort !== undefined) {
@@ -462,12 +476,14 @@ async function connectToTarget(targetInfo, options = {}) {
   if (!(handshakeTimeoutMs > 0)) throw TraeCNAutomationError.cdpTimeout('target attachment', 0);
   const client = new CDPClient(wsUrl, { handshakeTimeoutMs });
   try {
-    await client.connect();
+    await raceAbort(client.connect(),options?.signal);
     for (const method of ['DOM.enable', 'Runtime.enable']) {
       const timeoutMs = remainingMs(deadlineAt);
       if (!(timeoutMs > 0)) throw TraeCNAutomationError.cdpTimeout(method, 0);
-      await client.send(method, {}, timeoutMs);
+      options?.signal?.throwIfAborted();
+      await raceAbort(client.send(method, {}, timeoutMs),options?.signal);
     }
+    options?.signal?.throwIfAborted();
     if (!client.isConnected) throw TraeCNAutomationError.cdpDisconnected('target attachment lost');
     return client;
   } catch (error) {

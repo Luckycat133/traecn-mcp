@@ -5,6 +5,8 @@ const { ConfigTransactionError } = require('../shared/config-manager');
 const { isLoopbackHost } = require('../shared/utils');
 const fs = require('node:fs');
 const path = require('node:path');
+const { operationDeadline,raceAbort,shutdownError }=require('../shared/operation-deadline');
+const { clearAttachment }=require('./desktop-transition');
 
 function canonicalPath(file) {
   const absolute = path.resolve(file);
@@ -79,6 +81,7 @@ function applyGatewayConfigChanges(gateway, changes, snapshot) {
     gateway.traeRecoveryWaitMs = config.traeControl.recoveryWaitMs;
     if (gateway.traeControl) {
       gateway.traeControl.autoStartTrae = config.traeControl.autoStart;
+      if(!gateway.traeControl.autoStartTrae) gateway.traeControl.cancelAutomatic?.();
       gateway.traeControl.recoveryCooldownMs = config.traeControl.recoveryCooldownMs;
       gateway.traeControl.recoveryWaitMs = config.traeControl.recoveryWaitMs;
     }
@@ -122,6 +125,27 @@ async function gracefulShutdownGateway(gateway, httpShutdownGraceMs) {
     finishShutdown = resolve;
     failShutdown = reject;
   });
+  // Claim shutdown before any asynchronous close. Abort native discovery
+  // and process waits at once; the process controller retains an uncertain
+  // in-flight native owner until its work actually settles.
+  const shutdownCause=shutdownError();
+  gateway._desktopTransition?.controller.abort(shutdownCause);
+  gateway._connectionAbortController?.abort(shutdownCause);
+  gateway.traeControl?.shutdown?.();
+  const deadlineAt=performance.now()+graceMs;
+  async function closeBeforeDeadline(label,close) {
+    const scope=operationDeadline(graceMs,{deadlineAt,label});
+    try {
+      // Always initiate cleanup even when an earlier owner used the full
+      // grace. Bound only the wait, never silently skip the close action.
+      const work=Promise.resolve(close());
+      await raceAbort(work,scope.signal);
+      return true;
+    } catch(error) {
+      console.warn('[Gateway] '+label+': '+(error?.message||error));
+      return false;
+    } finally{scope.dispose();}
+  }
   (async () => {
     console.log('[Gateway] Starting graceful shutdown...');
 
@@ -188,51 +212,37 @@ async function gracefulShutdownGateway(gateway, httpShutdownGraceMs) {
     }
 
     if (gateway.wsHandler && typeof gateway.wsHandler.close === 'function') {
-      try {
-        await gateway.wsHandler.close();
+      const wsHandler=gateway.wsHandler;
+      gateway.wsHandler=null;
+      if(await closeBeforeDeadline('Closing WebSocket handler',()=>wsHandler.close())) {
         console.log('[Gateway] WebSocket handler closed');
-      } catch (e) {
-        console.error('[Gateway] Error closing WebSocket handler:', e?.message || e);
       }
-      gateway.wsHandler = null;
     }
 
-    if (gateway.client) {
-      try {
-        await gateway.client.close();
+    const client=clearAttachment(gateway);
+    if(client) {
+      if(await closeBeforeDeadline('Closing CDP client',()=>client.close({force:true,waitForClose:true}))) {
         console.log('[Gateway] CDP client closed');
-      } catch (e) {
-        console.error('[Gateway] Error closing CDP client:', e?.message || e);
       }
-      gateway.client = null;
-      gateway.driver = null;
     }
 
     if (gateway.server) {
-      const server = gateway.server;
-      if (server.listening === false) {
-        gateway.server = null;
-      } else {
-        await new Promise((resolve) => {
-          let closed = false;
-          let closeTimeout = null;
-          server.close(() => {
-            closed = true;
-            if (closeTimeout) clearTimeout(closeTimeout);
-            console.log('[Gateway] HTTP server closed');
-            gateway.server = null;
-            resolve();
-          });
-          if (!closed && typeof server.closeAllConnections === 'function') {
-            closeTimeout = setTimeout(() => {
-              console.warn(
-                '[Gateway] HTTP shutdown grace period elapsed; closing remaining connections'
-              );
-              server.closeAllConnections();
-            }, graceMs);
-            closeTimeout.unref?.();
-          }
+      const server=gateway.server;
+      gateway.server=null;
+      if(server.listening!==false) {
+        let closed=false;
+        const work=new Promise((resolve,reject)=>{
+          try{server.close(()=>{closed=true;resolve();});}
+          catch(error){reject(error);}
         });
+        await closeBeforeDeadline('Closing HTTP server',()=>work);
+        if(!closed) {
+          console.warn('[Gateway] HTTP shutdown grace period elapsed; closing remaining connections');
+          try{server.closeAllConnections?.();}catch(error){console.warn('[Gateway] Forced HTTP close failed:',error.message);}
+        }
+        // A late close callback belongs only to this retired server. It
+        // cannot prolong shutdown or change a newer server reference.
+        if(closed) console.log('[Gateway] HTTP server closed');
       }
     }
 

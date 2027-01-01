@@ -24,6 +24,7 @@ const { readRuntimeEnv } = require('../config/runtime-schema');
 const { CheckInDriver } = require('../cdp/check-in-driver');
 const { isInactiveBackgroundTask, hardQueueDeadlineExpired, waitForGatewayDelay } = require('./task-lifecycle-guards');
 const { isTraeCNRunning } = require('../config/quickstart');
+const { manualRestartActive }=require('./desktop-transition');
 const {
   adapterHandshake,
   isKnownStandaloneAgentVersion,
@@ -36,6 +37,7 @@ const {
 const CONNECTION_PROTOTYPE_METHODS = {
   async _connectTraeTarget(target, prepare, ownership = {}) {
     if (this._shutdownInProgress) throw TraeCNAutomationError.cdpDisconnected('Gateway is shutting down');
+    if (this._desktopTransition?.kind === 'manual' || this.traeControl?.activeProcessKind === 'manual') throw TraeCNAutomationError.cdpDisconnected('Trae CN restart in progress');
     if (ownership.isCurrent && !ownership.isCurrent()) {
       throw TraeCNAutomationError.cdpDisconnected('CDP attachment superseded');
     }
@@ -45,14 +47,30 @@ const CONNECTION_PROTOTYPE_METHODS = {
     this._cdpAttachmentLease = lease;
     const assertActive = () => {
       if (this._shutdownInProgress) throw TraeCNAutomationError.cdpDisconnected('Gateway is shutting down');
+      if (this._desktopTransition?.kind === 'manual' || this.traeControl?.activeProcessKind === 'manual') throw TraeCNAutomationError.cdpDisconnected('Trae CN restart in progress');
       if (this._cdpAttachmentLease !== lease || this.client !== previous ||
           (ownership.isCurrent && !ownership.isCurrent())) {
         throw TraeCNAutomationError.cdpDisconnected('CDP attachment superseded');
       }
     };
-    let client;
+    let client, candidateClose;
+    const signal=this._connectionAbortController?.signal;
+    // A candidate that has not published is not in gateway.client, so
+    // shutdown must retire it directly even while an adapter probe awaits.
+    const retireCandidate=()=>{
+      if(client && this.client!==client && !candidateClose) {
+        // Invoke close before yielding: a new attachment cannot adopt
+        // this candidate in the gap between the ownership check and close.
+        try {candidateClose=Promise.resolve(client.close({force:true,waitForClose:true})).catch(()=>{});}
+        catch {candidateClose=Promise.resolve();}
+      }
+      return candidateClose;
+    };
+    const onAbort=()=>{retireCandidate();};
     try {
-      client = await connectToTarget(target, target.client);
+      client = await connectToTarget(target, signal ? { ...target.client,signal } : target.client);
+      signal?.addEventListener('abort',onAbort,{once:true});
+      if(signal?.aborted) onAbort();
       assertActive();
       const environment = await this.detectTraeEnvironment({
         client,
@@ -71,9 +89,7 @@ const CONNECTION_PROTOTYPE_METHODS = {
       const result = await (prepare ? prepare(driver) : undefined);
       assertActive();
       if (result?.success === false) {
-        if (client !== previous) {
-          try { await client.close({ force: true, waitForClose: true }); } catch { /* preserve preparation result */ }
-        }
+        if (client !== previous) await retireCandidate();
         return result;
       }
       if (!client.isConnected) throw TraeCNAutomationError.cdpDisconnected('CDP target disconnected during attachment');
@@ -100,11 +116,10 @@ const CONNECTION_PROTOTYPE_METHODS = {
     } catch (error) {
       // A candidate owns only its own provisional connection. Never close a
       // client that has meanwhile been adopted by another successful attach.
-      if (client && this.client !== client) {
-        try { await client.close({ force: true, waitForClose: true }); } catch { /* preserve the primary error */ }
-      }
+      await retireCandidate();
       throw error;
     } finally {
+      signal?.removeEventListener('abort',onAbort);
       if (this._cdpAttachmentLease === lease) this._cdpAttachmentLease = null;
       leaseSignal.resolve();
     }
@@ -113,11 +128,14 @@ const CONNECTION_PROTOTYPE_METHODS = {
   async _discoverOwnedTraeTarget(workspaceKind, isCurrent) {
     const assertActive = () => {
       if (this._shutdownInProgress) throw TraeCNAutomationError.cdpDisconnected('Gateway is shutting down');
+      if (this._desktopTransition?.kind === 'manual' || this.traeControl?.activeProcessKind === 'manual') throw TraeCNAutomationError.cdpDisconnected('Trae CN restart in progress');
       if (isCurrent && !isCurrent()) throw TraeCNAutomationError.cdpDisconnected('CDP attachment superseded');
     };
     assertActive();
     try {
-      const target = await discoverTarget(workspaceKind ? { surface: workspaceKind } : {});
+      const options = workspaceKind ? {surface:workspaceKind} : {};
+      if(this._connectionAbortController) options.signal=this._connectionAbortController.signal;
+      const target = await discoverTarget(options);
       assertActive();
       return target;
     } catch (error) {
@@ -125,14 +143,14 @@ const CONNECTION_PROTOTYPE_METHODS = {
       // An active task may reconcile only against its owned native surface.
       // An idle operator can still fall back to a different available window.
       if (!workspaceKind || [...this.taskQueue.values()].some(task => !this._isTerminalTaskStatus(task.status))) throw error;
-      const target = await discoverTarget();
+      const target = await discoverTarget(this._connectionAbortController ? {signal:this._connectionAbortController.signal} : undefined);
       assertActive();
       return target;
     }
   },
 
   async _recoverCdpAttachment(reason, { expectedClient = this.client, isCurrent } = {}) {
-    const active = () => !this._shutdownInProgress && this.client === expectedClient &&
+    const active = () => !this._shutdownInProgress && !this._desktopTransition && this.traeControl?.activeProcessKind!=='manual' && this.client === expectedClient &&
       (!isCurrent || isCurrent());
     const attached = () => this.client?.isConnected && this.driver && this.client !== expectedClient
       ? { ok: true, attached: true, client: this.client } : false;
@@ -174,6 +192,7 @@ const CONNECTION_PROTOTYPE_METHODS = {
   async _ensureConnection() {
     const ensureActive = () => {
       if (this._shutdownInProgress) throw TraeCNAutomationError.cdpDisconnected('Gateway is shutting down');
+      if (this._desktopTransition?.kind === 'manual' || this.traeControl?.activeProcessKind === 'manual') throw TraeCNAutomationError.cdpDisconnected('Trae CN restart in progress');
     };
     ensureActive();
     if (this._ensureConnectionPromise) return this._ensureConnectionPromise;
@@ -317,13 +336,13 @@ function ensureConnection(ctx) {
 }
 
 async function runCheckIn(ctx, { claim = false, scheduled = false } = {}) {
-  if (ctx.mockBridge || ctx._shutdownInProgress) return { state: 'unavailable' };
+  if (ctx.mockBridge || ctx._shutdownInProgress || ctx._desktopTransition) return { state: 'unavailable' };
 
   return ctx._withUiActionLock(async () => {
-    if (ctx._shutdownInProgress) return { state: 'unavailable' };
+    if (ctx._shutdownInProgress || ctx._desktopTransition) return { state: 'unavailable' };
     if (scheduled && !ctx.client?.isConnected) {
       try {
-        const target = await discoverTarget();
+        const target = await discoverTarget({signal:ctx._connectionAbortController?.signal});
         if (target.surface !== 'workspace') return { state: 'unavailable' };
         await ctx._connectTraeTarget(target);
       } catch {
@@ -359,7 +378,7 @@ async function runCheckIn(ctx, { claim = false, scheduled = false } = {}) {
 function startAutoCheckIn(ctx) {
   if (readRuntimeEnv('TRAECN_AUTO_CHECK_IN') !== '1' || ctx.mockBridge) return;
   const tick = () => {
-    if (ctx.uiActionInFlight || ctx._shutdownInProgress) return;
+    if (ctx.uiActionInFlight || ctx._shutdownInProgress || ctx._desktopTransition) return;
     ctx
       ._runCheckIn({ claim: true, scheduled: true })
       .then((result) => {
@@ -421,6 +440,7 @@ async function assertProjectWorkspace(ctx, projectPath) {
 async function ensureRequestedWorkspace(ctx, projectPath) {
   const ensureActive = () => {
     if (ctx._shutdownInProgress) throw TraeCNAutomationError.cdpDisconnected('Gateway is shutting down');
+    if(manualRestartActive(ctx)) throw TraeCNAutomationError.cdpDisconnected('Trae CN restart in progress');
   };
   ensureActive();
   if (!projectPath) return null;
@@ -435,7 +455,7 @@ async function ensureRequestedWorkspace(ctx, projectPath) {
       error.code = 'TRAE_BINARY_NOT_FOUND';
       throw error;
     }
-    await openProjectInExistingWindow({ binPath, projectPath });
+    await openProjectInExistingWindow({ binPath, projectPath,signal:ctx._connectionAbortController?.signal });
     ensureActive();
     const deadline = Date.now() + 15000;
     let lastError = null;
@@ -466,6 +486,7 @@ async function selectTraeMode(ctx, mode) {
 async function switchTraeMode(ctx, mode, taskId) {
   const ensureActive = () => {
     if (ctx._shutdownInProgress) throw TraeCNAutomationError.cdpDisconnected('Gateway is shutting down');
+    if(manualRestartActive(ctx)) throw TraeCNAutomationError.cdpDisconnected('Trae CN restart in progress');
   };
   ensureActive();
   if (!isKnownStandaloneAgentVersion(ctx.traeEnvironment?.appVersion)) {
@@ -490,7 +511,7 @@ async function switchTraeMode(ctx, mode, taskId) {
 
   let target;
   try {
-    target = await discoverTarget({ surface });
+    target = await discoverTarget({ surface,signal:ctx._connectionAbortController?.signal });
   } catch {
     ensureActive();
     if (surface === 'agent' && current !== 'solo') {
@@ -508,7 +529,7 @@ async function switchTraeMode(ctx, mode, taskId) {
     for (let attempt = 0; attempt < 12 && !target; attempt++) {
       ensureActive();
       try {
-        target = await discoverTarget({ surface });
+        target = await discoverTarget({ surface,signal:ctx._connectionAbortController?.signal });
       } catch {
         await waitForGatewayDelay(ctx, 250);
       }
@@ -577,13 +598,15 @@ async function buildStatusSnapshot(ctx) {
   let surface = null;
   let target = null;
 
+  const restarting=manualRestartActive(ctx);
   try {
-    const endpoint = await resolveCDPEndpoint();
+    if(restarting || ctx._shutdownInProgress) throw new Error('Desktop transition in progress');
+    const endpoint = await resolveCDPEndpoint({signal:ctx._connectionAbortController?.signal});
     cdpVersion = endpoint.version;
     cdpReachable = true;
     try {
       const targets = await fetchCDPTargets(endpoint.host, endpoint.port,
-        endpoint.wsPathByPort?.[String(endpoint.port)] || '');
+        endpoint.wsPathByPort?.[String(endpoint.port)] || '',{signal:ctx._connectionAbortController?.signal});
       surface = describeCDPSurface(targets);
       target = targets.find((item) => item.id === surface.targetId) || null;
     } catch (e) {
@@ -624,7 +647,8 @@ async function buildStatusSnapshot(ctx) {
       ? { browser: cdpVersion.Browser, protocolVersion: cdpVersion['Protocol-Version'] }
       : null,
     traeAdapter: activeAdapter ? adapterHandshake(activeAdapter) : null,
-    traeRunning: ctx.mockBridge ? null : isTraeCNRunning(),
+    traeRunning: ctx.mockBridge || restarting || ctx._shutdownInProgress ? null : isTraeCNRunning(),
+    ...(restarting?{restartInProgress:true}:{}),
     surface,
     durability: {
       ...taskStoreDurability,

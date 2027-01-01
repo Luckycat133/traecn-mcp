@@ -1,5 +1,6 @@
 'use strict';
 
+const { claimDesktopTransition, assertTransitionActive, releaseDesktopTransition }=require('../desktop-transition');
 const { waitForGatewayDelay } = require('../task-lifecycle-guards');
 
 const fs = require('node:fs');
@@ -119,7 +120,7 @@ async function handleWorkspaceContext(req, res, ctx) {
   }
 }
 
-async function openAgentProject(req, res, ctx, projectPath, { findTraeCNBinary, openProjectInExistingWindow, timeoutMs }) {
+async function openAgentProject(req, res, ctx, projectPath, { findTraeCNBinary, openProjectInExistingWindow, timeoutMs,lease }) {
   let requested;
   try {
     if (typeof projectPath !== 'string' || !path.isAbsolute(projectPath)) throw new Error('absolute path required');
@@ -129,21 +130,26 @@ async function openAgentProject(req, res, ctx, projectPath, { findTraeCNBinary, 
     return rejectBadRequest(req, res, ctx, 'projectPath must be an existing absolute directory');
   }
   return ctx._withUiActionLock(async () => {
+    assertTransitionActive(ctx,lease);
     if (ctx.traeTarget?.workspaceKind !== 'agent') {
       return ctx._json(req, res, { success: false, code: 'WORKSPACE_CONTEXT_CHANGED', error: 'TraeCN Agent is no longer the active target.' }, 409);
     }
     const driver = ctx.driver;
     let selected = await driver.selectAgentWorkspace(requested);
+    assertTransitionActive(ctx,lease);
     if (selected.reason === 'agent_workspace_not_found') {
       const binPath = findTraeCNBinary();
       if (!binPath) return ctx._json(req, res, { success: false, error: 'TraeCN binary not found.' }, 404);
-      await openProjectInExistingWindow({ binPath, projectPath: requested, timeoutMs });
+      await openProjectInExistingWindow({ binPath, projectPath: requested, timeoutMs,signal:lease.controller.signal });
+      assertTransitionActive(ctx,lease);
       await ctx.client.send('Page.bringToFront').catch(() => {});
       for (let attempt = 0; attempt < 3 && selected.reason === 'agent_workspace_not_found'; attempt++) {
         await waitForGatewayDelay(ctx, 400);
+        assertTransitionActive(ctx,lease);
         selected = await driver.selectAgentWorkspace(requested);
       }
     }
+    assertTransitionActive(ctx,lease);
     if (!selected.success || selected.projectPath !== requested) {
       return ctx._json(req, res, {
         success: false, code: 'WORKSPACE_CONTEXT_UNAVAILABLE',
@@ -167,6 +173,14 @@ async function handleOpenProject(req, res, ctx) {
     return rejectBadRequest(req, res, ctx, 'projectPath is required');
   }
 
+  let lease;
+  try{lease=claimDesktopTransition(ctx,'project');}
+  catch(error){return ctx._json(req,res,{success:false,error:error.message,code:error.code},error.statusCode||409);}
+  try{return await openProjectOwned(req,res,ctx,body,lease);}
+  finally{releaseDesktopTransition(ctx,lease);}
+}
+
+async function openProjectOwned(req,res,ctx,body,lease) {
   const projectPath = body.projectPath;
   const newInstance = body.newInstance === true;
   let result;
@@ -190,6 +204,7 @@ async function handleOpenProject(req, res, ctx) {
     if (alreadyRunning && !newInstance) {
       try {
         await ctx._ensureConnection();
+        assertTransitionActive(ctx,lease);
         if (ctx.traeTarget?.workspaceKind === 'agent' &&
             (await ctx.driver.inspectWorkspaceBlockers()).loginVisible) {
           return ctx._json(req, res, {
@@ -200,7 +215,7 @@ async function handleOpenProject(req, res, ctx) {
         }
         if (ctx.traeTarget?.workspaceKind === 'agent' && typeof ctx.driver.selectAgentWorkspace === 'function') {
           return openAgentProject(req, res, ctx, projectPath, {
-            findTraeCNBinary, openProjectInExistingWindow, timeoutMs: body.timeoutMs
+            findTraeCNBinary, openProjectInExistingWindow, timeoutMs: body.timeoutMs,lease
           });
         }
         const current = await ctx._assertProjectWorkspace(projectPath);
@@ -221,6 +236,7 @@ async function handleOpenProject(req, res, ctx) {
           return;
         }
       } catch {
+        assertTransitionActive(ctx,lease);
         // A mismatch or temporarily unavailable CDP surface means the requested
         // workspace still needs to be opened. The post-switch verification below
         // remains authoritative.
@@ -236,11 +252,14 @@ async function handleOpenProject(req, res, ctx) {
         return;
       }
 
+      assertTransitionActive(ctx,lease);
       const switchResult = await openProjectInExistingWindow({
         binPath,
         projectPath,
-        timeoutMs: body.timeoutMs
+        timeoutMs: body.timeoutMs,
+        signal:lease.controller.signal
       });
+      assertTransitionActive(ctx,lease);
       const verifyTimeoutMs = Number.isFinite(body.verifyTimeoutMs) && body.verifyTimeoutMs > 0
         ? body.verifyTimeoutMs
         : 15000;
@@ -251,6 +270,7 @@ async function handleOpenProject(req, res, ctx) {
       while (Date.now() < deadline) {
         try {
           await ctx._ensureConnection();
+          assertTransitionActive(ctx,lease);
           const verified = await ctx._assertProjectWorkspace(projectPath);
           if (!verified?.currentPath || verified.currentPath !== verified.requestedPath) {
             const error = new Error('TraeCN workspace root path is unavailable for exact verification');
@@ -264,6 +284,7 @@ async function handleOpenProject(req, res, ctx) {
           break;
         } catch (error) {
           lastVerificationError = error;
+          assertTransitionActive(ctx,lease);
           await waitForGatewayDelay(ctx, 250);
         }
       }
@@ -305,7 +326,9 @@ async function handleOpenProject(req, res, ctx) {
       return;
     }
 
-    const startResult = await startTraeCN({ binPath, projectPath, newInstance });
+    assertTransitionActive(ctx,lease);
+    const startResult = await startTraeCN({ binPath, projectPath, newInstance,signal:lease.controller.signal,trackNative:lease.trackNative });
+    assertTransitionActive(ctx,lease);
     result = {
       success: true,
       projectPath,
@@ -326,7 +349,7 @@ async function handleOpenProject(req, res, ctx) {
     while (!ctx._shutdownInProgress && performance.now() < deadline) {
       try {
         const target = await discoverTarget({
-          host: cdpHost, port: cdpPort, strictPort: true,
+          host: cdpHost, port: cdpPort, strictPort: true,signal:lease.controller.signal,
           timeoutMs: Math.max(1, Math.min(5000, Math.ceil(deadline - performance.now())))
         });
         if (target.surface === 'workspace') { pageTarget = target; break; }
@@ -335,10 +358,11 @@ async function handleOpenProject(req, res, ctx) {
       if (remaining > 0 && !ctx._shutdownInProgress) await waitForGatewayDelay(ctx, Math.min(1000, remaining));
     }
 
+    assertTransitionActive(ctx,lease);
     let cdpClient;
     try {
       if (pageTarget && !ctx._shutdownInProgress) {
-        cdpClient = await connectToTarget(pageTarget, { timeoutMs: 5000 });
+        cdpClient = await connectToTarget(pageTarget, { timeoutMs: 5000,signal:lease.controller.signal });
         if (ctx._shutdownInProgress) throw new Error('Gateway is shutting down');
         const { DomDriver } = require('../../cdp/dom-driver');
         const tempDriver = new DomDriver(cdpClient);
@@ -359,6 +383,7 @@ async function handleOpenProject(req, res, ctx) {
       }
     }
   } catch (err) {
+    if(ctx._shutdownInProgress || lease.controller.signal.aborted) return ctx._json(req,res,{success:false,projectPath,error:'Gateway is shutting down',code:'CDP_DISCONNECTED'},503);
     result = { success: false, projectPath, error: err.message };
   }
 

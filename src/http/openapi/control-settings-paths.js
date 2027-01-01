@@ -218,7 +218,9 @@ function buildTraeAndPreflightPaths() {
           responses: descResponses({
             '200': 'Restart attempted and CDP wait result returned',
             '400': 'Invalid restart options',
-            '409': 'Explicit confirmation required before closing Trae CN',
+            '409': 'Explicit confirmation required, native transition unavailable, or another desktop/recovery turn is active',
+            '503': 'Gateway shutting down',
+            '504': 'Restart or CDP readiness deadline elapsed',
           }),
         }
       ),

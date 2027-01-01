@@ -4,8 +4,8 @@ const { execFile, execSync, spawn } = require('child_process');
 const os = require('os');
 const path = require('path');
 const fs = require('fs');
-const http = require('http');
-const { getEnvWithFallback, sleep } = require('../shared/utils');
+const { getEnvWithFallback } = require('../shared/utils');
+const { operationDeadline, raceAbort, waitDelay } = require('../shared/operation-deadline');
 const { readRuntimeEnv } = require('./runtime-schema');
 
 function findTraeCNBinary() {
@@ -42,11 +42,11 @@ function findTraeCNBinary() {
 function isTraeCNRunning() {
   try {
     if (process.platform === 'darwin') {
-      const result = execSync('pgrep -f "/Trae CN\\.app/Contents/MacOS/Electron" || pgrep -f "/TraeCN\\.app/Contents/MacOS/Electron" || true', { encoding: 'utf-8' });
+      const result = execSync('pgrep -f "/Trae CN\\.app/Contents/MacOS/Electron" || pgrep -f "/TraeCN\\.app/Contents/MacOS/Electron" || true', { encoding: 'utf-8', timeout:5000, maxBuffer:1024*1024 });
       return result.trim().length > 0;
     }
     if (process.platform === 'win32') {
-      const result = execSync('tasklist /FI "IMAGENAME eq Trae CN.exe"', { encoding: 'utf-8' });
+      const result = execSync('tasklist /FI "IMAGENAME eq Trae CN.exe"', { encoding: 'utf-8', timeout:5000, maxBuffer:1024*1024 });
       return result.includes('Trae CN.exe');
     }
   } catch {
@@ -84,33 +84,67 @@ async function activateTraeCN(options = {}) {
   return { ok: true };
 }
 
-async function waitForTraeCNExit(timeoutMs = 15000, pollMs = 500) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (!isTraeCNRunning()) return true;
-    await sleep(pollMs);
-  }
-  return !isTraeCNRunning();
+// The lifecycle path cannot use a blocking execSync probe or equate a
+// process-tool failure with an absent application. The public synchronous
+// status helper remains a bounded compatibility observation.
+async function probeTraeCNRunning(options = {}) {
+  const scope=operationDeadline(options.timeoutMs ?? 5000,{
+    signal:options.signal,deadlineAt:options.deadlineAt,label:'Trae CN process probe'
+  });
+  const execute=options.execFileImpl || execFilePromise;
+  const platform=options.platform || process.platform;
+  try {
+    scope.check();
+    const command=platform==='darwin' ? 'pgrep' : platform==='win32' ? 'tasklist' : null;
+    if(!command) return false;
+    const args=platform==='darwin'
+      ? ['-f','/Trae ?CN\\.app/Contents/MacOS/Electron']
+      : ['/FI','IMAGENAME eq Trae CN.exe'];
+    try {
+      const result=await raceAbort(execute(command,args,{
+        encoding:'utf8',timeout:Math.max(1,scope.remaining()),maxBuffer:1024*1024,signal:scope.signal
+      }),scope.signal);
+      scope.check();
+      return platform==='darwin' ? String(result.stdout || '').trim().length>0 : String(result.stdout || '').includes('Trae CN.exe');
+    } catch(error) {
+      scope.check();
+      if(platform==='darwin' && error?.code===1 && !error.killed && !error.signal) return false;
+      throw error;
+    }
+  } finally { scope.dispose(); }
 }
 
 async function quitTraeCN(options = {}) {
-  if (!isTraeCNRunning()) {
-    return { ok: true, alreadyStopped: true };
-  }
-
-  if (process.platform === 'darwin') {
-    await execFilePromise('osascript', ['-e', 'tell application "Trae CN" to quit']);
-  } else if (process.platform === 'win32') {
-    await execFilePromise('taskkill', ['/IM', 'Trae CN.exe']);
-  } else {
-    throw new Error(`Graceful Trae CN quit is not implemented for ${process.platform}`);
-  }
-
-  const stopped = await waitForTraeCNExit(options.timeoutMs || 15000, options.pollMs || 500);
-  if (!stopped) {
-    throw new Error('Timed out waiting for Trae CN to quit');
-  }
-  return { ok: true, alreadyStopped: false };
+  const scope=operationDeadline(options.timeoutMs ?? 15000,{
+    signal:options.signal,deadlineAt:options.deadlineAt,label:'Trae CN quit'
+  });
+  const execute=options.execFileImpl || execFilePromise;
+  const probe=options.probeRunning || probeTraeCNRunning;
+  const platform=options.platform || process.platform;
+  const pollMs=options.pollMs || 500;
+  const running=async()=>{
+    scope.check();
+    const result=await raceAbort(probe({platform,execFileImpl:execute,
+      signal:scope.signal,deadlineAt:scope.deadlineAt,timeoutMs:Math.min(5000,scope.remaining())}),scope.signal);
+    scope.check();
+    return result;
+  };
+  try {
+    if(!(await running())) return {ok:true,alreadyStopped:true};
+    scope.check();
+    const command=platform==='darwin'?'osascript':platform==='win32'?'taskkill':null;
+    if(!command) throw new Error(`Graceful Trae CN quit is not implemented for ${platform}`);
+    const args=platform==='darwin'?['-e','tell application "Trae CN" to quit']:['/IM','Trae CN.exe'];
+    const nativeQuit=execute(command,args,{
+      encoding:'utf8',timeout:Math.max(1,scope.remaining()),signal:scope.signal,maxBuffer:1024*1024
+    });
+    options.trackNative?.(nativeQuit);
+    await raceAbort(nativeQuit,scope.signal);
+    for(;;) {
+      if(!(await running())) return {ok:true,alreadyStopped:false};
+      await waitDelay(Math.min(pollMs,scope.remaining()),scope.signal);
+    }
+  } finally{scope.dispose();}
 }
 
 function resolveMacExecutable(binPath) {
@@ -156,6 +190,7 @@ function buildReuseWindowCommand(binPath, projectPath, options = {}) {
 }
 
 async function openProjectInExistingWindow(options = {}) {
+  options.signal?.throwIfAborted();
   const binPath = options.binPath || findTraeCNBinary();
   if (!binPath) {
     throw new Error('TraeCN binary not found. Set TRAECN_BIN environment variable.');
@@ -193,7 +228,7 @@ async function startTraeCN(options = {}) {
   }
 
   const args = [];
-  const remotePort = readRuntimeEnv('TRAECN_REMOTE_DEBUGGING_PORT');
+  const remotePort = options.remotePort ?? readRuntimeEnv('TRAECN_REMOTE_DEBUGGING_PORT');
   args.push(`--remote-debugging-port=${remotePort}`);
 
   if (options.extraArgs !== undefined) {
@@ -219,48 +254,84 @@ async function startTraeCN(options = {}) {
 
   const { command, commandArgs } = buildStartCommand(binPath, args, options);
 
-  // Capture child stderr so launch failures (e.g. "bad option: --remote-debugging-port")
-  // surface instead of being swallowed by stdio:'ignore'. Cap the buffer to avoid
-  // unbounded growth for long-lived Trae instances.
-  let stderrTail = '';
-  const child = spawn(command, commandArgs, {
-    detached: true,
-    stdio: ['ignore', 'ignore', 'pipe']
+  const scope=operationDeadline(options.cdpTimeoutMs ?? 20000,{
+    signal:options.signal,deadlineAt:options.deadlineAt,label:'Trae CN launch verification'
   });
-  if (child.stderr) {
-    child.stderr.on('data', (chunk) => {
-      stderrTail += chunk.toString();
-      if (stderrTail.length > 4096) stderrTail = stderrTail.slice(-4096);
-    });
+  let stderrTail='', child, spawned=false;
+  const capture=chunk=>{stderrTail=(stderrTail+chunk.toString()).slice(-4096);};
+  const ignoreError=()=>{};
+  try {
+    scope.check();
+    const spawnChild=options.spawnImpl || spawn;
+    // Do not attach the abort signal to the detached desktop process:
+    // cancelling gateway readiness must not kill the user's Trae CN.
+    child=spawnChild(command,commandArgs,{detached:true,stdio:['ignore','ignore','pipe']});
+    const spawnedEvent=Promise.withResolvers();
+    options.trackNative?.(spawnedEvent.promise);
+    child.once('spawn',spawnedEvent.resolve);
+    child.on('error',spawnedEvent.reject);
+    child.stderr?.on('error',ignoreError);
+    child.stderr?.on('data',capture);
+    child.unref?.();
+    child.stderr?.unref?.();
+    await raceAbort(spawnedEvent.promise,scope.signal);
+    spawned=true;
+    scope.check();
+    const verify=options.verifyCDP || verifyTraeCNCDP;
+    const cdpReady=await raceAbort(verify(remotePort,scope.remaining(),500,{
+      signal:scope.signal,deadlineAt:scope.deadlineAt
+    }),scope.signal);
+    scope.check();
+    return {pid:child.pid,command,args:commandArgs,remotePort,cdpReady,launchError:cdpReady?null:stderrTail.trim()};
+  } catch(error) {
+    if(options.signal?.aborted) options.signal.throwIfAborted();
+    if(spawned && scope.signal.aborted) return {
+      pid:child.pid,command,args:commandArgs,remotePort,cdpReady:false,
+      launchError:stderrTail.trim() || error.message
+    };
+    throw error;
+  } finally {
+    // Continue draining an already-launched application's stderr without
+    // holding the gateway alive or retaining diagnostic text indefinitely.
+    child?.stderr?.removeListener('data',capture);
+    child?.stderr?.resume?.();
+    child?.stderr?.unref?.();
+    scope.dispose();
   }
-  child.unref();
-
-  // The process can start fine while CDP never comes up — e.g. a TraeCN build
-  // that rejects --remote-debugging-port (see launchError), or the port being
-  // blocked. Report readiness honestly instead of assuming the debug endpoint is listening.
-  const cdpReady = await verifyTraeCNCDP(remotePort, options.cdpTimeoutMs || 20000, 500);
-
-  return { pid: child.pid, command, args: commandArgs, remotePort, cdpReady, launchError: cdpReady ? null : stderrTail.trim() };
 }
 
-async function verifyTraeCNCDP(port, timeoutMs = 20000, pollMs = 500) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const up = await new Promise((resolve) => {
-      const req = http.get({ host: '127.0.0.1', port, path: '/json/version', timeout: 2000 }, (res) => {
-        res.resume();
-        resolve(res.statusCode === 200);
-      });
-      req.on('error', () => { req.destroy(); resolve(false); });
-      req.on('timeout', () => { req.destroy(); resolve(false); });
-    });
-    if (up) return true;
-    await sleep(pollMs);
-  }
-  return false;
+async function verifyTraeCNCDP(port, timeoutMs = 20000, pollMs = 500, options={}) {
+  const { metadataHTTP }=require('../cdp/discovery-transport');
+  const { isTraeCNVersion }=require('../cdp/discovery');
+  const scope=operationDeadline(timeoutMs,{signal:options.signal,
+    deadlineAt:options.deadlineAt,label:'Launch CDP verification'});
+  try {
+    while(scope.remaining()>0) {
+      try {
+        scope.check();
+        const version=await metadataHTTP('127.0.0.1',port,'/json/version',{
+          timeoutMs:Math.min(2000,scope.remaining()),deadlineAt:scope.deadlineAt,signal:scope.signal
+        });
+        scope.check();
+        if(isTraeCNVersion(version)) return true;
+      } catch {
+        if(options.signal?.aborted) options.signal.throwIfAborted();
+        if(scope.signal.aborted) break;
+      }
+      try { await waitDelay(Math.min(pollMs,scope.remaining()),scope.signal); }
+      catch(error) {
+        if(options.signal?.aborted) options.signal.throwIfAborted();
+        if(scope.signal.aborted) break;
+        throw error;
+      }
+    }
+    if(options.signal?.aborted) options.signal.throwIfAborted();
+    return false;
+  } finally {scope.dispose();}
 }
 
 async function restartTraeCNWithDebug(options = {}) {
+  options.signal?.throwIfAborted();
   const binPath = options.binPath || findTraeCNBinary();
   if (!binPath) {
     throw new Error('TraeCN binary not found. Set TRAECN_BIN environment variable.');
@@ -279,18 +350,28 @@ async function restartTraeCNWithDebug(options = {}) {
   if (extraArgs?.some(arg => /^--(?:user-data-dir|profile|profile-directory|profile-temp|remote-debugging-port)(?:=|$)/i.test(arg))) {
     throw new Error('TRAECN_ARGS conflicts with a confirmed existing-profile restart');
   }
+  // Validation above is intentionally before the connection-retirement
+  // callback, so an invalid binary/profile does not detach a live gateway.
+  await options.beforeQuit?.();
+  options.signal?.throwIfAborted();
   const quit = await quitTraeCN({
     timeoutMs: options.quitTimeoutMs,
-    pollMs: options.pollMs
+    pollMs: options.pollMs,
+    signal:options.signal,trackNative:options.trackNative
   });
+  options.signal?.throwIfAborted();
+  if(quit?.ok!==true) throw new Error('Trae CN quit could not be confirmed');
   const launched = await startTraeCN({
     binPath,
     projectPath: options.projectPath,
     newInstance: profileMode === 'isolated',
     useIsolatedProfile: profileMode === 'isolated' && quickstart.useIsolatedProfile,
     ...(explicitExisting ? { extraArgs, useConfiguredProjectPath:false } : {}),
-    cdpTimeoutMs: options.cdpTimeoutMs
+    cdpTimeoutMs: options.cdpTimeoutMs,
+    remotePort:options.remotePort,
+    signal:options.signal,trackNative:options.trackNative
   });
+  options.signal?.throwIfAborted();
   return { ok: launched.cdpReady, quit, launched, profileMode, launchError: launched.launchError };
 }
 
@@ -317,6 +398,7 @@ module.exports = {
   findTraeCNBinary,
   isTraeCNMainProcessCommand,
   isTraeCNRunning,
+  probeTraeCNRunning,
   quitTraeCN,
   restartTraeCNWithDebug,
   openProjectInExistingWindow,

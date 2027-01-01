@@ -136,6 +136,8 @@ class Gateway {
     this._cdpAttachmentLease = null;
     this._ensureConnectionPromise = null;
     this._recoveryConnectionPromise = null;
+    this._connectionAbortController = new AbortController();
+    this._desktopTransition = null;
     this.detectTraeEnvironment = options.detectTraeEnvironment || detectTraeEnvironment;
     this.selectTraeAdapter = options.selectTraeAdapter || selectTraeAdapter;
     this.server = null;
@@ -340,7 +342,8 @@ class Gateway {
   }
 
   async _attemptTraeRecovery(reason) {
-    const result = await this.traeControl.attemptRecovery(reason);
+    if(this._shutdownInProgress || this._desktopTransition) return false;
+    const result = await this.traeControl.attemptRecovery(reason,{signal:this._connectionAbortController?.signal});
     if (result || this.traeControl.lastRecoveryAt) {
       this.lastTraeRecoveryAt = this.traeControl.lastRecoveryAt;
     }

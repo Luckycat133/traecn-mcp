@@ -12,6 +12,7 @@ const { getQuickstartConfig, restartTraeCNWithDebug } = require('../../config/qu
 const { rejectBadRequest, hasDriverCapability } = require('./helpers');
 const { conversationId, parseConversationId, stableConversationTitle } = require('./unified-agent');
 const { runtimeDefault } = require('../../config/runtime-schema');
+const { claimDesktopTransition,assertTransitionActive,releaseDesktopTransition,retireAttachment,getProcessController }=require('../desktop-transition');
 
 const defaultRestartDebugDeps = {
   getEnvWithFallback,
@@ -195,74 +196,43 @@ async function handleRestartTraeDebug(req, res, ctx) {
     }, 409);
   }
 
-  if (ctx.client) {
-    try {
-      await ctx.client.close();
-    } catch {
-      // Closing an already-dead CDP client is non-fatal before restart.
-    }
-    ctx.client = null;
-    ctx.driver = null;
-  }
-
-  const quickstart = restartDebugDeps.getQuickstartConfig();
-  const requestedPort = restartDebugDeps.getEnvWithFallback(
-    'TRAECN_REMOTE_DEBUGGING_PORT',
-    'TRAE_REMOTE_DEBUGGING_PORT',
-    quickstart.remoteDebuggingPort || runtimeDefault('TRAECN_REMOTE_DEBUGGING_PORT')
-  );
-  process.env.TRAECN_REMOTE_DEBUGGING_PORT = requestedPort;
-
-  let restart;
-  try {
-    restart = await restartDebugDeps.restartTraeCNWithDebug({
-      projectPath: intent.projectPath,
-      profileMode: intent.profileMode,
-      quitTimeoutMs: intent.quitTimeoutMs,
-      pollMs: intent.pollMs
+  let lease;
+  try{lease=claimDesktopTransition(ctx,'manual');}
+  catch(error){return ctx._json(req,res,{ok:false,error:error.message,code:error.code},error.statusCode||409);}
+  const deps=restartDebugDeps; // one consistent dependency/config snapshot for this operation
+  let requestedPort;
+  try{
+    const quickstart=deps.getQuickstartConfig();
+    requestedPort=deps.getEnvWithFallback('TRAECN_REMOTE_DEBUGGING_PORT','TRAE_REMOTE_DEBUGGING_PORT',
+      quickstart.remoteDebuggingPort || runtimeDefault('TRAECN_REMOTE_DEBUGGING_PORT'));
+    const processController=getProcessController(ctx);
+    const run=()=>processController.restartWithDebug(intent,{
+      signal:lease.controller.signal,requestedPort,deps,
+      beforeQuit:()=>retireAttachment(ctx,lease),
+      wait:ms=>waitForGatewayDelay(ctx,ms)
     });
-  } catch (err) {
-    return ctx._json(req, res, {
-      ok: false,
-      error: err.message,
-      profileMode: 'existing',
-      requestedPort
-    }, 500);
+    // A native restart is also a UI turn. New UI work cannot slip between
+    // the before-quit retirement and the final observation.
+    const observed=typeof ctx._withUiActionLock==='function' ? await ctx._withUiActionLock(run) : await run();
+    assertTransitionActive(ctx,lease);
+    const connected=Boolean(observed.target);
+    return ctx._json(req,res,{
+      ok:connected,action:'restart_trae_debug',profileMode:'existing',requestedPort,
+      restart:observed.restart,cdpWaitMs:intent.cdpWaitMs,connected,
+      surface:connected?deps.describeCDPSurface([observed.target]):null,
+      error:connected?null:observed.error,
+      ...(!connected?{code:'CDP_TIMEOUT'}:{})
+    },connected?200:504);
+  }catch(error){
+    return ctx._json(req,res,{
+      ok:false,error:error?.message || 'Trae CN restart failed',
+      ...(error?.code?{code:error.code}:{}),profileMode:'existing',requestedPort,connected:false,surface:null
+    },error?.statusCode || (ctx._shutdownInProgress?503:500));
+  }finally{
+    releaseDesktopTransition(ctx,lease);
   }
-
-  const { cdpWaitMs } = intent;
-  const startedAt = Date.now();
-  let connected = false;
-  let surface = null;
-  let lastError = null;
-  while (Date.now() - startedAt < cdpWaitMs) {
-    try {
-      surface = await restartDebugDeps.discoverTarget();
-      const target = surface?.target || surface;
-      if (!target?.id || !target.url || (target.type && target.type !== 'page')) {
-        throw new Error('No usable Trae CN page target after restart');
-      }
-      surface = { ...target, type: target.type || 'page' };
-      connected = true;
-      break;
-    } catch (err) {
-      lastError = err.message;
-      await waitForGatewayDelay(ctx, 1000);
-    }
-  }
-
-  ctx._json(req, res, {
-    ok: connected,
-    action: 'restart_trae_debug',
-    profileMode: 'existing',
-    requestedPort,
-    restart,
-    cdpWaitMs,
-    connected,
-    surface: surface ? restartDebugDeps.describeCDPSurface([surface]) : null,
-    error: connected ? null : (lastError || 'Timed out waiting for CDP')
-  }, connected ? 200 : 504);
 }
+
 async function handleReviewGateStatus(req, res, ctx) {
   await ctx._ensureConnection();
   const result = hasDriverCapability(ctx, 'checkTaskReviewGate')

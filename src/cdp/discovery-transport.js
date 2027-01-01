@@ -71,6 +71,7 @@ function parseJSON(bytes) {
 
 function metadataHTTP(host, port, resource, options = {}) {
   const timeoutMs = requestTimeout(options);
+  if (options.signal?.aborted) return Promise.reject(options.signal.reason);
   if (!(timeoutMs > 0)) return Promise.reject(new Error('CDP ' + resource + ' request timed out'));
   return new Promise((resolve, reject) => {
     let req, response, settled = false;
@@ -80,6 +81,7 @@ function metadataHTTP(host, port, resource, options = {}) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      options.signal?.removeEventListener('abort',onAbort);
       if (error) {
         // An HTTP error or a deadline is not permission to keep draining an
         // infinite response. This one-shot connection has no future owner.
@@ -88,8 +90,11 @@ function metadataHTTP(host, port, resource, options = {}) {
         reject(error);
       } else resolve(value);
     };
+    const onAbort = () => finish(options.signal.reason || new Error('CDP request aborted'));
     const overLimit = () => finish(new Error('CDP ' + resource + ' response exceeds maximum size'));
     const timer = setTimeout(() => finish(new Error('CDP ' + resource + ' request timed out')), timeoutMs);
+    options.signal?.addEventListener('abort',onAbort,{once:true});
+    if(options.signal?.aborted){onAbort();return;}
     try {
       req = http.get(endpointURL(host, port, resource), { agent: false }, res => {
         response = res;
@@ -125,6 +130,7 @@ function metadataHTTP(host, port, resource, options = {}) {
 
 function metadataWS(host, port, wsPath, method, options = {}) {
   const timeoutMs = requestTimeout(options);
+  if (options.signal?.aborted) return Promise.reject(options.signal.reason);
   if (!(timeoutMs > 0)) return Promise.reject(new Error('CDP WS ' + method + ' request timed out'));
   return new Promise((resolve, reject) => {
     let socket, settled = false;
@@ -132,6 +138,7 @@ function metadataWS(host, port, wsPath, method, options = {}) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      options.signal?.removeEventListener('abort',onAbort);
       if (socket) {
         socket.removeListener('open', onOpen);
         socket.removeListener('message', onMessage);
@@ -144,6 +151,7 @@ function metadataWS(host, port, wsPath, method, options = {}) {
       if (error) reject(error);
       else resolve(result);
     };
+    const onAbort = () => finish(options.signal.reason || new Error('CDP WS request aborted'));
     const onOpen = () => {
       try {
         socket.send(JSON.stringify({ id: 1, method, params: {} }), error => { if (error) finish(error); });
@@ -165,6 +173,8 @@ function metadataWS(host, port, wsPath, method, options = {}) {
     const onClose = () => finish(new Error('CDP WS closed before ' + method + ' replied'));
     const onError = error => finish(error);
     const timer = setTimeout(() => finish(new Error('CDP WS ' + method + ' request timed out')), timeoutMs);
+    options.signal?.addEventListener('abort',onAbort,{once:true});
+    if(options.signal?.aborted){onAbort();return;}
     try {
       socket = new WebSocket(endpointURL(host, port, wsPath, 'ws'), {
         maxPayload: MAX_CDP_RESPONSE_BYTES,

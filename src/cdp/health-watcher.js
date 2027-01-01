@@ -56,7 +56,7 @@ class CDPHealthWatcher extends EventEmitter {
    * `start` with a null/undefined client is a no-op.
    */
   start(client) {
-    if (!this.enabled || !client || this.gateway?._shutdownInProgress) return;
+    if (!this.enabled || !client || this.gateway?._shutdownInProgress || this.gateway?._desktopTransition?.kind==='manual') return;
     if (this._client === client) return;
 
     this.stop();
@@ -106,7 +106,7 @@ class CDPHealthWatcher extends EventEmitter {
   }
 
   _isCurrent(watch) {
-    return watch && watch === this._watch && this.enabled && !this.gateway?._shutdownInProgress;
+    return watch && watch === this._watch && this.enabled && !this.gateway?._shutdownInProgress && this.gateway?._desktopTransition?.kind!=='manual';
   }
 
   _attachClient(watch) {
@@ -234,6 +234,7 @@ class CDPHealthWatcher extends EventEmitter {
     if (this._recovering) return { ok: false, reason: 'recovering' };
     if (!this.gateway) return { ok: false, reason: 'no-gateway' };
     if (this.gateway.mockBridge) return { ok: false, reason: 'mock-bridge' };
+    if(this.gateway._desktopTransition) return {ok:false,reason:'desktop-transition'};
     if (!this.gateway.autoStartTrae) return { ok: false, reason: 'auto-start-trae-off' };
 
     // Respect gateway cooldown. _attemptTraeRecovery enforces it itself, so

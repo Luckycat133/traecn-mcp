@@ -333,3 +333,21 @@ test('post-launch diagnostics verify the chosen endpoint and release a temporary
   await until(() => wss.clients.size === 0);
   assert.equal(mocks[4].mock.callCount(), 1, 'post-launch attachment must use the verified discovery owner');
 });
+
+test('shutdown abort retires an unpublished candidate during a stalled adapter handshake exactly once',async()=>{
+  const gate=deferred();const f=fixture({detect:()=>gate.promise});
+  f.gateway._connectionAbortController=new AbortController();
+  const pending=f.gateway._connectTraeTarget(f.target).then(()=>null,error=>error);
+  try{
+    await until(()=>f.calls.detect.length===1);
+    f.gateway._shutdownInProgress=Promise.resolve();
+    f.gateway._connectionAbortController.abort(Error('fixture shutdown'));
+    await until(()=>f.candidate.closed===1);
+    assert.equal(f.gateway.client,null);
+    gate.resolve({page:'late'});
+    const result=await pending;
+    assert.equal(result?.code,'CDP_DISCONNECTED');
+    assert.equal(f.candidate.closed,1);
+    assert.equal(f.gateway.client,null);
+  }finally{gate.resolve({page:'late'});await pending;}
+});

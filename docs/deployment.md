@@ -131,6 +131,33 @@ The LaunchAgent path is also the recommended production path for async queue wor
 - lets external TraeCN model queues wait indefinitely by default; set
   `TRAECN_QUEUE_MAX_WAIT_MS` only when you want a local queue timeout
 
+### Confirmed restart and automatic recovery ownership
+
+A confirmed `POST /api/trae/restart-debug` is an exclusive local desktop turn.
+It does not queue a second restart behind one in progress. HTTP 409
+`TRAE_TRANSITION_IN_PROGRESS` means an existing foreground/UI, project,
+attachment, or recovery owner is still active; wait before retrying. Mock
+bridge mode never dispatches a native restart or project launch. No new MCP
+tools, permissions, or automatic restart flags are introduced.
+
+The gateway validates the existing-profile launch configuration before
+retiring CDP, stops the health watcher, and clears the entire old attachment
+tuple while retaining the last owned workspace and durable task identity.
+Manual and automatic recovery share one process owner. A timed-out or
+cancelled caller cannot release an unsettled process operation to another
+quit/launch; shutdown cancels its observation without killing a detached
+Trae CN process.
+
+The confirmed quit timeout now covers the process check, graceful quit
+helper, and exit polling as one deadline. Launch CDP verification retains
+its existing 20-second budget. The subsequent `cdpWaitMs` (manual) or
+`TRAECN_TRAE_RECOVERY_WAIT_MS` (automatic) bounds the full post-launch
+discovery/retry phase, including each HTTP/WS/page probe and retry delay.
+Readiness must be observed on the requested local loopback port with a verified Trae CN
+target, not a late response or a different application. Gateway shutdown
+aborts discovery/recovery and bounds asynchronous resource retirement by
+its existing HTTP shutdown grace.
+
 ### CDP discovery and attachment ownership
 
 The gateway verifies the TraeCN product before probing page targets. It uses
