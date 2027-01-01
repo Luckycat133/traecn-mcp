@@ -149,6 +149,13 @@ async function handlePreflight(req, res, ctx) {
     return rejectBadRequest(req, res, ctx, 'command must be a string');
   }
 
+  const commandPlan = body.command
+    ? buildConfirmationPlan({
+        command: body.command,
+        params: body.params === undefined ? {} : body.params,
+        forceConfirm: body.forceConfirm === true,
+      })
+    : null;
   let status = await ctx._statusSnapshot();
   const connectionProbe = await ctx._probe('connection', async () => {
     await ctx._ensureConnection();
@@ -188,13 +195,7 @@ async function handlePreflight(req, res, ctx) {
         canAutoApprove: dialogProbe.value.canAutoApprove,
       })
     : null;
-  const commandPlan = body.command
-    ? buildConfirmationPlan({
-        command: body.command,
-        params: body.params || {},
-        forceConfirm: body.forceConfirm === true,
-      })
-    : null;
+
   const queueAllowsSubmit = !queue?.queued || queue?.canSubmit === true;
   const canDelegate =
     connected &&

@@ -153,7 +153,7 @@ function buildTraeAndPreflightPaths() {
             { requiredFields: ['command'], requiredBody: true }
           ),
           responses: descResponses({
-            '200': 'Confirmation and preflight plan',
+            '200': 'Version 2 confirmation and preflight intent plan (not an authentication credential)',
             '400': 'Invalid command plan request',
           }),
         }
@@ -206,15 +206,18 @@ function buildTraeAndPreflightPaths() {
             confirmationPhrase: {
               type: 'string',
               description:
-                'Required unless confirmationId matches the generated restart_trae_debug confirmation plan.',
+                'Existing explicit restart phrase; if an ID is also supplied it must match the v2 restart plan.',
             },
-            confirmationId: { type: 'string' },
-            projectPath: { type: 'string' },
-            quitTimeoutMs: { type: 'number' },
-            cdpWaitMs: { type: 'number' },
+            confirmationId: { type: 'string', description: 'Exact v2 intent ID; regenerate IDs issued by older gateways.' },
+            projectPath: { type: 'string', description: 'Optional explicit project path; omission adds no configured project.' },
+            profileMode: { type: 'string', enum: ['existing'] },
+            quitTimeoutMs: { type: 'integer', minimum: 1, default: 15000 },
+            pollMs: { type: 'integer', minimum: 1, default: 500 },
+            cdpWaitMs: { type: 'integer', minimum: 1, default: 60000 },
           }),
           responses: descResponses({
             '200': 'Restart attempted and CDP wait result returned',
+            '400': 'Invalid restart options',
             '409': 'Explicit confirmation required before closing Trae CN',
           }),
         }
@@ -248,15 +251,17 @@ function buildSettingsAndDialogPaths() {
     {
       requestBody: jsonObjectBody(
         {
-          section: { type: 'string', description: 'Sidebar section to navigate to first' },
+          section: { type: 'string', description: 'Sidebar section to navigate to first; required for confirmed writes' },
           label: { type: 'string', description: 'Exact label text of the setting item' },
           kind: { type: 'string', enum: ['auto', 'toggle', 'option', 'text'] },
           restoreChat: { type: 'boolean' },
+          confirmationId: { type:'string', description:'Exact v2 intent ID' },
+          requireConfirmation: { type:'boolean' },
+          forceConfirm: { type:'boolean' },
           value: {
             oneOf: [
               { type: 'string', description: 'For dropdowns: exact option text to select' },
               { type: 'boolean', description: 'For toggles: true=on, false=off' },
-              { type: 'number', description: 'For numeric text inputs' },
             ],
           },
         },
@@ -268,6 +273,7 @@ function buildSettingsAndDialogPaths() {
           value: {},
           result: { type: 'string' },
         }),
+        '409': jsonObjectResponse('Confirmation required or value not applied', { code:{type:'string'}, plan:{type:'object'} }),
       },
     }
   );
@@ -417,17 +423,32 @@ function buildSettingsAndDialogPaths() {
               description:
                 'Answer text or option label for Trae question cards, e.g. Uncommitted changes',
             },
-            option: { type: 'string', description: 'Alias for answer' },
+            option: { type: 'string', description: 'Alias for answer; supplied aliases must agree' },
+            value: { type:'string', description:'Alias for answer' },
+            taskId: { type:'string', description:'Exact tracked task; supply with interactionRequestId' },
+            interactionRequestId: { type:'string' },
+            expectedCommand: { type:'string' },
+            acknowledgeRisk: { type:'boolean' },
+            reason: { type:'string' },
+            confirmationId: { type:'string', description:'Exact v2 intent ID' },
+            requireConfirmation: { type:'boolean' },
+            forceConfirm: { type:'boolean' },
           }),
           responses: descResponses({
             '200': 'Dialog action result',
             '400': 'Invalid action',
+            '409': 'Confirmation required or interaction changed',
           }),
         }),
       },
       '/api/dialog/dismiss': {
         post: authedOp('Dismiss the current TraeCN dialog', 'dismissDialog', {
-          responses: descResponses({ '200': 'Dismiss result' }),
+          requestBody: jsonObjectBody({
+            taskId:{type:'string'}, interactionRequestId:{type:'string'},
+            expectedCommand:{type:'string'}, reason:{type:'string'},
+            confirmationId:{type:'string'}, requireConfirmation:{type:'boolean'}, forceConfirm:{type:'boolean'}
+          }),
+          responses: descResponses({ '200': 'Dismiss result', '409':'Confirmation required or interaction changed' }),
         }),
       },
     },

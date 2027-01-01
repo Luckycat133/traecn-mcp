@@ -63,22 +63,42 @@ function normalizeSettings(data) {
   return { ok: true, section: d.section || null, content: d };
 }
 
-function normalizeSetResult(data) {
-  const d = unwrapResponse(data) || {};
-  return { ok: true, label: d.label, value: d.value };
+function operationFailure(response, data) {
+  const status = Number.isInteger(response?.status) ? response.status : null;
+  if ((status !== null && (status < 200 || status >= 300)) || data.error ||
+      data.ok === false || data.verified === false) {
+    return {
+      error: typeof data.error === 'string' ? data.error : 'Operation was not confirmed by the gateway',
+      ...(typeof data.code === 'string' ? {code:data.code} : {}),
+      ...(typeof data.message === 'string' ? {message:data.message} : {}),
+      ...(data.plan && typeof data.plan === 'object' ? {plan:data.plan} : {}),
+      ...(status !== null ? {httpStatus:status} : {})
+    };
+  }
+  return null;
 }
 
-function normalizeApproveResult(data) {
+function normalizeSetResult(data, requestedLabel = null) {
   const d = unwrapResponse(data) || {};
+  const failure = operationFailure(data,d) ||
+    (typeof d.label !== 'string' || !Object.prototype.hasOwnProperty.call(d,'value') ? {error:'Settings result was not verified'} : null);
+  return { ok: !failure, label: d.label ?? requestedLabel, value: d.value, ...failure };
+}
+
+function normalizeApproveResult(data, requestedAction = null) {
+  const d = unwrapResponse(data) || {};
+  const failure = operationFailure(data,d) ||
+    (typeof d.success !== 'boolean' ? {error:'Dialog action result was not verified'} : null);
   return {
-    ok: true,
-    success: d.success,
-    action: d.action,
+    ok: !failure,
+    success: !failure && d.success === true,
+    action: d.action ?? requestedAction,
     clicked: d.buttonClicked || null,
     requiresAgentReview: d.requiresAgentReview === true,
     risk: d.risk || null,
     reasonCodes: d.reasonCodes || [],
-    command: d.command || null
+    command: d.command || null,
+    ...failure
   };
 }
 

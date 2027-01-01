@@ -93,9 +93,9 @@ async function withServer(run) {
   ]);
 
   await withServer(async (context, requests) => {
-    const confirmationIdFor = (section, label, value) => buildConfirmationPlan({
+    const confirmationIdFor = (section, label, value, kind) => buildConfirmationPlan({
       command: 'settings_set',
-      params: { section, label, value }
+      params: { section, label, value, kind, restoreChat: true }
     }).confirmationId;
     const sent = await callTool('traecn_send_message', {
       message: 'Review the repository',
@@ -150,9 +150,9 @@ async function withServer(run) {
       { method: 'GET', url: '/api/settings/sections?restoreChat=true', body: null },
       { method: 'GET', url: '/api/settings/read?section=%E9%80%9A%E7%94%A8&restoreChat=true', body: null },
       { method: 'GET', url: '/api/settings/options?section=%E9%80%9A%E7%94%A8&label=%E8%AF%AD%E8%A8%80&restoreChat=true', body: null },
-      { method: 'POST', url: '/api/settings/set', body: { section: '通用', label: 'Auto Save', value: true, kind: 'toggle', confirmationId: confirmationIdFor('通用', 'Auto Save', true), restoreChat: true } },
-      { method: 'POST', url: '/api/settings/set', body: { section: '通用', label: '语言', value: 'English', kind: 'option', confirmationId: confirmationIdFor('通用', '语言', 'English'), restoreChat: true } },
-      { method: 'POST', url: '/api/settings/set', body: { section: 'MCP', label: '服务器地址', value: 'http://127.0.0.1', kind: 'text', confirmationId: confirmationIdFor('MCP', '服务器地址', 'http://127.0.0.1'), restoreChat: true } },
+      { method: 'POST', url: '/api/settings/set', body: { section: '通用', label: 'Auto Save', value: true, kind: 'toggle', confirmationId: confirmationIdFor('通用', 'Auto Save', true, 'toggle'), restoreChat: true } },
+      { method: 'POST', url: '/api/settings/set', body: { section: '通用', label: '语言', value: 'English', kind: 'option', confirmationId: confirmationIdFor('通用', '语言', 'English', 'option'), restoreChat: true } },
+      { method: 'POST', url: '/api/settings/set', body: { section: 'MCP', label: '服务器地址', value: 'http://127.0.0.1', kind: 'text', confirmationId: confirmationIdFor('MCP', '服务器地址', 'http://127.0.0.1', 'text'), restoreChat: true } },
       { method: 'POST', url: '/api/conversations/manage', body: { action: 'create' } },
       { method: 'POST', url: '/api/conversations/manage', body: { action: 'select', conversationId: 'solo:chat-a' } },
       { method: 'POST', url: '/api/conversations/manage', body: {

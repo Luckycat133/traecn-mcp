@@ -164,12 +164,12 @@ const config = {
     );
   },
 
-  async setSetting(label, value, section = null) {
+  async setSetting(label, value, section = null, options = {}) {
     const skill = getSkill();
     return withSkillError(
       '设置失败. 请检查设置项名称和区域',
       { label, value, section },
-      () => skill.setSetting(label, value, section)
+      () => skill.setSetting(label, value, section, options)
     );
   }
 };
@@ -183,12 +183,12 @@ const dialog = {
     return withSkillError('检查对话框失败', {}, () => skill.checkDialog());
   },
 
-  async approveDialog(action = 'auto', wait = false) {
+  async approveDialog(action = 'auto', wait = false, options = {}) {
     const skill = getSkill();
     return withSkillError(
       '批准对话框失败. 可用操作: trust, deny, auto',
       { action },
-      () => skill.approveDialog(action, wait)
+      () => skill.approveDialog(action, wait, options)
     );
   },
 

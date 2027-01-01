@@ -2,6 +2,7 @@
 
 const http = require('http');
 const { readStreamWithLimit } = require('../shared/http-body');
+const { settingsIntentValue, settingsIntentKind } = require('../shared/confirmation-intent');
 const { TERMINAL_TASK_STATUSES, isTerminalTaskStatus } = require('./task-observation');
 const { DEFAULT_TASK_POLL_MS, combineSignals, waitForTask } = require('./task-waiter');
 
@@ -9,6 +10,13 @@ const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_PORT = 8788;
 const DEFAULT_TIMEOUT = 120000;
 const MAX_RESPONSE_BYTES = 1024 * 1024;
+function definedFields(source, fields) {
+  return Object.fromEntries(fields.filter(field => source[field] !== undefined).map(field => [field, source[field]]));
+}
+
+const CONFIRMATION_FIELDS = ['confirmationId','requireConfirmation','forceConfirm'];
+const DIALOG_FIELDS = ['answer','option','value','taskId','interactionRequestId','expectedCommand','acknowledgeRisk','reason',...CONFIRMATION_FIELDS];
+
 function delegationBody(task, options) {
   const body = { task };
   if (options.projectPath) body.projectPath = options.projectPath;
@@ -135,25 +143,20 @@ class TraeCNApiClient {
     return this._request('POST', '/api/confirm/plan', {
       command,
       params,
-      forceConfirm: options.forceConfirm === true
+      forceConfirm: options.forceConfirm === undefined ? false : options.forceConfirm
     });
   }
 
   async preflight(options = {}) {
     const body = {};
     if (options.command) body.command = options.command;
-    if (options.params) body.params = options.params;
-    if (options.forceConfirm === true) body.forceConfirm = true;
+    if (options.params !== undefined) body.params = options.params;
+    if (options.forceConfirm !== undefined) body.forceConfirm = options.forceConfirm;
     return this._request('POST', '/api/preflight', body);
   }
 
   async restartTraeDebug(options = {}) {
-    const body = {};
-    if (options.projectPath) body.projectPath = options.projectPath;
-    if (options.confirmationPhrase) body.confirmationPhrase = options.confirmationPhrase;
-    if (options.confirmationId) body.confirmationId = options.confirmationId;
-    if (options.quitTimeoutMs !== undefined) body.quitTimeoutMs = options.quitTimeoutMs;
-    if (options.cdpWaitMs !== undefined) body.cdpWaitMs = options.cdpWaitMs;
+    const body = definedFields(options, ['projectPath','confirmationPhrase','confirmationId','quitTimeoutMs','pollMs','cdpWaitMs','profileMode']);
     return this._request('POST', '/api/trae/restart-debug', body);
   }
 
@@ -328,9 +331,8 @@ class TraeCNApiClient {
     return this._request('POST', '/api/settings/set', {
       section,
       ...data,
-      ...(options.confirmationId ? { confirmationId: options.confirmationId } : {}),
-      ...(options.requireConfirmation === true ? { requireConfirmation: true } : {}),
-      restoreChat: options.restoreChat === true
+      ...definedFields(options, CONFIRMATION_FIELDS),
+      restoreChat: options.restoreChat === undefined ? false : options.restoreChat
     });
   }
 
@@ -348,8 +350,9 @@ class TraeCNApiClient {
       case 'toggle':
       case 'dropdown':
       case 'set': {
-        const value = params.value !== undefined ? params.value : (params.enabled !== undefined ? params.enabled : params.text);
-        return this.settingsWrite(params.section || null, { label: params.label, value });
+        const value = settingsIntentValue(params);
+        const kind = settingsIntentKind(action,params.kind);
+        return this.settingsWrite(params.section ?? null, { label: params.label, value, ...(kind !== undefined ? {kind} : {}) }, params);
       }
       case 'back':
         return this.settingsBackToChat();
@@ -389,15 +392,13 @@ class TraeCNApiClient {
   async approveDialog(action = 'auto', options = {}) {
     return this._request('POST', '/api/dialog/approve', {
       action,
-      confirmationId: options.confirmationId,
-      requireConfirmation: options.requireConfirmation === true
+      ...definedFields(options,DIALOG_FIELDS)
     });
   }
 
   async dismissDialog(options = {}) {
     return this._request('POST', '/api/dialog/dismiss', {
-      confirmationId: options.confirmationId,
-      requireConfirmation: options.requireConfirmation === true
+      ...definedFields(options,DIALOG_FIELDS)
     });
   }
 

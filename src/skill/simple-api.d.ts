@@ -13,6 +13,8 @@ import {
   SettingsResult,
   SetSettingResult,
   ApproveResult,
+  SettingsWriteOptions,
+  DialogApprovalOptions,
   DialogStatus,
   QueueStatus,
   SkillOptions,
@@ -27,6 +29,7 @@ import {
 
 // 导出 TraeCNSkill
 export { TraeCNSkill };
+export type { SettingsWriteOptions, DialogApprovalOptions };
 
 /**
  * 获取 Skill 实例（单例模式；显式不同的网关上下文会被拒绝）
@@ -142,14 +145,14 @@ export declare function getSettings(section?: string | null): Promise<SettingsRe
  * @param value - 设置值
  * @param section - 设置区域（可选）
  */
-export declare function setSetting(label: string, value: any, section?: string | null): Promise<SetSettingResult>;
+export declare function setSetting(label: string, value: any, section?: string | null, options?: SettingsWriteOptions): Promise<SetSettingResult>;
 
 /**
  * 批准对话框
  * @param action - 批准动作
  * @param wait - 是否等待
  */
-export declare function approveDialog(action?: string, wait?: boolean): Promise<ApproveResult>;
+export declare function approveDialog(action?: string, wait?: boolean, options?: DialogApprovalOptions): Promise<ApproveResult>;
 
 /**
  * 检查对话框状态

@@ -146,3 +146,57 @@ recovery command:
   older unimplemented `/api/settings/action` path.
 - Keep the gateway bound to `127.0.0.1` and configure
   `TRAECN_GATEWAY_TOKEN` when OpenClaw or browsers can reach the gateway.
+
+### Confirmation plans (v2)
+
+`confirm_plan` and `preflight.commandPlan` return a versioned, deterministic
+`confirmationId` for the complete JSON intent, including nested objects and
+ordered arrays. This is an **intent correlation identifier**, not a secret,
+authentication credential, one-time token, or proof that a human approved
+an operation. Keep using the existing gateway token and approval policy.
+
+Upgrade the gateway and MCP/command clients together. Older truncated IDs
+are not accepted by v2 enforcement: a 409
+`OPERATION_CONFIRMATION_REQUIRED` includes a fresh plan and migration
+message. Review the exact current intent with the user again before using its
+new ID. The client does not silently substitute local planning for a server's
+validation or authorization error.
+
+The existing operation-confirmation enforcement setting remains off by default.
+With `TRAECN_ENFORCE_OPERATION_CONFIRMATION=1`, or an explicit
+`requireConfirmation: true` / `forceConfirm: true`, the legacy settings and
+dialog write endpoints enforce the matching plan. Classifying another command
+as high risk is advisory and does not add a new authorization path. The
+20-tool MCP surface and task-specific interaction authorization are unchanged.
+
+- For confirmed `settings_set`, specify the exact `section`, `label`,
+  `value`, `kind`, and `restoreChat` intent. Omitted kind means `auto`;
+  for booleans, auto and toggle represent the same successful operation.
+  Omitted `restoreChat` means false. The three MCP setting tools bind their
+  exact control kind and chat-restoration behavior automatically.
+- For `approve_dialog` or `dismiss_dialog`, bind the intended action, answer,
+  exact expected command, risk acknowledgement, audit reason, and any explicit
+  `taskId` + `interactionRequestId` together. For tracked work, prefer the
+  exact task checkpoint; a stale explicit scope never falls back to a generic
+  visible dialog. Current-dialog actions without IDs remain legacy-scoped.
+  A plan does not replace the existing command-risk and native checkpoint
+  checks. Answer aliases must agree if more than one is supplied.
+- For `restart_trae_debug`, the plan binds `projectPath`, existing profile,
+  `quitTimeoutMs` (default 15000), `pollMs` (500), and post-launch
+  `cdpWaitMs` (60000). The documented explicit restart phrase is still
+  accepted alone; if both phrase and ID are supplied, both must agree.
+  Omitted project means no additional configured project is opened. The
+  explicit existing-profile restart does not inherit an isolated-profile
+  default; conflicting user-data/profile/debug-port extra arguments are
+  rejected before quitting TraeCN.
+
+The HTTP body `confirmationId` and `X-TRAECN-Confirmation-Id` header may
+carry the same ID; if both are present they must agree.
+
+The direct OpenClaw settings tools accept the same confirmation options as
+`traecn_command`. In the SDK, use `planOperation` or `preflight` on the
+same skill instance, then pass the approved confirmation metadata as the
+optional final argument to `setSetting(label, value, section, options)` or
+`approveDialog(action, wait, options)`. A refused or stale operation returns
+`ok: false` with the gateway error/code and its replacement plan, instead of
+reporting a successful write.

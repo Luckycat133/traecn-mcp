@@ -114,7 +114,7 @@ const COMMAND_DEFINITIONS = Object.freeze([
     command: COMMANDS.RESTART_TRAE_DEBUG,
     summary: '在明确确认后关闭 Trae CN，并用已登录 existing profile 和 CDP 调试端口重新启动',
     required: [],
-    optional: ['confirmationPhrase', 'confirmationId', 'projectPath', 'quitTimeoutMs', 'cdpWaitMs']
+    optional: ['confirmationPhrase', 'confirmationId', 'projectPath', 'quitTimeoutMs', 'pollMs', 'cdpWaitMs', 'profileMode']
   },
   {
     command: COMMANDS.STATUS,
@@ -264,7 +264,7 @@ const COMMAND_DEFINITIONS = Object.freeze([
     command: COMMANDS.SETTINGS_SET,
     summary: '按设置项标签写入字符串、布尔值或下拉选项',
     required: ['label', 'value'],
-    optional: ['section', 'confirmationId', 'requireConfirmation']
+    optional: ['section', 'kind', 'restoreChat', 'confirmationId', 'requireConfirmation', 'forceConfirm']
   },
   {
     command: COMMANDS.SETTINGS_NAVIGATE,
@@ -288,13 +288,13 @@ const COMMAND_DEFINITIONS = Object.freeze([
     command: COMMANDS.APPROVE_DIALOG,
     summary: '批准、拒绝或自动处理当前弹窗',
     required: [],
-    optional: ['action', 'confirmationId', 'requireConfirmation']
+    optional: ['action', 'answer', 'option', 'value', 'taskId', 'interactionRequestId', 'expectedCommand', 'acknowledgeRisk', 'reason', 'confirmationId', 'requireConfirmation', 'forceConfirm']
   },
   {
     command: COMMANDS.DISMISS_DIALOG,
     summary: '关闭当前弹窗',
     required: [],
-    optional: ['confirmationId', 'requireConfirmation']
+    optional: ['taskId', 'interactionRequestId', 'expectedCommand', 'reason', 'confirmationId', 'requireConfirmation', 'forceConfirm']
   },
   {
     command: COMMANDS.BATCH_SUBMIT,

@@ -38,10 +38,10 @@ const {
   negotiateLegacyProtocolVersion
 } = require('./protocol');
 
-function settingsWriteOptions(section, label, value) {
+function settingsWriteOptions(section, label, value, kind) {
   const plan = buildConfirmationPlan({
     command: 'settings_set',
-    params: { section, label, value }
+    params: { section, label, value, kind, restoreChat: true }
   });
   return { restoreChat: true, confirmationId: plan.confirmationId };
 }
@@ -156,7 +156,7 @@ async function callTool(name, args = {}, context = envContext(), authContext = {
         label: args.label,
         value: args.enabled,
         kind: 'toggle'
-      }, settingsWriteOptions(args.section, args.label, args.enabled));
+      }, settingsWriteOptions(args.section, args.label, args.enabled, 'toggle'));
       return asMcpContent(unwrapGatewayResult(result));
     }
     case 'select_setting_option': {
@@ -164,7 +164,7 @@ async function callTool(name, args = {}, context = envContext(), authContext = {
         label: args.label,
         value: args.value,
         kind: 'option'
-      }, settingsWriteOptions(args.section, args.label, args.value));
+      }, settingsWriteOptions(args.section, args.label, args.value, 'option'));
       return asMcpContent(unwrapGatewayResult(result));
     }
     case 'set_setting_text': {
@@ -172,7 +172,7 @@ async function callTool(name, args = {}, context = envContext(), authContext = {
         label: args.label,
         value: args.text,
         kind: 'text'
-      }, settingsWriteOptions(args.section, args.label, args.text));
+      }, settingsWriteOptions(args.section, args.label, args.text, 'text'));
       return asMcpContent(unwrapGatewayResult(result));
     }
     case 'list_conversations': {

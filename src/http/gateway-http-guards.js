@@ -8,6 +8,7 @@
 
 const { URL } = require('url');
 const { buildConfirmationPlan } = require('../shared/operation-confirmation');
+const { CONFIRMATION_ID_PATTERN, ConfirmationPlanError } = require('../shared/confirmation-intent');
 const requestContext = require('../shared/request-context');
 const { globalMetrics } = require('../shared/metrics');
 const { secureCompare, resolveRateLimitKey } = require('./request-gate');
@@ -186,23 +187,49 @@ function storeIdempotency(ctx, key, response) {
   expires.set(normalizedKey, Date.now() + RESPONSE_TTL_MS);
 }
 
+function confirmationRequested(ctx, body) {
+  for (const field of ['requireConfirmation','forceConfirm']) {
+    if (body?.[field] !== undefined && typeof body[field] !== 'boolean') {
+      throw new ConfirmationPlanError(field + ' must be a boolean.');
+    }
+  }
+  return Boolean(ctx.enforceOperationConfirmation || body?.requireConfirmation === true || body?.forceConfirm === true);
+}
+
+// Keep credential parsing identical for normal operations and manual restart.
+// A body and a header may both carry the same receipt; ambiguous or duplicate
+// headers must not silently replace one another.
+function readConfirmationCredential(req, body) {
+  const name = 'x-traecn-confirmation-id';
+  const bodyId = body?.confirmationId;
+  const headerId = req?.headers?.[name];
+  const present = bodyId !== undefined || headerId !== undefined;
+  let headerCount = 0;
+  for (let i = 0; i < (req?.rawHeaders?.length || 0); i += 2) {
+    if (String(req.rawHeaders[i]).toLowerCase() === name) headerCount++;
+  }
+  const valid = headerCount <= 1 &&
+    (headerCount === 0 || headerId !== undefined) &&
+    [bodyId, headerId].every(id => id === undefined || (typeof id === 'string' && CONFIRMATION_ID_PATTERN.test(id))) &&
+    (bodyId === undefined || headerId === undefined || bodyId === headerId);
+  return { present: present || headerCount > 0, id: valid ? (bodyId ?? headerId ?? null) : null };
+}
+
 function confirmationFailure(ctx, req, body, command, params) {
   const safeBody = body && typeof body === 'object' ? body : {};
-  if (!ctx.enforceOperationConfirmation && safeBody.requireConfirmation !== true) return null;
+  if (!confirmationRequested(ctx, safeBody)) return null;
   const plan = buildConfirmationPlan({
     command,
     params,
     forceConfirm: safeBody.forceConfirm === true,
   });
   if (!plan.requiresConfirmation) return null;
-  const headerConfirm = req?.headers?.['x-traecn-confirmation-id'];
-  const provided =
-    (typeof safeBody.confirmationId === 'string' && safeBody.confirmationId) ||
-    (typeof headerConfirm === 'string' ? headerConfirm : '');
-  if (provided === plan.confirmationId) return null;
+  const credential = readConfirmationCredential(req, safeBody);
+  if (credential.id && secureCompare(credential.id, plan.confirmationId)) return null;
   return {
     error: 'Operation confirmation required',
     code: 'OPERATION_CONFIRMATION_REQUIRED',
+    message: 'Use the v2 plan for these exact parameters. Legacy confirmation IDs must be regenerated after upgrading.',
     plan,
   };
 }
@@ -309,6 +336,8 @@ module.exports = {
   checkIdempotency,
   resolveTaskIdempotency,
   storeIdempotency,
+  confirmationRequested,
+  readConfirmationCredential,
   confirmationFailure,
   activeTaskCount,
   refreshMetricsGauges,

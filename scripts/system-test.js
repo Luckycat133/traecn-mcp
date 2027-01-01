@@ -102,6 +102,21 @@ function request(port, method, path, body = null, headers = {}) {
     assert.strictEqual(confirmPlan.data.risk, 'high');
     assert.strictEqual(confirmPlan.data.requiresConfirmation, true);
 
+    assert.strictEqual(confirmPlan.data.confirmationVersion, 2);
+    const previouslySelected = await request(port, 'POST', '/api/confirm/plan', {
+      command: 'settings_set', params: { ...settingParams, value: settingBefore.toggleChecked }
+    }, auth);
+    assert.strictEqual(previouslySelected.status, 200);
+    assert.notStrictEqual(previouslySelected.data.confirmationId, confirmPlan.data.confirmationId);
+    const differentIntent = await request(port, 'POST', '/api/settings/set', {
+      ...settingParams, kind:'toggle', forceConfirm:true,
+      confirmationId: previouslySelected.data.confirmationId
+    }, auth);
+    assert.strictEqual(differentIntent.status, 409);
+    assert.strictEqual(differentIntent.data.plan.confirmationId, confirmPlan.data.confirmationId);
+    const unchanged = await request(port, 'GET', '/api/settings/read?section=general', null, auth);
+    assert.strictEqual(unchanged.data.items.find(item=>item.label===settingParams.label).toggleChecked, settingBefore.toggleChecked);
+
     const preflight = await request(port, 'POST', '/api/preflight', {
       command: 'delegate_async',
       params: { task: 'system test task' }

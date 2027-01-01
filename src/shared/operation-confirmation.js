@@ -1,5 +1,13 @@
 'use strict';
 
+const {
+  CONFIRMATION_ID_VERSION,
+  ConfirmationPlanError,
+  normalizeConfirmationParams,
+  fingerprintConfirmation
+} = require('./confirmation-intent');
+const { isSensitiveLogKey, redactDiagnosticText } = require('./log-sanitizer');
+
 const HIGH_RISK_COMMANDS = new Set([
   'settings_set',
   'approve_dialog',
@@ -43,15 +51,6 @@ const READ_ONLY_COMMANDS = new Set([
   'batch_status'
 ]);
 
-function stableJson(value) {
-  if (value === undefined) return '';
-  try {
-    return JSON.stringify(value, Object.keys(value || {}).sort());
-  } catch {
-    return String(value);
-  }
-}
-
 function classifyCommand(command) {
   if (HIGH_RISK_COMMANDS.has(command)) return 'high';
   if (MEDIUM_RISK_COMMANDS.has(command)) return 'medium';
@@ -69,12 +68,21 @@ function buildChecklist(command, params = {}) {
 
   if (command === 'settings_set') {
     checklist.push('Read the target settings section before writing.');
-    checklist.push(`Confirm setting label ${JSON.stringify(params.label || '')} and desired value ${JSON.stringify(params.value)}.`);
+    const sensitive = isSensitiveLogKey(params.label) || /密码|密钥|令牌|凭据|口令/.test(params.label || '');
+    const desired = sensitive ? '[REDACTED]' : JSON.stringify(typeof params.value === 'string' ? redactDiagnosticText(params.value) : params.value);
+    checklist.push(`Confirm setting label ${JSON.stringify(params.label || '')} and desired value ${desired}; section ${JSON.stringify(params.section)}, kind ${params.kind}, restore chat ${params.restoreChat}.`);
   }
 
   if (command === 'approve_dialog' || command === 'dismiss_dialog') {
+    checklist.push(`Confirm action ${params.action}; ${params.taskId ? 'task '+JSON.stringify(params.taskId)+' / interaction '+JSON.stringify(params.interactionRequestId) : 'current visible dialog'}.`);
+    if (params.action === 'answer') checklist.push('Confirm the exact submitted answer matches the current option label.');
+    if (params.expectedCommand) checklist.push('Compare the exact submitted command with the dialog and confirm the risk acknowledgement.');
     checklist.push('Call dialog_status first and compare dialog question/buttons with the intended action.');
     checklist.push('Use deny/cancel/dismiss for unexpected permission prompts.');
+  }
+
+  if (command === 'restart_trae_debug') {
+    checklist.push(`Confirm existing profile, project ${JSON.stringify(params.projectPath)}, quit wait ${params.quitTimeoutMs} ms, poll interval ${params.pollMs} ms and CDP wait ${params.cdpWaitMs} ms.`);
   }
 
   if (command === 'open_project') {
@@ -101,22 +109,30 @@ function buildChecklist(command, params = {}) {
 }
 
 function buildConfirmationPlan(input = {}) {
-  const command = String(input.command || '').trim();
-  const params = input.params && typeof input.params === 'object' ? input.params : {};
+  if (!input || typeof input !== 'object' || typeof input.command !== 'string' || !input.command.trim()) {
+    throw new ConfirmationPlanError('command is required.');
+  }
+  if (input.forceConfirm !== undefined && typeof input.forceConfirm !== 'boolean') {
+    throw new ConfirmationPlanError('forceConfirm must be a boolean.');
+  }
+  const command = input.command.trim();
+  const params = normalizeConfirmationParams(command, input.params === undefined ? {} : input.params);
   const risk = classifyCommand(command);
   const requiresConfirmation = risk === 'high' || input.forceConfirm === true;
-  const idSource = `${command}:${stableJson(params)}:${requiresConfirmation}`;
-  const confirmationId = Buffer.from(idSource).toString('base64url').slice(0, 32);
+  // This is a versioned intent identifier, not authentication or proof of
+  // user approval. Never accept the legacy truncated identifier on upgrade.
+  const confirmationId = fingerprintConfirmation(command, params, requiresConfirmation);
 
   return {
     command,
     risk,
     requiresConfirmation,
     confirmationId,
+    confirmationVersion: CONFIRMATION_ID_VERSION,
     sideEffects: risk === 'low' ? [] : describeSideEffects(command, params),
     preflight: buildChecklist(command, params),
     recommendedFlow: buildRecommendedFlow(command, risk, requiresConfirmation),
-    tokenHint: risk === 'low'
+    tokenHint: risk === 'low' && !requiresConfirmation
       ? 'Safe to call directly after capabilities discovery.'
       : 'Send this compact plan to the user or supervising agent instead of replaying full task context.'
   };

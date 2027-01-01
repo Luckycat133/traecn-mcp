@@ -6,6 +6,7 @@ const { composeTraeCNPrompt } = require('../skill/prompt-layers');
 const { buildCodeReviewTask } = require('../skill/review');
 const { buildCapabilities } = require('../capabilities');
 const { buildConfirmationPlan } = require('../shared/operation-confirmation');
+const { settingsIntentValue, settingsIntentKind } = require('../shared/confirmation-intent');
 const { COMMANDS, COMMAND_DEFINITIONS, listCommands } = require('./command-catalog');
 
 const REPO_ROOT = path.resolve(__dirname, '../..');
@@ -16,13 +17,6 @@ function requireParam(params, key) {
   if (params[key] === undefined || params[key] === null || params[key] === '') {
     throw new Error(`Missing required command parameter: ${key}`);
   }
-}
-
-function normalizeSettingsValue(params) {
-  if (Object.prototype.hasOwnProperty.call(params, 'value')) return params.value;
-  if (Object.prototype.hasOwnProperty.call(params, 'enabled')) return params.enabled;
-  if (Object.prototype.hasOwnProperty.call(params, 'text')) return params.text;
-  return undefined;
 }
 
 function withLayeredTask(command, params = {}) {
@@ -199,26 +193,33 @@ async function executeCommand(client, command, params = {}) {
           tokenHint: 'Client does not expose live preflight; use capabilities and confirm_plan as fallback.'
         }
       };
-    case COMMANDS.CONFIRM_PLAN:
+    case COMMANDS.CONFIRM_PLAN: {
       requireParam(params, 'command');
+      const localPlan = buildConfirmationPlan(params); // Validate even when offline.
       if (client && typeof client.createConfirmationPlan === 'function') {
         try {
-          const response = await client.createConfirmationPlan(params.command, params.params || {}, {
+          const response = await client.createConfirmationPlan(params.command, params.params === undefined ? {} : params.params, {
             forceConfirm: params.forceConfirm === true
           });
-          if (response.status >= 200 && response.status < 300) return response;
-        } catch {
-          // Fall back to local confirmation plan generation.
+          // Preserve server validation/auth/policy failures. Only an
+          // unsupported endpoint gets an advisory local compatibility plan.
+          if (![404,501].includes(response.status)) return response;
+        } catch (error) {
+          if (error?.name === 'AbortError' || client.signal?.aborted) throw error;
+          // Unavailable transport: local planning is advisory, not authority.
         }
       }
-      return { status: 200, data: buildConfirmationPlan(params) };
+      return { status: 200, data: { ...localPlan, planSource:'local', tokenHint:localPlan.tokenHint+' Generated locally; verify the gateway version and target before execution.' } };
+    }
     case COMMANDS.RESTART_TRAE_DEBUG:
       return client.restartTraeDebug({
         confirmationPhrase: params.confirmationPhrase,
         confirmationId: params.confirmationId,
         projectPath: params.projectPath,
         quitTimeoutMs: params.quitTimeoutMs,
-        cdpWaitMs: params.cdpWaitMs
+        pollMs: params.pollMs,
+        cdpWaitMs: params.cdpWaitMs,
+        profileMode: params.profileMode
       });
     case COMMANDS.STATUS:
       return client.getStatus(params.allowAutoStart === true);
@@ -331,11 +332,15 @@ async function executeCommand(client, command, params = {}) {
       return client.settingsReadAll();
     case COMMANDS.SETTINGS_SET: {
       requireParam(params, 'label');
-      const value = normalizeSettingsValue(params);
+      const value = settingsIntentValue(params);
       if (value === undefined) requireParam(params, 'value');
-      return client.settingsWrite(params.section || null, { label: params.label, value }, {
+      return client.settingsWrite(params.section ?? null, {
+        label: params.label, value, ...(params.kind !== undefined ? {kind:params.kind} : {})
+      }, {
         confirmationId: params.confirmationId,
-        requireConfirmation: params.requireConfirmation === true
+        requireConfirmation: params.requireConfirmation,
+        forceConfirm: params.forceConfirm,
+        restoreChat: params.restoreChat
       });
     }
     case COMMANDS.SETTINGS_NAVIGATE:
@@ -346,15 +351,9 @@ async function executeCommand(client, command, params = {}) {
     case COMMANDS.DIALOG_STATUS:
       return client.dialogStatus();
     case COMMANDS.APPROVE_DIALOG:
-      return client.approveDialog(params.action || 'auto', {
-        confirmationId: params.confirmationId,
-        requireConfirmation: params.requireConfirmation === true
-      });
+      return client.approveDialog(params.action === undefined ? 'auto' : params.action, params);
     case COMMANDS.DISMISS_DIALOG:
-      return client.dismissDialog({
-        confirmationId: params.confirmationId,
-        requireConfirmation: params.requireConfirmation === true
-      });
+      return client.dismissDialog(params);
     case COMMANDS.BATCH_SUBMIT:
       requireParam(params, 'tasks');
       return client.submitBatch(params.tasks, {
@@ -484,8 +483,10 @@ function mapSettingsAction(action, params = {}) {
     case 'type':
     case 'toggle':
     case 'dropdown':
-    case 'set':
-      return { command: COMMANDS.SETTINGS_SET, params };
+    case 'set': {
+      const kind = settingsIntentKind(action,params.kind);
+      return { command: COMMANDS.SETTINGS_SET, params: { ...params, ...(kind !== undefined ? {kind} : {}) } };
+    }
     case 'back':
       return { command: COMMANDS.SETTINGS_BACK, params };
     default:

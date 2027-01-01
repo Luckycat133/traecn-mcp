@@ -13,6 +13,7 @@ const { McpTaskAdapter } = require('../mcp/task-extension');
 const { handleTaskInteraction, handleTaskReview, handleTaskStatus } = require('./handlers/task-actions');
 const { handleResolveInteraction } = require('./handlers/unified-agent');
 const { handleDialogApprove } = require('./handlers/dialog');
+const { buildConfirmationPlan } = require('../shared/operation-confirmation');
 const State = require('./web-console/state');
 const { reconcilePendingInteraction } = require('./interaction-checkpoint');
 const { tryAutoApproveTaskDialog } = require('./background-task-lifecycle');
@@ -276,6 +277,23 @@ r.asyncTest('legacy command approval cannot bypass command-specific risk context
     const result={};await handleDialogApprove(req({action:'approve'}),result,f.gateway);
     assert.equal(result.status,400);
     assert.equal(f.calls.native.length,0);
+  }finally{f.close();}
+});
+
+r.asyncTest('confirmed legacy dialog honors the explicit durable task checkpoint and settles only that owner',async()=>{
+  const owned=task('owned');const other=task('other',{soloChat:{sessionId:'native-B'}});
+  const f=fixture([owned,other]);
+  f.gateway.enforceOperationConfirmation=true;
+  f.gateway._confirmationFailure=Gateway.prototype._confirmationFailure;
+  const intent={...approval('owned-input'),taskId:'owned'};
+  const confirmationId=buildConfirmationPlan({command:'approve_dialog',params:intent}).confirmationId;
+  try{
+    const result={};await handleDialogApprove(req({...intent,confirmationId}),result,f.gateway);
+    assert.equal(result.status,200);
+    assert.equal(f.calls.native.length,1);
+    assert.equal(f.calls.native[0].options.expectedSessionId,'native-A');
+    assert.equal(owned.status,'executing');
+    assert.equal(other.status,'approval_required');
   }finally{f.close();}
 });
 

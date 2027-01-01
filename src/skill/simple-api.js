@@ -53,11 +53,11 @@ async function openProject(projectPath, options = {}) {
 async function getSettings(section = null) {
   return layered.config.getSettings(section);
 }
-async function setSetting(label, value, section = null) {
-  return layered.config.setSetting(label, value, section);
+async function setSetting(label, value, section = null, options = {}) {
+  return layered.config.setSetting(label, value, section, options);
 }
-async function approveDialog(action = 'auto', wait = false) {
-  return layered.dialog.approveDialog(action, wait);
+async function approveDialog(action = 'auto', wait = false, options = {}) {
+  return layered.dialog.approveDialog(action, wait, options);
 }
 async function checkDialog() {
   return layered.dialog.checkDialog();

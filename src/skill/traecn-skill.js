@@ -93,7 +93,7 @@ class TraeCNSkill {
    * @returns {Promise<object>} 确认计划
    */
   async planOperation(command, params = {}, opts = {}) {
-    const result = await this.client.createConfirmationPlan(command, params, opts);
+    const result = await this.client.createConfirmationPlan(command, this._normalizePlanParams(command,params), opts);
     return result.data || result;
   }
 
@@ -103,7 +103,10 @@ class TraeCNSkill {
    * @returns {Promise<object>} 预检摘要
    */
   async preflight(options = {}) {
-    const result = await this.client.preflight(options);
+    const result = await this.client.preflight({
+      ...options,
+      ...(options.params !== undefined ? {params:this._normalizePlanParams(options.command,options.params)} : {})
+    });
     return result.data || result;
   }
 
@@ -380,10 +383,13 @@ class TraeCNSkill {
    * @param {string|null} [section=null] - 设置区域（可选）
    * @returns {Promise<object>} 设置结果
    */
-  async setSetting(label, value, section = null) {
+  async setSetting(label, value, section = null, options = {}) {
     const normalized = this._normalizeSection(section);
-    const result = await this.client.settingsWrite(normalized, { label, value });
-    return this._normalizeSetResult(result);
+    const {kind,...confirmationOptions}=options;
+    const result = await this.client.settingsWrite(normalized, {
+      label, value, ...(kind !== undefined ? {kind} : {})
+    }, confirmationOptions);
+    return this._normalizeSetResult(result,label);
   }
 
   /**
@@ -392,12 +398,12 @@ class TraeCNSkill {
    * @param {boolean} [wait=false] - 是否等待
    * @returns {Promise<object>} 批准结果
    */
-  async approveDialog(action = 'auto', wait = false) {
+  async approveDialog(action = 'auto', wait = false, options = {}) {
     if (wait) {
       await this._sleep(2000);
     }
-    const result = await this.client.approveDialog(action);
-    return this._normalizeApproveResult(result);
+    const result = await this.client.approveDialog(action,options);
+    return this._normalizeApproveResult(result,action);
   }
 
   /**
@@ -466,8 +472,15 @@ class TraeCNSkill {
   _normalizePollResult(data, taskId) { return normalizePollResult(data, taskId); }
   _normalizeCancelResult(data, taskId) { return normalizeCancelResult(data, taskId); }
   _normalizeSettings(data) { return normalizeSettings(data); }
-  _normalizeSetResult(data) { return normalizeSetResult(data); }
-  _normalizeApproveResult(data) { return normalizeApproveResult(data); }
+  _normalizeSetResult(data,label) { return normalizeSetResult(data,label); }
+  _normalizeApproveResult(data,action) { return normalizeApproveResult(data,action); }
+  _normalizePlanParams(command, params) {
+    if (typeof command === 'string' && command.trim() === 'settings_set' && params && typeof params === 'object' &&
+        !Array.isArray(params) && typeof params.section === 'string') {
+      return { ...params,section:this._normalizeSection(params.section) };
+    }
+    return params;
+  }
   _normalizeDialogStatus(data) { return normalizeDialogStatus(data); }
   _normalizeQueueStatus(data) { return normalizeQueueStatus(data); }
   _normalizeModel(model) { return normalizeModel(model); }

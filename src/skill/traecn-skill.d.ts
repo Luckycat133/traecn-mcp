@@ -170,18 +170,45 @@ export interface SettingsResult {
   content: any;
 }
 
+export interface ConfirmationOptions {
+  confirmationId?: string;
+  requireConfirmation?: boolean;
+  forceConfirm?: boolean;
+}
+export interface SettingsWriteOptions extends ConfirmationOptions {
+  kind?: 'auto' | 'toggle' | 'option' | 'text';
+  restoreChat?: boolean;
+}
+export interface DialogApprovalOptions extends ConfirmationOptions {
+  answer?: string;
+  option?: string;
+  value?: string;
+  taskId?: string;
+  interactionRequestId?: string;
+  expectedCommand?: string;
+  acknowledgeRisk?: boolean;
+  reason?: string;
+}
+export interface OperationFailureDetails {
+  error?: string;
+  code?: string;
+  message?: string;
+  httpStatus?: number;
+  plan?: OperationPlan;
+}
+
 // 设置项结果
-export interface SetSettingResult {
+export interface SetSettingResult extends OperationFailureDetails {
   ok: boolean;
-  label: string;
+  label: string | null;
   value: any;
 }
 
 // 批准对话框结果
-export interface ApproveResult {
+export interface ApproveResult extends OperationFailureDetails {
   ok: boolean;
   success: boolean;
-  action: string;
+  action: string | null;
   clicked: string | null;
   requiresAgentReview?: boolean;
   risk?: 'low' | 'high' | 'unknown' | null;
@@ -217,6 +244,7 @@ export interface OperationPlan {
   risk: 'low' | 'medium' | 'high' | 'unknown';
   requiresConfirmation: boolean;
   confirmationId: string;
+  confirmationVersion?: 2;
   sideEffects: string[];
   preflight: string[];
   recommendedFlow: string[];
@@ -349,14 +377,14 @@ export declare class TraeCNSkill {
    * @param value - 设置值
    * @param section - 设置区域（可选）
    */
-  setSetting(label: string, value: any, section?: string | null): Promise<SetSettingResult>;
+  setSetting(label: string, value: any, section?: string | null, options?: SettingsWriteOptions): Promise<SetSettingResult>;
 
   /**
    * 批准对话框
    * @param action - 批准动作
    * @param wait - 是否等待
    */
-  approveDialog(action?: string, wait?: boolean): Promise<ApproveResult>;
+  approveDialog(action?: string, wait?: boolean, options?: DialogApprovalOptions): Promise<ApproveResult>;
 
   /**
    * 检查对话框状态

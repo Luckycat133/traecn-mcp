@@ -196,9 +196,11 @@ async function startTraeCN(options = {}) {
   const remotePort = readRuntimeEnv('TRAECN_REMOTE_DEBUGGING_PORT');
   args.push(`--remote-debugging-port=${remotePort}`);
 
-  const extraArgs = getEnvWithFallback('TRAECN_ARGS', 'TRAE_ARGS', '');
-  if (extraArgs) {
-    args.push(...extraArgs.split(' '));
+  if (options.extraArgs !== undefined) {
+    args.push(...options.extraArgs);
+  } else {
+    const extraArgs = getEnvWithFallback('TRAECN_ARGS', 'TRAE_ARGS', '');
+    if (extraArgs) args.push(...extraArgs.split(' '));
   }
 
   const useIsolatedProfile = options.useIsolatedProfile !== undefined
@@ -209,7 +211,8 @@ async function startTraeCN(options = {}) {
     args.push(`--user-data-dir=${userDataDir || path.join(os.tmpdir(), `traecnclaw-profile-${remotePort}`)}`);
   }
 
-  const projectPath = options.projectPath || getEnvWithFallback('TRAECN_PROJECT_PATH', 'TRAE_PROJECT_PATH', '');
+  const projectPath = options.useConfiguredProjectPath === false ? options.projectPath
+    : options.projectPath || getEnvWithFallback('TRAECN_PROJECT_PATH', 'TRAE_PROJECT_PATH', '');
   if (projectPath) {
     args.push(projectPath);
   }
@@ -264,6 +267,18 @@ async function restartTraeCNWithDebug(options = {}) {
   }
 
   const quickstart = getQuickstartConfig();
+  const profileMode = options.profileMode ?? quickstart.profileMode;
+  if (!['existing','isolated'].includes(profileMode)) throw new Error('Invalid quickstart profile mode');
+  const explicitExisting = options.profileMode === 'existing';
+  // A manual existing-profile restart must not silently use a distinct
+  // user-data directory or hidden configured project. Snapshot launch args
+  // before quitting, and reject contradictory profile/debug-port options.
+  const extraArgs = explicitExisting
+    ? getEnvWithFallback('TRAECN_ARGS','TRAE_ARGS','').split(' ').filter(Boolean)
+    : undefined;
+  if (extraArgs?.some(arg => /^--(?:user-data-dir|profile|profile-directory|profile-temp|remote-debugging-port)(?:=|$)/i.test(arg))) {
+    throw new Error('TRAECN_ARGS conflicts with a confirmed existing-profile restart');
+  }
   const quit = await quitTraeCN({
     timeoutMs: options.quitTimeoutMs,
     pollMs: options.pollMs
@@ -271,11 +286,12 @@ async function restartTraeCNWithDebug(options = {}) {
   const launched = await startTraeCN({
     binPath,
     projectPath: options.projectPath,
-    newInstance: quickstart.profileMode === 'isolated',
-    useIsolatedProfile: quickstart.useIsolatedProfile,
+    newInstance: profileMode === 'isolated',
+    useIsolatedProfile: profileMode === 'isolated' && quickstart.useIsolatedProfile,
+    ...(explicitExisting ? { extraArgs, useConfiguredProjectPath:false } : {}),
     cdpTimeoutMs: options.cdpTimeoutMs
   });
-  return { ok: launched.cdpReady, quit, launched, profileMode: quickstart.profileMode, launchError: launched.launchError };
+  return { ok: launched.cdpReady, quit, launched, profileMode, launchError: launched.launchError };
 }
 
 function getQuickstartConfig() {

@@ -3,10 +3,10 @@
 /**
  * MCP tool authorization.
  *
- * Each tool is tagged with the minimum permission a caller must hold. The
- * The compact MCP surface maps directly to read, write, or delegated work.
+ * Each tool is tagged with its required permission. The compact MCP surface
+ * maps directly to read, write, or delegated work.
  *
- * Permission ladder (cumulative; admin implies everything):
+ * Permissions are explicit (admin implies every defined permission):
  *   read       – read-only discovery: capabilities, status, settings reads,
  *                queue/dialog introspection.
  *   write      – mutate non-task state: switch model/mode, manage dialogs.
@@ -20,7 +20,7 @@ const WRITE_PERMISSION = 'write';
 const DELEGATE_PERMISSION = 'delegate';
 const ADMIN_PERMISSION = 'admin';
 
-const PERMISSION_LEVELS = [READ_PERMISSION, WRITE_PERMISSION, DELEGATE_PERMISSION, ADMIN_PERMISSION];
+const PERMISSION_LEVELS = Object.freeze([READ_PERMISSION, WRITE_PERMISSION, DELEGATE_PERMISSION, ADMIN_PERMISSION]);
 
 // Map of tool name -> minimum permission required.
 const TOOL_PERMISSIONS = Object.freeze({

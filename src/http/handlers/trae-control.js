@@ -4,6 +4,8 @@ const { waitForGatewayDelay } = require('../task-lifecycle-guards');
 
 const { parseBody } = require('../request-gate');
 const { buildConfirmationPlan } = require('../../shared/operation-confirmation');
+const { normalizeConfirmationParams } = require('../../shared/confirmation-intent');
+const { readConfirmationCredential } = require('../gateway-http-guards');
 const { getEnvWithFallback } = require('../../shared/utils');
 const { discoverTarget, describeCDPSurface } = require('../../cdp/discovery');
 const { getQuickstartConfig, restartTraeCNWithDebug } = require('../../config/quickstart');
@@ -173,18 +175,21 @@ async function handleStopGeneration(req, res, ctx) {
 async function handleRestartTraeDebug(req, res, ctx) {
   const body = await parseBody(req);
   const expectedPhrase = 'restart-trae-cn-with-debug-existing-profile';
-  const plan = buildConfirmationPlan({
-    command: 'restart_trae_debug',
-    params: {
-      projectPath: body.projectPath || null,
-      profileMode: 'existing'
-    },
-    forceConfirm: true
-  });
-  const confirmed = body.confirmationPhrase === expectedPhrase || body.confirmationId === plan.confirmationId;
+  const intent = normalizeConfirmationParams('restart_trae_debug', body);
+  const plan = buildConfirmationPlan({ command: 'restart_trae_debug', params: body, forceConfirm: true });
+  const credential = readConfirmationCredential(req, body);
+  // Keep the documented explicit phrase for existing clients. If an ID is
+  // also supplied, it must match this intent; the phrase is not an override
+  // for a stale or contradictory plan.
+  const confirmed = credential.present
+    ? credential.id === plan.confirmationId &&
+      (body.confirmationPhrase === undefined || body.confirmationPhrase === expectedPhrase)
+    : body.confirmationPhrase === expectedPhrase;
   if (!confirmed) {
     return ctx._json(req, res, {
       error: 'Explicit confirmation required before restarting Trae CN',
+      code: 'OPERATION_CONFIRMATION_REQUIRED',
+      message: 'Use a v2 confirmation plan for the exact restart options. Legacy IDs must be regenerated after upgrading.',
       confirmationId: plan.confirmationId,
       plan
     }, 409);
@@ -211,9 +216,10 @@ async function handleRestartTraeDebug(req, res, ctx) {
   let restart;
   try {
     restart = await restartDebugDeps.restartTraeCNWithDebug({
-      projectPath: body.projectPath,
-      quitTimeoutMs: body.quitTimeoutMs,
-      pollMs: body.pollMs
+      projectPath: intent.projectPath,
+      profileMode: intent.profileMode,
+      quitTimeoutMs: intent.quitTimeoutMs,
+      pollMs: intent.pollMs
     });
   } catch (err) {
     return ctx._json(req, res, {
@@ -224,7 +230,7 @@ async function handleRestartTraeDebug(req, res, ctx) {
     }, 500);
   }
 
-  const cdpWaitMs = Number.isFinite(Number(body.cdpWaitMs)) ? Number(body.cdpWaitMs) : 60000;
+  const { cdpWaitMs } = intent;
   const startedAt = Date.now();
   let connected = false;
   let surface = null;

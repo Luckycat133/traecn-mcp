@@ -7,6 +7,8 @@
 
 const { parseBody } = require('../request-gate');
 const checkpoints = require('../interaction-checkpoint');
+const { normalizeConfirmationParams } = require('../../shared/confirmation-intent');
+const { batchExecutionBlocked } = require('../batch-state');
 const {
   rejectBadRequest,
   rejectConfirmationIfRequired,
@@ -141,26 +143,50 @@ function resumeApprovalRequiredTasksAfterInteraction(
     ? [taskId] : [];
 }
 
+// Explicit legacy-route scope is an exact ownership promise, not a hint
+// to select another current dialog. Use the same checkpoint checks as the
+// task-specific route and keep native decision/settlement in one authority.
+function scopedDialogOwner(ctx, intent) {
+  if (!intent.taskId) return null;
+  const owner = checkpoints.captureTask(ctx, intent.taskId);
+  if (!owner || owner.interactionId !== intent.interactionRequestId ||
+      owner.task.status !== 'approval_required' || checkpoints.blockedTask(owner.task) ||
+      batchExecutionBlocked(ctx, owner.task)) return false;
+  return { owner, taskId: intent.taskId };
+}
+
+function rejectStaleDialogScope(req, res, ctx) {
+  return ctx._json(req, res, {
+    error: 'task_interaction_conflict',
+    message: 'The requested interaction is no longer current; refresh the task before deciding.'
+  }, 409);
+}
+
 async function handleDialogApprove(req, res, ctx) {
   const body = await parseBody(req);
-  const action = body.action === undefined ? 'auto' : checkpoints.exactText(body.action).toLowerCase();
+  const intent = normalizeConfirmationParams('approve_dialog', body);
+  const { action } = intent;
 
-  if (rejectConfirmationIfRequired(req, res, ctx, body, 'approve_dialog', { action })) {
+  if (rejectConfirmationIfRequired(req, res, ctx, body, 'approve_dialog', body)) {
     return;
   }
 
   const resolve = async () => {
     const { resolveInteractionBody } = require('./unified-agent');
+    const scope = scopedDialogOwner(ctx, intent);
+    if (scope === false) return rejectStaleDialogScope(req, res, ctx);
     if (action === 'answer') {
-      const answer = body.answer || body.option || body.value;
-      if (!answer) return rejectBadRequest(req, res, ctx, 'answer is required for dialog answer action');
-      return resolveInteractionBody({ ...body, action, answer }, req, res, ctx);
+      if (!intent.answer) return rejectBadRequest(req, res, ctx, 'answer is required for dialog answer action');
+      return resolveInteractionBody(intent, req, res, ctx, scope || {});
     }
     if (action !== 'auto' && !EXPLICIT_DIALOG_ACTIONS.includes(action)) {
       return rejectBadRequest(req, res, ctx, `Invalid action: ${action}`);
     }
     await ctx._ensureConnection();
     const currentDialog = await ctx.driver.checkForApprovalDialog();
+    if (intent.expectedCommand && !checkpoints.isCommandDialog(currentDialog)) {
+      return rejectStaleDialogScope(req, res, ctx);
+    }
     const currentRestricted = currentDialog.needsApproval ? null : await ctx.driver.checkRestrictedMode();
 
     if (action === 'auto' && currentDialog.isCommandExec) {
@@ -176,14 +202,15 @@ async function handleDialogApprove(req, res, ctx) {
       }
       const decision = ['deny', 'cancel', 'dismiss'].includes(action)
         ? (action === 'deny' ? 'deny' : 'dismiss') : 'approve';
-      return resolveInteractionBody({ ...body, action: decision }, req, res, ctx, { initialDialog: currentDialog });
+      return resolveInteractionBody({ ...intent, action: decision }, req, res, ctx, { ...scope, initialDialog: currentDialog });
     }
     const trackedApproval = Array.from(ctx.taskQueue?.values() || []).some(task => task.status === 'approval_required');
-    if (trackedApproval && currentDialog.needsApproval) {
+    if ((scope || trackedApproval) && currentDialog.needsApproval) {
       const nativeAction = action === 'auto' ? (currentDialog.canAutoApprove ? 'trust' : 'allow')
         : action === 'approve' ? 'allow' : action === 'cancel' ? 'dismiss' : action;
-      return resolveInteractionBody({ ...body, action: nativeAction }, req, res, ctx, { legacyNonCommand: true, initialDialog: currentDialog });
+      return resolveInteractionBody({ ...intent, action: nativeAction }, req, res, ctx, { ...scope, legacyNonCommand: true, initialDialog: currentDialog });
     }
+    if (scope) return rejectStaleDialogScope(req, res, ctx);
     // A generic modal or restricted-mode control must not be used to bypass
     // a known task checkpoint, including a pending durable native decision.
     if (Array.from(ctx.taskQueue?.values() || []).some(task =>
@@ -215,16 +242,22 @@ async function handleDialogApprove(req, res, ctx) {
 
 async function handleDialogDismiss(req, res, ctx) {
   const body = await parseBody(req);
-  if (rejectConfirmationIfRequired(req, res, ctx, body, 'dismiss_dialog', {})) {
+  const intent = normalizeConfirmationParams('dismiss_dialog', body);
+  if (rejectConfirmationIfRequired(req, res, ctx, body, 'dismiss_dialog', body)) {
     return;
   }
 
   const resolve = async () => {
+    const scope = scopedDialogOwner(ctx, intent);
+    if (scope === false) return rejectStaleDialogScope(req, res, ctx);
     await ctx._ensureConnection();
     const dialog = await ctx.driver.checkForApprovalDialog();
-    if (checkpoints.isCommandLike(dialog) || checkpoints.isQuestionDialog(dialog) ||
+    if (intent.expectedCommand && !checkpoints.isCommandDialog(dialog)) {
+      return rejectStaleDialogScope(req,res,ctx);
+    }
+    if (scope || checkpoints.isCommandLike(dialog) || checkpoints.isQuestionDialog(dialog) ||
         Array.from(ctx.taskQueue?.values() || []).some(task => task.status === 'approval_required')) {
-      return require('./unified-agent').resolveInteractionBody({ ...body, action: 'dismiss' }, req, res, ctx, { initialDialog: dialog });
+      return require('./unified-agent').resolveInteractionBody(intent, req, res, ctx, { ...scope, initialDialog: dialog });
     }
     const result = await ctx.driver.approveDialog('dismiss');
     return ctx._json(req, res, {

@@ -619,7 +619,7 @@ asyncTest('Gateway restart-debug confirmed branch uses restart dependencies and 
   assert.strictEqual(responseData.ok, true);
   assert.strictEqual(responseData.requestedPort, '17777');
   assert.strictEqual(responseData.connected, true);
-  assert.deepStrictEqual(restartOptions, { projectPath: '/tmp/project', quitTimeoutMs: 10, pollMs: 5 });
+  assert.deepStrictEqual(restartOptions, { projectPath: '/tmp/project', profileMode: 'existing', quitTimeoutMs: 10, pollMs: 5 });
   assert.strictEqual(clientClosed, true);
   assert.strictEqual(gateway.client, null);
   assert.strictEqual(gateway.driver, null);

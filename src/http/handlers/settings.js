@@ -5,6 +5,7 @@
  */
 
 const { parseBody } = require('../request-gate');
+const { confirmationRequested } = require('../gateway-http-guards');
 const { TraeCNAutomationError } = require('../../cdp/errors');
 const {
   rejectBadRequest,
@@ -59,9 +60,12 @@ function resolveSettingsSection(raw) {
 }
 
 function validateSettingsWriteRequest(body = {}) {
-  if (!body.label) return 'label is required';
+  if (typeof body.label !== 'string' || !body.label.trim()) return 'label is required';
   if (body.value === undefined || body.value === null) return 'value is required';
-  const kind = body.kind || 'auto';
+  if (body.section !== undefined && body.section !== null && body.section !== '' &&
+      (typeof body.section !== 'string' || !body.section.trim())) return 'section must be a nonempty string';
+  if (body.restoreChat !== undefined && typeof body.restoreChat !== 'boolean') return 'restoreChat must be a boolean';
+  const kind = body.kind === undefined ? 'auto' : body.kind;
   if (!ALLOWED_SETTING_KINDS.includes(kind)) {
     return 'kind must be auto, toggle, option, or text';
   }
@@ -71,6 +75,7 @@ function validateSettingsWriteRequest(body = {}) {
   if (['option', 'text'].includes(kind) && typeof body.value !== 'string') {
     return `${kind} value must be a string`;
   }
+  if (kind === 'auto' && !['boolean','string'].includes(typeof body.value)) return 'value must be a boolean or string';
   return null;
 }
 
@@ -154,12 +159,11 @@ async function handleSettingsSet(req, res, ctx) {
     return rejectBadRequest(req, res, ctx, validationError);
   }
   const kind = body.kind || 'auto';
-  const confirmParams = {
-    label: body.label,
-    value: body.value,
-    ...(body.section ? { section: body.section } : {}),
-  };
-  if (rejectConfirmationIfRequired(req, res, ctx, body, 'settings_set', confirmParams)) {
+  // Confirmed writes must name a section instead of inheriting a mutable tab.
+  if (confirmationRequested(ctx, body) && !body.section) {
+    return rejectBadRequest(req, res, ctx, 'section is required for a confirmed settings write');
+  }
+  if (rejectConfirmationIfRequired(req, res, ctx, body, 'settings_set', body)) {
     return;
   }
 

@@ -390,6 +390,26 @@ async function test(name, fn) {
     }), error => error.data?.code === 'MCP_AUTH_REQUIRED');
   });
 
+  await test('an existing authorized task handler stops reading when its key expires', async () => {
+    const manager = new ApiKeyManager({ enabled: true });
+    const { keyId } = manager.createKey({ name: 'reader', permissions: ['read'] });
+    let reads=0;
+    const taskAdapter={ async get(taskId) { reads++; return {taskId,status:'working'}; } };
+    const metadata={
+      'io.modelcontextprotocol/protocolVersion':'2026-07-28',
+      'io.modelcontextprotocol/clientCapabilities': { extensions:{'io.modelcontextprotocol/tasks':{}} }
+    };
+    const handlers=createMcpHandlers({test:true},{apiKeyManager:manager,keyId,taskAdapter});
+    const message={method:'tasks/get',params:{taskId:'task-1',_meta:metadata}};
+    assert.equal((await handlers.handle(message)).taskId,'task-1');
+    manager.keys.get(keyId).expiresAt=new Date(Date.now()-1).toISOString();
+    await assert.rejects(()=>handlers.handle(message),error=>error.data?.code==='MCP_AUTH_DENIED');
+    assert.throws(()=>handlers.subscribe({
+      method:'subscriptions/listen',params:{notifications:{taskIds:['task-1']},_meta:metadata}
+    }),error=>error.data?.code==='MCP_AUTH_DENIED');
+    assert.equal(reads,1);
+  });
+
   await test('get_task forwards one explicit status lookup', async () => {
     let request = null;
     const server = http.createServer((req, res) => {

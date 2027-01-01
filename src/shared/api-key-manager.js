@@ -1,10 +1,41 @@
 'use strict';
 
 const crypto = require('crypto');
+const { isIP } = require('node:net');
+const { assertValidPermission } = require('./mcp-auth');
 const { getEnvWithFallback } = require('./utils');
 
 const ALGORITHM = 'sha256';
 const KEY_PREFIX_LENGTH = 8;
+
+function permissionsSnapshot(permissions) {
+  if (!Array.isArray(permissions)) throw new TypeError('permissions must be an array');
+  const snapshot = [...permissions];
+  if (!snapshot.every(assertValidPermission)) {
+    throw new TypeError('permissions must contain only read, write, delegate, or admin');
+  }
+  return Object.freeze(snapshot);
+}
+
+function expiresFrom(days, now) {
+  if (typeof days !== 'number' || !Number.isFinite(days) || days < 0) {
+    throw new TypeError('expiresInDays must be a finite nonnegative number');
+  }
+  if (days === 0) return null;
+  const expiry = new Date(now + days * 86400000);
+  if (!Number.isFinite(expiry.getTime())) throw new RangeError('API key expiry is out of range');
+  return expiry.toISOString();
+}
+
+function isExpired(keyData, now = Date.now()) {
+  if (keyData.expiresAt === null) return false;
+  const expiration = typeof keyData.expiresAt === 'string' ? Date.parse(keyData.expiresAt) : NaN;
+  return !Number.isFinite(expiration) || expiration <= now;
+}
+
+function copyKeyData(keyData) {
+  return { ...keyData, permissions: [...keyData.permissions] };
+}
 
 class ApiKeyManager {
   constructor(options = {}) {
@@ -16,11 +47,16 @@ class ApiKeyManager {
     // alongside `this.keys` on create/revoke/rotate.
     this._keysByHash = new Map();
     this.signatureSecret = options.signatureSecret || getEnvWithFallback('TRAECN_SIGNATURE_SECRET', 'TRAE_SIGNATURE_SECRET', '');
-    this.signatureTimestampWindow = options.signatureTimestampWindow || 300000;
-    this.allowedIPs = options.allowedIPs !== undefined
-      ? options.allowedIPs
-      : this._parseAllowedIPs();
-    this.defaultKeyExpiryDays = options.defaultKeyExpiryDays || 0;
+    this.signatureTimestampWindow = options.signatureTimestampWindow ?? 300000;
+    if (!Number.isSafeInteger(this.signatureTimestampWindow) || this.signatureTimestampWindow < 0) {
+      throw new TypeError('signatureTimestampWindow must be a nonnegative integer');
+    }
+    const allowedIPs = options.allowedIPs !== undefined ? options.allowedIPs : this._parseAllowedIPs();
+    this.allowedIPs = Array.isArray(allowedIPs) ? allowedIPs.map(entry =>
+      entry && typeof entry === 'object' ? { type:entry.type, value:entry.value } : null) : allowedIPs;
+    this.defaultKeyExpiryDays = options.defaultKeyExpiryDays ?? 0;
+    expiresFrom(this.defaultKeyExpiryDays, Date.now()); // validate once, before creating any key
+
   }
 
   _parseAllowedIPs() {
@@ -37,6 +73,7 @@ class ApiKeyManager {
   }
 
   _ipToBuffer(ip) {
+    if (typeof ip !== 'string' || isIP(ip) !== 4) return null;
     const parts = ip.split('.');
     if (parts.length !== 4) return null;
     const octets = parts.map(p => Number(p));
@@ -47,7 +84,10 @@ class ApiKeyManager {
   }
 
   _cidrToRange(cidr) {
-    const [ip, bitsStr] = cidr.split('/');
+    if (typeof cidr !== 'string') return null;
+    const match = /^([^/]+)\/(0|[1-9]\d?)$/.exec(cidr);
+    if (!match) return null;
+    const [,ip,bitsStr] = match;
     let bits = Number(bitsStr);
     const ipBuffer = this._ipToBuffer(ip);
     if (!ipBuffer || !Number.isInteger(bits) || bits < 0 || bits > 32) return null;
@@ -89,12 +129,13 @@ class ApiKeyManager {
   }
 
   checkIPWhitelist(ip) {
-    if (!this.allowedIPs) return true;
+    if (this.allowedIPs === null) return true;
+    if (!Array.isArray(this.allowedIPs) || typeof ip !== 'string' || !isIP(ip)) return false;
     return this.allowedIPs.some(entry => {
-      if (entry.type === 'ip') {
-        return entry.value === ip;
+      if (entry?.type === 'ip') {
+        return typeof entry.value === 'string' && isIP(entry.value) !== 0 && entry.value === ip;
       }
-      return this._ipInCIDR(ip, entry.value);
+      return entry?.type === 'cidr' && this._ipInCIDR(ip, entry.value);
     });
   }
 
@@ -112,16 +153,15 @@ class ApiKeyManager {
   }
 
   createKey(options = {}) {
+    if (options.name !== undefined && typeof options.name !== 'string') throw new TypeError('name must be a string');
+    const permissions = permissionsSnapshot(options.permissions === undefined ? ['read'] : options.permissions);
+    const now = new Date();
+    const expiresAt = expiresFrom(options.expiresInDays === undefined ? this.defaultKeyExpiryDays : options.expiresInDays, now.getTime());
     const keyId = 'key_' + crypto.randomBytes(8).toString('hex');
     const rawKey = this.generateKey();
     const keyHash = this.hashKey(rawKey);
     const keyPrefix = this.getKeyPrefix(rawKey);
-
-    const now = new Date();
-    const expiresAt = options.expiresInDays && options.expiresInDays > 0
-      ? new Date(now.getTime() + options.expiresInDays * 24 * 60 * 60 * 1000)
-      : null;
-
+    if (this.keys.has(keyId) || this._keysByHash.has(keyHash)) throw new Error('API key identity collision');
     const keyData = {
       keyId,
       name: options.name || 'Unnamed Key',
@@ -129,13 +169,13 @@ class ApiKeyManager {
       keyPrefix,
       createdAt: now.toISOString(),
       lastUsedAt: null,
-      expiresAt: expiresAt ? expiresAt.toISOString() : null,
-      permissions: options.permissions || ['read']
+      expiresAt,
+      permissions
     };
 
     this.keys.set(keyId, keyData);
     this._keysByHash.set(keyHash, keyId);
-    return { ...keyData, key: rawKey };
+    return { ...copyKeyData(keyData), key: rawKey };
   }
 
   /**
@@ -164,11 +204,11 @@ class ApiKeyManager {
       return null;
     }
 
-    if (keyData.expiresAt && new Date(keyData.expiresAt) < new Date()) {
+    if (isExpired(keyData)) {
       return { valid: false, reason: 'expired' };
     }
     keyData.lastUsedAt = new Date().toISOString();
-    return { valid: true, keyId, permissions: keyData.permissions };
+    return { valid: true, keyId, permissions: [...keyData.permissions] };
   }
 
   getKey(keyId) {
@@ -181,7 +221,7 @@ class ApiKeyManager {
       createdAt: keyData.createdAt,
       lastUsedAt: keyData.lastUsedAt,
       expiresAt: keyData.expiresAt,
-      permissions: keyData.permissions
+      permissions: [...keyData.permissions]
     };
   }
 
@@ -193,7 +233,7 @@ class ApiKeyManager {
       createdAt: k.createdAt,
       lastUsedAt: k.lastUsedAt,
       expiresAt: k.expiresAt,
-      permissions: k.permissions
+      permissions: [...k.permissions]
     }));
   }
 
@@ -209,64 +249,57 @@ class ApiKeyManager {
     const keyData = this.keys.get(keyId);
     if (!keyData) return null;
 
-    // Remove the old hash from the index before assigning a new one.
-    this._keysByHash.delete(keyData.keyHash);
-
+    // Prepare the replacement first. Entropy/format/hash failure must leave
+    // the old credential and both indexes intact.
     const newRawKey = this.generateKey();
-    keyData.keyHash = this.hashKey(newRawKey);
-    keyData.keyPrefix = this.getKeyPrefix(newRawKey);
-    keyData.createdAt = new Date().toISOString();
-    keyData.lastUsedAt = null;
-
-    this._keysByHash.set(keyData.keyHash, keyId);
-
-    return { ...keyData, key: newRawKey };
+    const keyHash = this.hashKey(newRawKey);
+    const keyPrefix = this.getKeyPrefix(newRawKey);
+    if (this._keysByHash.has(keyHash)) throw new Error('API key identity collision');
+    const updated = {
+      ...keyData,
+      keyHash,
+      keyPrefix,
+      createdAt: new Date().toISOString(),
+      lastUsedAt: null
+    };
+    this.keys.set(keyId, updated);
+    this._keysByHash.set(keyHash, keyId);
+    this._keysByHash.delete(keyData.keyHash);
+    return { ...copyKeyData(updated), key: newRawKey };
   }
 
   updateKey(keyId, updates) {
     const keyData = this.keys.get(keyId);
     if (!keyData) return null;
-
-    if (updates.name) keyData.name = updates.name;
-    if (updates.permissions) keyData.permissions = updates.permissions;
-    if (updates.expiresInDays !== undefined) {
-      if (updates.expiresInDays === 0) {
-        keyData.expiresAt = null;
-      } else {
-        keyData.expiresAt = new Date(Date.now() + updates.expiresInDays * 24 * 60 * 60 * 1000).toISOString();
-      }
+    if (!updates || typeof updates !== 'object' || Array.isArray(updates)) throw new TypeError('updates must be an object');
+    // Validate every changed field before publishing any of them.
+    const updated = { ...keyData };
+    if (updates.name !== undefined) {
+      if (typeof updates.name !== 'string' || !updates.name.trim()) throw new TypeError('name must be a nonempty string');
+      updated.name = updates.name;
     }
-
-    return { ...keyData };
+    if (updates.permissions !== undefined) updated.permissions = permissionsSnapshot(updates.permissions);
+    if (updates.expiresInDays !== undefined) updated.expiresAt = expiresFrom(updates.expiresInDays, Date.now());
+    this.keys.set(keyId, updated);
+    return copyKeyData(updated);
   }
 
   hasPermission(keyId, permission) {
     const keyData = this.keys.get(keyId);
-    if (!keyData) return false;
+    if (!keyData || isExpired(keyData) || !assertValidPermission(permission) ||
+        !Array.isArray(keyData.permissions)) return false;
     return keyData.permissions.includes(permission) || keyData.permissions.includes('admin');
   }
 
   verifySignature(reqBody, signature, timestamp) {
-    if (!this.signatureSecret) return false;
-    if (!timestamp || typeof timestamp !== 'string') return false;
-
-    const ts = parseInt(timestamp, 10);
-    if (!Number.isFinite(ts)) return false;
-
-    const now = Date.now();
-    if (Math.abs(now - ts) > this.signatureTimestampWindow) {
-      return false;
-    }
-
-    const payload = `${timestamp}:${typeof reqBody === 'string' ? reqBody : JSON.stringify(reqBody || '')}`;
-    const expectedSignature = crypto.createHmac('sha256', this.signatureSecret).update(payload).digest('hex');
-
-    const sigBuffer = Buffer.from(signature || '', 'hex');
-    const expBuffer = Buffer.from(expectedSignature, 'hex');
-
-    if (sigBuffer.length !== expBuffer.length) return false;
+    if (!this.signatureSecret ||
+        typeof timestamp !== 'string' || !/^(0|[1-9]\d*)$/.test(timestamp) ||
+        typeof signature !== 'string' || !/^[0-9a-f]{64}$/i.test(signature)) return false;
+    const ts = Number(timestamp);
+    if (!Number.isSafeInteger(ts) || Math.abs(Date.now() - ts) > this.signatureTimestampWindow) return false;
     try {
-      return crypto.timingSafeEqual(sigBuffer, expBuffer);
+      const expectedSignature = this.generateSignature(reqBody, timestamp);
+      return crypto.timingSafeEqual(Buffer.from(signature, 'hex'), Buffer.from(expectedSignature, 'hex'));
     } catch {
       return false;
     }

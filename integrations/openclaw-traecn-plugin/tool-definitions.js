@@ -4,6 +4,14 @@ const { TraeCNApiClient } = require('../../src/client/traecnapi-client');
 const { COMMAND_DEFINITIONS, executeCommand, listCommands, mapSettingsAction } = require('../../src/client/command-set');
 const { COMPLETION_CHECKS_SCHEMA, VIBE_WORKFLOW_PARAMETERS, LONG_QUEUE_PROOF_START_PARAMETERS, LONG_QUEUE_PROOF_STATUS_PARAMETERS, LONG_QUEUE_PROOF_CANCEL_PARAMETERS } = require('./tool-schemas');
 
+const settingsConfirmationParameters = {
+  kind: {type:'string',enum:['auto','toggle','option','text']},
+  restoreChat: {type:'boolean',description:'Restore chat after the write'},
+  confirmationId: {type:'string',description:'Exact v2 intent ID returned by traecn_plan_operation'},
+  requireConfirmation: {type:'boolean',description:'Require a matching operation plan'},
+  forceConfirm: {type:'boolean',description:'Explicitly request confirmation enforcement'}
+};
+
 const toolDefinitions = [
   {
     name: 'traecn_capabilities',
@@ -147,8 +155,9 @@ const toolDefinitions = [
             section: { type: 'string', description: 'Section to navigate to (for navigate action)' },
             label: { type: 'string', description: 'Label text of the setting item (for type/toggle/dropdown/set)' },
             text: { type: 'string', description: 'Text to type (for type) or element text to click (for click)' },
-            value: { type: 'string', description: 'Value to set (for dropdown/set - selects option by text)' },
-            enabled: { type: 'boolean', description: 'Toggle state (for toggle: true=on, false=off)' }
+            value: { oneOf:[{type:'string'},{type:'boolean'}], description: 'Value to set' },
+            enabled: { type: 'boolean', description: 'Toggle state (for toggle: true=on, false=off)' },
+            ...settingsConfirmationParameters
           }
         }
       }
@@ -183,13 +192,14 @@ const toolDefinitions = [
       required: ['label', 'value'],
       properties: {
         label: { type: 'string', description: 'The label text of the setting to change (e.g. "Agent 名", "知识库")' },
-        value: { type: 'string', description: 'The new value for the setting' },
-        section: { type: 'string', description: 'Optional: settings section to navigate to first (canonical names: general, account, agents, mcp, flow/models, context, rules, about)' }
+        value: { oneOf:[{type:'string'},{type:'boolean'}], description: 'The new value for the setting' },
+        section: { type: 'string', description: 'Settings section to navigate to first, required when confirming' },
+        ...settingsConfirmationParameters
       }
     },
     handler: async (params, context) => {
       const client = new TraeCNApiClient(context);
-      const result = await client.settingsWrite(params.section || null, { label: params.label, value: params.value });
+      const result = await executeCommand(client,'settings_set',params);
       return result.data || result;
     }
   },
