@@ -730,6 +730,13 @@ async function startGateway(options = {}) {
   server.headersTimeout = gateway.requestTimeout + 5000;
 
   server.on('close', () => {
+    // An externally closed HTTP listener may still own upgraded sockets.
+    // During ordinary graceful shutdown the handler is already retired.
+    if (gateway.wsHandler) {
+      Promise.resolve().then(() => gateway.wsHandler?.close()).catch((err) => {
+        console.warn('[Gateway] WebSocket handler close failed:', err?.message || err);
+      });
+    }
     gateway._stopBackgroundPolling();
     gateway._clearAllTimers();
     if (gateway.client) {

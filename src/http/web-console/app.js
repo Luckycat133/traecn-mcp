@@ -53,6 +53,8 @@
       websocketProtocols,
     } = Transport;
 
+    const DEFAULT_TASK_SUBSCRIPTION_LIMIT = 128;
+
     class ConsoleController {
       constructor(options) {
         this.root = options.root;
@@ -98,6 +100,8 @@
         this.historyRequest = null;
         this.taskDrafts = new Map();
         this.subscribedTaskIds = new Set();
+        this.socketTaskSubscriptionLimit = null;
+        this.socketSubscriptionDegraded = false;
         this.lastStatuses = new Map();
         this.lastFocus = null;
         this.drawerOpen = false;
@@ -306,6 +310,8 @@
         this.socketReconnectTimer = null;
         this.retireRealtimeReads();
         this.subscribedTaskIds.clear();
+        this.socketTaskSubscriptionLimit = null;
+        this.socketSubscriptionDegraded = false;
         if (this.socket) {
           const socket = this.socket;
           this.socket = null;
@@ -505,13 +511,20 @@
           const socket = new this.root.WebSocket(buildWebSocketUrl(this.location), protocols);
           this.socket = socket;
           this.subscribedTaskIds.clear();
-          const lost = () => {
+          this.socketTaskSubscriptionLimit = null;
+          const lost = (event) => {
             if (this.socket !== socket) return;
+            // An oversized active-task snapshot can deterministically close
+            // every reconnect when immediately resubscribed. Keep the global
+            // invalidation stream and authoritative HTTP reads, but don't
+            // request dedicated snapshots again in this realtime session.
+            if (event?.code === 1009) this.socketSubscriptionDegraded = true;
             this.socket = null;
             if (this.socketReconnectTimer !== null) this.root.clearTimeout(this.socketReconnectTimer);
             this.socketReconnectTimer = null;
             this.retireRealtimeReads();
             this.subscribedTaskIds.clear();
+            this.socketTaskSubscriptionLimit = null;
             try { if (socket.readyState < 2) socket.close(); } catch { /* socket already gone */ }
             if (!this.realtimeCurrent()) return;
             this.dispatch({ type: 'SOCKET_CLOSED', attempt: this.reconnectAttempt });
@@ -526,7 +539,8 @@
             // An older fallback read is not proof of the newly opened stream.
             this.retireRealtimeReads();
             this.dispatch({ type: 'SOCKET_OPEN', at: Date.now() });
-            this.subscribeKnownTasks();
+            // Wait for the application's connected frame before subscribing;
+            // a server may advertise a smaller capacity than the default.
             return this.reconcileRealtime();
           });
           socket.addEventListener('message', (event) => {
@@ -646,16 +660,22 @@
       }
 
       subscribeKnownTasks() {
-        if (!this.socket || this.socket.readyState !== 1) return;
-        for (const task of Object.values(this.state.tasks)) {
+        if (!this.socket || this.socket.readyState !== 1 || this.socketTaskSubscriptionLimit === null) return;
+        const tasks = Object.values(this.state.tasks);
+        // Free terminal slots before considering other active tasks, even
+        // when the terminal tasks appear later in insertion order.
+        for (const task of tasks) {
+          if (State.isTerminalStatus(task.status)) this.unsubscribeTask(task.taskId);
+        }
+        for (const task of tasks) {
           if (State.isActiveStatus(task.status)) this.subscribeTask(task.taskId);
-          else if (State.isTerminalStatus(task.status)) this.unsubscribeTask(task.taskId);
         }
       }
 
       subscribeTask(taskId) {
         if (!taskId || !this.socket || this.socket.readyState !== 1) return;
-        if (this.subscribedTaskIds.has(taskId)) return;
+        if (this.socketTaskSubscriptionLimit === null ||
+            this.subscribedTaskIds.size >= this.socketTaskSubscriptionLimit || this.subscribedTaskIds.has(taskId)) return;
         try {
           this.socket.send(JSON.stringify({ type: 'subscribe', taskId }));
           this.subscribedTaskIds.add(taskId);
@@ -682,6 +702,16 @@
             detail: { size: String(raw).length },
           });
           return;
+        }
+        if (event?.type === 'connected' && this.socket && this.socketTaskSubscriptionLimit === null) {
+          const limit = event.taskSubscriptionLimit;
+          this.socketTaskSubscriptionLimit = this.socketSubscriptionDegraded ? 0 :
+            (Number.isInteger(limit) && limit >= 1 && limit <= 1024 ? limit : DEFAULT_TASK_SUBSCRIPTION_LIMIT);
+          this.subscribeKnownTasks();
+        } else if (event?.type === 'error' && event.code === 'WS_SUBSCRIPTION_LIMIT' && typeof event.taskId === 'string') {
+          // The send completed locally but the server explicitly refused the
+          // watch. Keep it eligible for the next authoritative reconciliation.
+          this.subscribedTaskIds.delete(event.taskId);
         }
         const classified = State.classifySocketEvent(event);
         this.state = State.reduceSocketEvent(this.state, event);
@@ -753,6 +783,7 @@
           if (State.isTerminalStatus(newStatus)) {
             this.taskDrafts.delete(taskId);
             this.unsubscribeTask(taskId);
+            this.subscribeKnownTasks();
             if (!State.isTerminalStatus(oldStatus)) this.loadHistory(1, false);
           } else if (State.isActiveStatus(newStatus)) {
             this.subscribeTask(taskId);

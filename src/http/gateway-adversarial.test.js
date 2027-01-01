@@ -18,6 +18,7 @@ const path = require('path');
 const { Gateway } = require('./gateway');
 const { TaskHistoryStore } = require('../shared/task-history');
 const { TaskEventStore } = require('../shared/task-event-store');
+const { ConfigManager } = require('../shared/config-manager');
 const {
   MAX_IDEMPOTENCY_ENTRIES,
   authenticate,
@@ -34,7 +35,9 @@ const { _setDropdown, _listDropdownOptions } = require('../cdp/settings-handlers
 const { makeReqRes } = require('../shared/test-helpers');
 const { createRunner } = require('../shared/test-runner');
 
-const runner = createRunner('gateway-adversarial.test.js');
+// Timing fixtures replace Date.now; no concurrent case may inherit that
+// synthetic clock.
+const runner = createRunner('gateway-adversarial.test.js', { serial: true });
 const { test, asyncTest, pendingAsyncTests, summary } = runner;
 
 console.log('\n[gateway-adversarial.test.js] Running Round 2 adversarial regression tests...\n');
@@ -42,18 +45,15 @@ console.log('\n[gateway-adversarial.test.js] Running Round 2 adversarial regress
 function createIsolatedGateway() {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'traecn-r2-adv-'));
   const queuePath = path.join(tempDir, 'active-queue.json');
-  const previousPath = process.env.TRAECN_ACTIVE_QUEUE_PERSISTENCE_PATH;
-  process.env.TRAECN_ACTIVE_QUEUE_PERSISTENCE_PATH = queuePath;
-  let gateway;
-  try {
-    gateway = new Gateway({
-      taskHistoryStore: new TaskHistoryStore({ persistencePath: path.join(tempDir, 'history.json') }),
-      taskEventStore: new TaskEventStore({ persistencePath: path.join(tempDir, 'events.json') }),
-    });
-  } finally {
-    if (previousPath === undefined) delete process.env.TRAECN_ACTIVE_QUEUE_PERSISTENCE_PATH;
-    else process.env.TRAECN_ACTIVE_QUEUE_PERSISTENCE_PATH = previousPath;
-  }
+  const configManager = new ConfigManager({
+    env: { TRAECN_ACTIVE_QUEUE_PERSISTENCE_PATH: queuePath }, watchEnabled: false
+  });
+  const gateway = new Gateway({
+    configManager,
+    taskHistoryStore: new TaskHistoryStore({ persistencePath: path.join(tempDir, 'history.json') }),
+    taskEventStore: new TaskEventStore({ persistencePath: path.join(tempDir, 'events.json') }),
+    auditLogger: { log() {} },
+  });
   return {
     gateway,
     cleanup() {
@@ -61,6 +61,9 @@ function createIsolatedGateway() {
       gateway._clearAllTimers();
       gateway.taskQueueService.close();
       gateway.taskHistoryStore.shutdown();
+      gateway._removeConfigGuard?.();
+      configManager.off('configChanged', gateway._configChangedListener);
+      configManager.stopWatching();
       fs.rmSync(tempDir, { recursive: true, force: true });
     },
   };
@@ -459,9 +462,9 @@ asyncTest(
       let now = 0;
       Date.now = () => now;
       const client = new TraeCNApiClient();
-      client.getTaskStatus = async () => {
+      client.getTaskStatus = async taskId => {
         now += 25;
-        return { status: 200, data: { status: 'executing' } };
+        return { status: 200, data: { taskId, status: 'executing' } };
       };
       const blankTimedOut = await client.waitForTask('blank-timeout', {
         timeoutMs: '   ',
@@ -470,11 +473,16 @@ asyncTest(
       });
       assert.strictEqual(blankTimedOut.wait.timedOut, true);
       assert.strictEqual(blankTimedOut.wait.timeoutMs, 10);
+      for (const timeoutMs of [true, false]) {
+        const ignoredBoolean = await client.waitForTask('boolean-timeout', { timeoutMs, waitTimeoutMs: 10, pollMs: 1 });
+        assert.strictEqual(ignoredBoolean.wait.timedOut, true);
+        assert.strictEqual(ignoredBoolean.wait.timeoutMs, 10);
+      }
 
       let zeroReads = 0;
-      client.getTaskStatus = async () => {
+      client.getTaskStatus = async taskId => {
         now += 25;
-        return { status: 200, data: { status: ++zeroReads === 1 ? 'executing' : 'done' } };
+        return { status: 200, data: { taskId, status: ++zeroReads === 1 ? 'executing' : 'done' } };
       };
       const stringZero = await client.waitForTask('string-zero', {
         timeoutMs: '0',
@@ -483,6 +491,9 @@ asyncTest(
       });
       assert.strictEqual(stringZero.wait.timedOut, false);
       assert.strictEqual(stringZero.wait.timeoutMs, 0);
+      client.getTaskStatus = async () => ({ status: 200, data: { status: 'done' } });
+      await assert.rejects(client.waitForTask('must-have-identity', { timeoutMs: 10 }),
+        error => error.code === 'TASK_ID_MISMATCH');
     } finally {
       Date.now = originalNow;
     }

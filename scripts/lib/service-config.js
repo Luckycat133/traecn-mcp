@@ -10,7 +10,8 @@ const {
 const { parseEnv } = require('../../src/config/env');
 const { isLoopbackHost } = require('../../src/shared/utils');
 const { isSafeObjectKey } = require('../../src/shared/safe-object');
-const secretVault = require('../../src/shared/secret-vault');
+const { DEFAULT_CONFIG, mergeConfig, normalizeConfigInput } = require('../../src/shared/config-schema');
+const { loadConfigFile, applyEnvOverridesToConfig } = require('../../src/shared/config-persistence');
 const {
   ServiceError, MAX_CONFIG_BYTES, readSnapshot, snapshotsEqual, writePrivateFile, cleanupPrivateFile
 } = require('./service-files');
@@ -259,38 +260,63 @@ function parsePort(value, label) {
   return Number(value);
 }
 
-function configuredEndpoint(effective) {
-  const host = readRuntimeEnv('TRAECN_GATEWAY_HOST', effective);
+function effectiveGatewayConfig(effective, repoRoot) {
+  try {
+    const file = effective.TRAECN_CONFIG_FILE
+      ? loadConfigFile(path.resolve(repoRoot || process.cwd(), effective.TRAECN_CONFIG_FILE),
+        effective.TRAECN_CONFIG_ENCRYPTION_KEY || effective.TRAE_CONFIG_ENCRYPTION_KEY || '')
+      : null;
+    const config = mergeConfig(DEFAULT_CONFIG, file || {});
+    applyEnvOverridesToConfig(config, effective, { strict: true });
+    return normalizeConfigInput(config);
+  } catch (error) {
+    const issues = Array.isArray(error?.errors) ? error.errors : [];
+    const fields = new Set(issues.map(issue => issue.path));
+    // Retain the service CLI's field-specific diagnostics while letting the
+    // shared runtime validator decide which effective values are admissible.
+    if (fields.has('server.host')) {
+      throw new ServiceError('SERVICE_HOST_INVALID', 'The configured gateway bind host is invalid.');
+    }
+    if (fields.has('server.port')) {
+      throw new ServiceError('SERVICE_PORT_INVALID', 'Gateway port must be an integer from 1 to 65535.');
+    }
+    if (fields.has('timeout.response')) {
+      throw new ServiceError('SERVICE_TIMEOUT_INVALID', 'Response timeout must be a positive supported integer in milliseconds.');
+    }
+    const invalidFlag = [
+      ['traeControl.autoStart', 'TRAECN_AUTO_START_TRAE'],
+      ['autoRecover.enabled', 'TRAECN_AUTO_RECOVER'],
+      ['features.mockBridge', 'TRAECN_ENABLE_MOCK_BRIDGE']
+    ].find(([field]) => fields.has(field))?.[1];
+    if (invalidFlag) {
+      throw new ServiceError('SERVICE_FLAG_INVALID', 'Service safety flags must be 0 or 1.', { flag: invalidFlag });
+    }
+    if (issues.some(issue => issue.path === 'server.token' &&
+        issue.message === 'Authentication is required for non-loopback gateway binds')) {
+      throw new ServiceError('SERVICE_AUTH_REQUIRED', 'A non-loopback gateway requires configured authentication before service activation.');
+    }
+    throw new ServiceError('SERVICE_AUTH_CONFIG_INVALID', 'Could not validate the effective gateway configuration.');
+  }
+}
+
+function endpointFromConfig(config) {
+  const host = config.server.host;
   if (typeof host !== 'string' || !host || /\s/.test(host) ||
     (!net.isIP(host) && !/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(host))) {
     throw new ServiceError('SERVICE_HOST_INVALID', 'The configured gateway bind host is invalid.');
   }
-  return { host, port: parsePort(readRuntimeEnv('TRAECN_GATEWAY_PORT', effective), 'Gateway port') };
+  return { host, port: parsePort(config.server.port, 'Gateway port') };
 }
 
-function configuredTokenPresent(effective, repoRoot) {
-  // Match the actual gateway ConfigManager override semantics, including
-  // an explicitly empty token overriding a stored config-file secret.
-  const token = selectedValue(effective, ['TRAECN_GATEWAY_TOKEN', 'TRAE_GATEWAY_TOKEN']);
-  if (token) return token.value.trim().length > 0;
-  const configFile = effective.TRAECN_CONFIG_FILE;
-  if (!configFile) return false;
-  try {
-    const snapshot = readSnapshot(path.resolve(repoRoot, configFile), {
-      followSymlink: true, requireOwner: false
-    });
-    if (!snapshot.exists) return false;
-    const parsed = secretVault.decryptObject(JSON.parse(snapshot.bytes.toString('utf8')), {
-      passphrase: effective.TRAECN_CONFIG_ENCRYPTION_KEY || effective.TRAE_CONFIG_ENCRYPTION_KEY || ''
-    });
-    return typeof parsed?.server?.token === 'string' && parsed.server.token.trim().length > 0;
-  } catch {
-    throw new ServiceError('SERVICE_AUTH_CONFIG_INVALID', 'Could not confirm authentication in the configured gateway config file.');
-  }
+function configuredEndpoint(effective, repoRoot) {
+  return endpointFromConfig(effectiveGatewayConfig(effective, repoRoot));
 }
 
 function validateRuntimeConfiguration(effective, repoRoot) {
-  const endpoint = configuredEndpoint(effective);
+  // Validate exactly the file + nonempty environment snapshot that the
+  // gateway will admit, before replacing or stopping an installed job.
+  const config = effectiveGatewayConfig(effective, repoRoot);
+  const endpoint = endpointFromConfig(config);
   parsePort(readRuntimeEnv('TRAECN_REMOTE_DEBUGGING_PORT', effective), 'CDP port');
   const responseTimeout = readRuntimeEnv('TRAECN_RESPONSE_TIMEOUT_MS', effective);
   if (!/^\d+$/.test(responseTimeout) || !Number.isSafeInteger(Number(responseTimeout)) || Number(responseTimeout) <= 0) {
@@ -306,7 +332,7 @@ function validateRuntimeConfiguration(effective, repoRoot) {
   if (!['existing', 'isolated'].includes(profile)) {
     throw new ServiceError('SERVICE_PROFILE_INVALID', 'The service profile must be existing or isolated.');
   }
-  if (!isLoopbackHost(endpoint.host) && !configuredTokenPresent(effective, repoRoot)) {
+  if (!isLoopbackHost(endpoint.host) && !config.server.token) {
     throw new ServiceError('SERVICE_AUTH_REQUIRED', 'A non-loopback gateway requires configured authentication before service activation.');
   }
   return endpoint;

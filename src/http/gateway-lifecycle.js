@@ -189,7 +189,7 @@ async function gracefulShutdownGateway(gateway, httpShutdownGraceMs) {
 
     if (gateway.wsHandler && typeof gateway.wsHandler.close === 'function') {
       try {
-        gateway.wsHandler.close();
+        await gateway.wsHandler.close();
         console.log('[Gateway] WebSocket handler closed');
       } catch (e) {
         console.error('[Gateway] Error closing WebSocket handler:', e?.message || e);

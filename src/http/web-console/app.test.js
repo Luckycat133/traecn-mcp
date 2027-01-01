@@ -97,7 +97,7 @@ function controllerDouble(fetch, origin = 'http://127.0.0.1:3000') {
   return { controller, root, timers };
 }
 
-function installSocketDouble(root) {
+function installSocketDouble(root, { autoConnected = true } = {}) {
   const sockets = [];
   root.WebSocket = class Socket {
     constructor() {
@@ -118,7 +118,11 @@ function installSocketDouble(root) {
     emit(type, data) {
       if (type === 'open') this.readyState = 1;
       if (type === 'close') this.readyState = 3;
-      return this.listeners.get(type)?.(data);
+      const result = this.listeners.get(type)?.(data);
+      if (type === 'open' && autoConnected) this.listeners.get('message')?.({
+        data: JSON.stringify({ type: 'connected' })
+      });
+      return result;
     }
   };
   return sockets;
@@ -546,6 +550,58 @@ asyncTest('natural WebSocket reconnect resubscribes each active task once', asyn
   controller.subscribeKnownTasks();
   assert.deepStrictEqual(sockets[1].sent, [{ type: 'subscribe', taskId: 'task-1' }]);
   assert.strictEqual(timers.size, 0);
+});
+
+asyncTest('subscriptions wait for server capacity, free terminal slots first and retry explicitly rejected IDs', async () => {
+  const { controller, root } = controllerDouble(async () => response(200, { tasks: [] }));
+  const sockets = installSocketDouble(root, { autoConnected: false });
+  controller.reconcileRealtime = async () => {};
+  for (const taskId of ['A', 'B', 'C']) {
+    controller.dispatch({ type: 'UPSERT_TASK', task: { taskId, status: 'executing' } });
+  }
+  controller.openSocket();
+  await sockets[0].emit('open');
+  controller.subscribeKnownTasks();
+  assert.deepEqual(sockets[0].sent, [], 'no speculative burst before the server advertises capacity');
+  await sockets[0].emit('message', { data: JSON.stringify({ type: 'connected', taskSubscriptionLimit: 2 }) });
+  assert.deepEqual(sockets[0].sent, [
+    { type: 'subscribe', taskId: 'A' }, { type: 'subscribe', taskId: 'B' }
+  ]);
+  controller.dispatch({ type: 'UPSERT_TASK', task: { taskId: 'A', status: 'done' }, authoritative: true });
+  controller.subscribeKnownTasks();
+  assert.deepEqual(sockets[0].sent.slice(-2), [
+    { type: 'unsubscribe', taskId: 'A' }, { type: 'subscribe', taskId: 'C' }
+  ]);
+  await sockets[0].emit('message', { data: JSON.stringify({ type: 'error', code: 'WS_SUBSCRIPTION_LIMIT', taskId: 'C' }) });
+  assert.equal(controller.subscribedTaskIds.has('C'), false);
+  controller.subscribeKnownTasks();
+  assert.deepEqual(sockets[0].sent.at(-1), { type: 'subscribe', taskId: 'C' });
+  assert.equal(controller.subscribedTaskIds.size, 2);
+  controller.stopRealtime();
+  assert.equal(controller.socketTaskSubscriptionLimit, null);
+});
+
+asyncTest('oversized snapshot disconnect does not deterministically resubscribe and close every reconnect', async () => {
+  const { controller, root, timers } = controllerDouble(async () => response(200, { tasks: [] }));
+  const sockets = installSocketDouble(root);
+  controller.reconcileRealtime = async () => {};
+  controller.dispatch({ type: 'UPSERT_TASK', task: { taskId: 'review', status: 'awaiting_review' } });
+  controller.openSocket();
+  await sockets[0].emit('open');
+  assert.deepEqual(sockets[0].sent, [{ type: 'subscribe', taskId: 'review' }]);
+  sockets[0].emit('close', { code: 1009 });
+  const reconnect = timers.get(controller.socketReconnectTimer);
+  timers.delete(controller.socketReconnectTimer);
+  reconnect();
+  await sockets[1].emit('open');
+  controller.subscribeKnownTasks();
+  assert.deepEqual(sockets[1].sent, [], 'retain global invalidations, not a repeated oversized snapshot');
+  assert.equal(controller.socketTaskSubscriptionLimit, 0);
+  controller.stopRealtime();
+  controller.openSocket();
+  await sockets[2].emit('open');
+  assert.deepEqual(sockets[2].sent, [{ type: 'subscribe', taskId: 'review' }]);
+  controller.stopRealtime();
 });
 
 asyncTest('an in-flight fallback poll cannot restart itself after disconnect', async () => {

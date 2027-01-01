@@ -351,11 +351,12 @@ r.test('non-macOS service command fails without plist or platform-tool effects',
 r.test('binary plist migration preserves exact Unicode, quotes, XML escapes, tabs and carriage returns',()=>{
   const value='private-fixture<&>"\u0009\u000d\n时光🙂';
   const binary=spawnSync(PYTHON,['-c','import sys,plistlib; sys.stdout.buffer.write(plistlib.dumps(plistlib.loads(sys.stdin.buffer.read()),fmt=plistlib.FMT_BINARY))'],{
-    input:Buffer.from(installedXml('/fixture',{TRAECN_GATEWAY_TOKEN:value,TRAECN_GATEWAY_PORT:'18877'}))
+    input:Buffer.from(installedXml('/fixture',{TRAECN_GATEWAY_TOKEN:TOKEN,FIXTURE_CUSTOM_TEXT:value,TRAECN_GATEWAY_PORT:'18877'}))
   });
   assert.equal(binary.status,0,binary.stderr.toString());
   const f=fixture({rawPlist:binary.stdout});
-  success(f.command('install'));assert.equal(f.plist().EnvironmentVariables.TRAECN_GATEWAY_TOKEN,value);
+  success(f.command('install'));assert.equal(f.plist().EnvironmentVariables.FIXTURE_CUSTOM_TEXT,value);
+  assert.equal(f.plist().EnvironmentVariables.TRAECN_GATEWAY_TOKEN,TOKEN);
   assert.equal(fs.statSync(f.plistPath).mode&0o777,0o600);
 });
 
@@ -365,9 +366,30 @@ r.test('explicit empty authentication and auto-start settings clear old aliases 
   success(f.command('install'));const e=f.plist().EnvironmentVariables;
   assert.equal(e.TRAECN_GATEWAY_TOKEN,'');assert.equal(e.TRAE_GATEWAY_TOKEN,'');
   assert.equal(e.TRAECN_AUTO_START_TRAE,'0');assert.equal(e.TRAECN_AUTOSTART,'');
-  const {applyEnvOverridesToConfig}=require('../src/shared/config-persistence');
-  const effective={server:{},traeControl:{}};applyEnvOverridesToConfig(effective,e);
+  const {ConfigManager}=require('../src/shared/config-manager');
+  const effective=new ConfigManager({env:e,watchEnabled:false}).getConfig();
   assert.equal(effective.server.token,'');assert.equal(effective.traeControl.autoStart,false);
+});
+
+r.test('service endpoint and auth preflight use the actual file-backed configuration after explicit env clears',()=>{
+  const f=fixture({installed:false,shell:{TRAECN_CONFIG_FILE:'config.json',TRAECN_GATEWAY_TOKEN:''},
+    dotEnv:'TRAE_GATEWAY_TOKEN=old-file-alias\n'});
+  fs.writeFileSync(path.join(f.repo,'config.json'),JSON.stringify({
+    server:{host:'0.0.0.0',port:18877,token:'fixture-json-only-token'}
+  }),{mode:0o600});
+  success(f.command('install'));
+  const status=f.command('status');success(status);
+  assert.equal(status.payload.configuredPort,18877);
+  assert.equal(f.plist().EnvironmentVariables.TRAECN_GATEWAY_TOKEN,'');
+  assert.equal(f.plist().EnvironmentVariables.TRAE_GATEWAY_TOKEN,'');
+  assert.doesNotMatch(status.stdout,/fixture-json-only-token/);
+});
+
+r.test('an invalid configured JSON file is rejected before a running service is replaced, even with an env token',()=>{
+  const f=fixture({loaded:true,shell:{TRAECN_CONFIG_FILE:'config.json',TRAECN_GATEWAY_TOKEN:TOKEN}});
+  fs.writeFileSync(path.join(f.repo,'config.json'),'{"server":',{mode:0o600});
+  failure(f.command('start'));f.unchanged();
+  assert.ok(!f.launchCalls().includes('bootout'));
 });
 
 r.test('an authenticated file-only remote bind is validated without copying its token into the managed plist',()=>{
@@ -390,8 +412,10 @@ r.test('encrypted config-file authentication remains a valid remote configuratio
 });
 
 r.test('invalid runtime port and automatic-launch flag do not disturb a running service',()=>{
-  for(const shell of [{TRAECN_GATEWAY_PORT:'8788garbage'},{TRAECN_REMOTE_DEBUGGING_PORT:'65536'},{TRAECN_AUTO_START_TRAE:'maybe'}]){
-    const f=fixture({loaded:true,shell});failure(f.command('start'));f.unchanged();
+  for(const [shell,code] of [[{TRAECN_GATEWAY_PORT:'8788garbage'},'SERVICE_PORT_INVALID'],
+    [{TRAECN_REMOTE_DEBUGGING_PORT:'65536'},'SERVICE_PORT_INVALID'],[{TRAECN_AUTO_START_TRAE:'maybe'},'SERVICE_FLAG_INVALID']]){
+    const f=fixture({loaded:true,shell});const result=f.command('start');failure(result);
+    assert.equal(result.payload.code,code);f.unchanged();
     assert.ok(!f.launchCalls().includes('bootout'));
   }
 });
@@ -529,8 +553,10 @@ r.test('failure to retire a private recovery file does not falsely report that a
 });
 
 r.test('non-numeric response timeout and invalid bind URL are rejected without stopping a live job',()=>{
-  for(const shell of [{TRAECN_RESPONSE_TIMEOUT_MS:'4ms'},{TRAECN_GATEWAY_HOST:'http://127.0.0.1'}]){
-    const f=fixture({loaded:true,shell});failure(f.command('start'));f.unchanged();assert.ok(!f.launchCalls().includes('bootout'));
+  for(const [shell,code] of [[{TRAECN_RESPONSE_TIMEOUT_MS:'4ms'},'SERVICE_TIMEOUT_INVALID'],
+    [{TRAECN_GATEWAY_HOST:'http://127.0.0.1'},'SERVICE_HOST_INVALID']]){
+    const f=fixture({loaded:true,shell});const result=f.command('start');failure(result);
+    assert.equal(result.payload.code,code);f.unchanged();assert.ok(!f.launchCalls().includes('bootout'));
   }
 });
 

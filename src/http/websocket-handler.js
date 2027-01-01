@@ -6,54 +6,64 @@ const { isSensitiveLogKey } = require('../shared/log-sanitizer');
 const { readHeaderCredentials } = require('./gateway-http-guards');
 const { PERSISTENCE_FLAGS, taskStatusProjection } = require('./task-state-projection');
 
-const WS_HEARTBEAT_INTERVAL = 30000;
-const WS_HEARTBEAT_TIMEOUT = 60000;
+const { RateLimiter } = require('./request-gate');
+const { socketLimits, DEFAULT_WS_LIMITS, validTaskId, parseSocketRoute, rejectUpgrade } = require('./websocket-policy');
+const { WebSocketTransport } = require('./websocket-transport');
+
+const WS_HEARTBEAT_INTERVAL = DEFAULT_WS_LIMITS.heartbeatIntervalMs;
+const WS_HEARTBEAT_TIMEOUT = DEFAULT_WS_LIMITS.heartbeatTimeoutMs;
 const WS_PUBLIC_PROTOCOL = 'traecnclaw.v1';
 const WS_BEARER_PROTOCOL_PREFIX = 'traecnclaw.bearer.';
-// Hard cap on inbound WS frame payload. Default 64 KiB; messages above this
-// size are dropped by the ws library with code 1009 (Message Too Big).
-// Prevents slow-loris / memory-exhaustion attacks on long-lived WS clients.
-const WS_MAX_PAYLOAD_BYTES = parseInt(
-  (typeof process !== 'undefined' && process.env && process.env.TRAECN_WS_MAX_PAYLOAD_BYTES) || '65536',
-  10
-);
-const WS_MAX_CLIENTS = parseInt(
-  (typeof process !== 'undefined' && process.env && process.env.TRAECN_WS_MAX_CLIENTS) || '100',
-  10
-);
-const WS_RATE_LIMIT_WINDOW_MS = parseInt(
-  (typeof process !== 'undefined' && process.env && process.env.TRAECN_WS_RATE_LIMIT_WINDOW_MS) || '60000',
-  10
-);
-const WS_MAX_UPGRADES_PER_WINDOW = parseInt(
-  (typeof process !== 'undefined' && process.env && process.env.TRAECN_WS_MAX_UPGRADES_PER_WINDOW) || '60',
-  10
-);
+const WS_MAX_PAYLOAD_BYTES = DEFAULT_WS_LIMITS.maxPayloadBytes;
+const WS_MAX_CLIENTS = DEFAULT_WS_LIMITS.maxClients;
+const WS_RATE_LIMIT_WINDOW_MS = DEFAULT_WS_LIMITS.upgradeWindowMs;
+const WS_MAX_UPGRADES_PER_WINDOW = DEFAULT_WS_LIMITS.maxUpgrades;
 
 class WebSocketHandler {
-  constructor(gateway) {
+  constructor(gateway, options = {}) {
     this.gateway = gateway;
+    this.limits = socketLimits(process.env, options.limits);
+    this.now = typeof options.now === 'function' ? options.now : () => performance.now();
     this.wss = null;
     this.taskSubscriptions = new Map();
     this.globalEventListeners = new Set();
     this.clients = new Set();
-    this.upgradeAttempts = new Map();
+    this._pendingUpgrades = new Set();
+    this._upgradeLimiter = new RateLimiter(this.limits.upgradeWindowMs, this.limits.maxUpgrades, {
+      now: this.now, maxKeys: this.limits.maxUpgradeIdentities
+    });
+    // Existing diagnostics/tests use this name; one limiter owns the map.
+    this.upgradeAttempts = this._upgradeLimiter.requests;
     this._authorizationGeneration = 0;
+    this._transport = new WebSocketTransport({
+      limits: this.limits, now: this.now,
+      onMessage: (client, data) => this._dispatchMessage(client, data),
+      onDeactivate: client => this._detachClient(client)
+    });
+    this._closePromise = null;
+    this._closed = false;
+    this._heartbeatInterval = null;
   }
 
   initialize(server) {
-    this.wss = new WebSocketServer({
+    if (this.wss && this._upgradeServer === server) return this;
+    if (this.wss || this._transport.records.size || this._pendingUpgrades.size) this.close({ force: true });
+    this._closePromise = null;
+    this._closed = false;
+    const wss = new WebSocketServer({
       noServer: true,
-      maxPayload: WS_MAX_PAYLOAD_BYTES,
+      maxPayload: this.limits.maxPayloadBytes,
       handleProtocols: (protocols, request) => this._selectProtocol(protocols, request)
     });
-
-    this.wss.on('connection', (ws, req, context) => {
-      this._handleConnection(ws, req, context);
+    this.wss = wss;
+    wss.on('connection', (ws, req, context) => {
+      if (this.wss !== wss) { ws.terminate(); return; }
+      this._handleConnection(ws, req, context?.route);
     });
-
+    wss.on('error', () => { if (this.wss === wss) this.close({ force: true }); });
     this._setupUpgrade(server);
     this._startHeartbeat();
+    return this;
   }
 
   _setupUpgrade(server) {
@@ -61,46 +71,50 @@ class WebSocketHandler {
     const wss = this.wss;
     this._upgradeHandler = (request, socket, head) => {
       if (this.wss !== wss || !wss) { socket.destroy(); return; }
-      let pathname;
-      try {
-        pathname = new URL(request.url, `http://${request.headers.host}`).pathname;
-      } catch {
-        socket.destroy();
-        return;
-      }
-
-      if (!pathname.startsWith('/ws')) {
-        socket.destroy();
-        return;
-      }
-
       const rateCheck = this._checkUpgradeRateLimit(request);
       if (!rateCheck.allowed) {
-        const status = rateCheck.reason === 'too_many_clients' ? '503 Service Unavailable' : '429 Too Many Requests';
-        socket.write(`HTTP/1.1 ${status}\r\nRetry-After: 60\r\n\r\n`);
-        socket.destroy();
+        rejectUpgrade(socket, rateCheck.reason === 'too_many_clients' ? 503 : 429,
+          Math.ceil(this.limits.upgradeWindowMs / 1000));
         return;
       }
+      const route = parseSocketRoute(request, this.limits);
+      if (route.error) { rejectUpgrade(socket, route.error); return; }
 
-      const context = { authenticated: false, generation: this._authorizationGeneration };
+      const context = { authenticated: false, generation: this._authorizationGeneration, route };
+      if (!this._handleUpgradeAuth(request, context)) { rejectUpgrade(socket, 401); return; }
+      if (!this._checkOrigin(request)) { rejectUpgrade(socket, 403); return; }
 
-      if (!this._handleUpgradeAuth(request, context)) {
-        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-        socket.destroy();
-        return;
+      // Reserve before the handshake. A rejected/aborted handshake and a
+      // retired generation both release the exact raw socket reservation.
+      const admission = { socket, release: null, timer: null };
+      const onError = () => { admission.release(); socket.destroy(); };
+      admission.release = () => {
+        if (!this._pendingUpgrades.delete(admission)) return false;
+        clearTimeout(admission.timer);
+        admission.timer = null;
+        socket.removeListener?.('close', admission.release);
+        socket.removeListener?.('error', onError);
+        return true;
+      };
+      this._pendingUpgrades.add(admission);
+      socket.once?.('close', admission.release);
+      socket.once?.('error', onError);
+      admission.timer = setTimeout(() => {
+        if (admission.release()) socket.destroy();
+      }, this.limits.upgradeTimeoutMs);
+      admission.timer.unref?.();
+      try {
+        wss.handleUpgrade(request, socket, head, ws => {
+          if (!admission.release() || this.wss !== wss || context.generation !== this._authorizationGeneration) {
+            ws.terminate(); return;
+          }
+          ws._context = context;
+          wss.emit('connection', ws, request, context);
+        });
+      } catch {
+        admission.release();
+        try { socket.destroy(); } catch { /* already closed */ }
       }
-
-      if (!this._checkOrigin(request)) {
-        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
-        socket.destroy();
-        return;
-      }
-
-      wss.handleUpgrade(request, socket, head, (ws) => {
-        if (this.wss !== wss || context.generation !== this._authorizationGeneration) { ws.terminate(); return; }
-        ws._context = context;
-        wss.emit('connection', ws, request);
-      });
     };
     server.on('upgrade', this._upgradeHandler);
   }
@@ -187,7 +201,7 @@ class WebSocketHandler {
     const origin = request.headers.origin;
     if (!origin) return true;
 
-    const allowed = this.gateway.allowedOrigins.split(',').map(o => o.trim()).filter(Boolean);
+    const allowed = String(this.gateway.allowedOrigins || '').split(',').map(o => o.trim()).filter(Boolean);
     if (!allowed.length) {
       try {
         return new URL(origin).host.toLowerCase() === String(request.headers.host || '').toLowerCase();
@@ -199,229 +213,139 @@ class WebSocketHandler {
   }
 
   _checkUpgradeRateLimit(request) {
-    const maxClients = Number.isFinite(WS_MAX_CLIENTS) && WS_MAX_CLIENTS > 0 ? WS_MAX_CLIENTS : 100;
-    if (this.clients.size >= maxClients) {
+    const physical = Math.max(this.clients.size, this._transport.records.size, this.wss?.clients?.size || 0);
+    if (physical + this._pendingUpgrades.size >= this.limits.maxClients) {
       return { allowed: false, reason: 'too_many_clients' };
     }
-
-    const maxUpgrades = Number.isFinite(WS_MAX_UPGRADES_PER_WINDOW) && WS_MAX_UPGRADES_PER_WINDOW > 0
-      ? WS_MAX_UPGRADES_PER_WINDOW
-      : 60;
-    const windowMs = Number.isFinite(WS_RATE_LIMIT_WINDOW_MS) && WS_RATE_LIMIT_WINDOW_MS > 0
-      ? WS_RATE_LIMIT_WINDOW_MS
-      : 60000;
-    const key = request.socket?.remoteAddress || request.headers['x-forwarded-for'] || 'unknown';
-    const now = Date.now();
-    const recent = (this.upgradeAttempts.get(key) || []).filter(timestamp => now - timestamp < windowMs);
-    if (recent.length >= maxUpgrades) {
-      this.upgradeAttempts.set(key, recent);
-      return { allowed: false, reason: 'rate_limited' };
-    }
-    recent.push(now);
-    this.upgradeAttempts.set(key, recent);
-    return { allowed: true };
+    const peer = request.socket?.remoteAddress;
+    const key = typeof peer === 'string' && peer.length <= 128 && peer ? peer : 'unknown';
+    return this._upgradeLimiter.check(key)
+      ? { allowed: true } : { allowed: false, reason: 'rate_limited' };
   }
 
-  /**
-   * Periodically reclaim Map entries for IPs whose upgrade-attempt windows
-   * have fully expired. Without this, the upgradeAttempts Map grows
-   * unbounded over the process lifetime as every IP that ever connected
-   * leaves a (possibly empty) array entry.
-   */
   _cleanupUpgradeAttempts() {
-    const now = Date.now();
-    const windowMs = Number.isFinite(WS_RATE_LIMIT_WINDOW_MS) && WS_RATE_LIMIT_WINDOW_MS > 0
-      ? WS_RATE_LIMIT_WINDOW_MS
-      : 60000;
-    for (const [key, timestamps] of this.upgradeAttempts) {
-      const recent = timestamps.filter(t => now - t < windowMs);
-      if (recent.length === 0) {
-        this.upgradeAttempts.delete(key);
-      } else if (recent.length !== timestamps.length) {
-        this.upgradeAttempts.set(key, recent);
-      }
-    }
+    this._upgradeLimiter._cleanup(this.now(), true);
   }
 
-  _handleConnection(ws, req) {
-    const url = new URL(req.url, `http://${req.headers.host}`);
-    const pathname = url.pathname;
-
-    if (pathname === '/ws/events') {
-      this._handleGlobalEvents(ws);
-    } else if (pathname.startsWith('/ws/tasks/')) {
-      const taskId = pathname.split('/').pop();
-      this._handleTaskUpdates(ws, taskId);
-    } else {
+  _handleConnection(ws, req, route = parseSocketRoute(req, this.limits)) {
+    if (route.type === 'events') this._handleGlobalEvents(ws);
+    else if (route.type === 'task') this._handleTaskUpdates(ws, route.taskId);
+    else {
       this._sendJson(ws, { type: 'error', message: 'Unknown endpoint' });
       ws.close(1008, 'Unknown endpoint');
     }
   }
 
-  _handleTaskUpdates(ws, taskId) {
-    const task = this.gateway.taskQueue.get(taskId);
-    const clientInfo = {
-      ws,
-      type: 'task',
-      taskId,
-      taskIds: new Set([taskId]),
-      subscribed: true
-    };
-
-    this.clients.add(clientInfo);
-
-    if (!this.taskSubscriptions.has(taskId)) {
-      this.taskSubscriptions.set(taskId, new Set());
+  _activateClient(ws, type, taskId = null) {
+    if (this._closed) {
+      this._terminateSocket(ws);
+      return null;
     }
-    this.taskSubscriptions.get(taskId).add(clientInfo);
+    const client = { ws, type, taskId, taskIds: new Set(), subscribed: true };
+    if (!this._transport.attach(ws, client)) return null;
+    this.clients.add(client);
+    if (type === 'events') this.globalEventListeners.add(client);
+    return client;
+  }
 
+  _addTaskSubscription(client, taskId) {
+    if (!client.taskIds) client.taskIds = new Set();
+    if (!client.taskIds.has(taskId) && client.taskIds.size >= this.limits.maxSubscriptions) return false;
+    client.taskIds.add(taskId);
+    if (!this.taskSubscriptions.has(taskId)) this.taskSubscriptions.set(taskId, new Set());
+    this.taskSubscriptions.get(taskId).add(client);
+    return true;
+  }
+
+  _handleTaskUpdates(ws, taskId) {
+    if (!validTaskId(taskId, this.limits)) { ws.close?.(1008, 'Invalid task identity'); return; }
+    const client = this._activateClient(ws, 'task', taskId);
+    if (!client) return;
+    this._addTaskSubscription(client, taskId);
+    const task = this.gateway.taskQueue.get(taskId);
+    if (this._sendJson(ws, {
+      type: 'subscribed', taskId, message: 'Subscribed to task updates for ' + taskId
+    })) this._sendJson(ws, this._buildTaskUpdate(taskId, task));
+  }
+
+  _handleGlobalEvents(ws) {
+    if (!this._activateClient(ws, 'events')) return;
     this._sendJson(ws, {
-      type: 'subscribed',
-      taskId,
-      message: `Subscribed to task updates for ${taskId}`
+      type: 'connected', message: 'Connected to global event stream',
+      timestamp: Date.now(), taskSubscriptionLimit: this.limits.maxSubscriptions
     });
+  }
 
-    this._sendJson(ws, this._buildTaskUpdate(taskId, task));
-
-    ws.on('message', (data) => {
-      try {
-        const msg = JSON.parse(data.toString());
-        this._handleTaskMessage(ws, taskId, msg, clientInfo);
-      } catch {
-        this._sendJson(ws, { type: 'error', message: 'Invalid JSON message' });
-      }
-    });
-
-    ws.on('close', () => {
-      this._cleanupClient(clientInfo);
-    });
-
-    ws.on('error', () => {
-      this._cleanupClient(clientInfo);
-    });
-
-    // Reset the heartbeat timeout when a WebSocket pong is received —
-    // this is the signal that the client is actually alive. Without this,
-    // the heartbeat timer is reset on every server-side ping (which the
-    // client may never receive), so dead clients are never terminated.
-    ws.on('pong', () => {
-      if (this.clients.has(clientInfo)) this._setHeartbeat(ws);
-    });
-
-    this._setHeartbeat(ws);
+  _dispatchMessage(client, data) {
+    if (!this.clients.has(client)) return;
+    try {
+      const message = JSON.parse(data.toString());
+      if (!message || typeof message !== 'object' || Array.isArray(message)) throw new Error('Invalid message');
+      if (client.type === 'task') this._handleTaskMessage(client.ws, client.taskId, message, client);
+      else this._handleGlobalMessage(client.ws, message, client);
+    } catch { this._sendJson(client.ws, { type: 'error', message: 'Invalid JSON message' }); }
   }
 
   _handleTaskMessage(ws, taskId, msg, clientInfo) {
     if (!this.clients.has(clientInfo)) return;
     switch (msg.type) {
       case 'ping':
-        this._sendJson(ws, { type: 'pong', timestamp: Date.now() });
-        this._setHeartbeat(ws);
+        if (this._sendJson(ws, { type: 'pong', timestamp: Date.now() })) this._setHeartbeat(ws);
         break;
-      case 'unsubscribe': {
+      case 'unsubscribe':
         clientInfo.subscribed = false;
         this._unsubscribeFromTask(clientInfo, taskId);
         break;
-      }
-      case 'getStatus': {
-        const task = this.gateway.taskQueue.get(taskId);
-        this._sendJson(ws, this._buildTaskUpdate(taskId, task));
+      case 'getStatus':
+        this._sendJson(ws, this._buildTaskUpdate(taskId, this.gateway.taskQueue.get(taskId)));
         break;
-      }
       default:
-        this._sendJson(ws, { type: 'error', message: `Unknown message type: ${msg.type}` });
+        this._sendJson(ws, { type: 'error', message: 'Unknown message type' });
     }
-  }
-
-  _handleGlobalEvents(ws) {
-    const clientInfo = {
-      ws,
-      type: 'events',
-      taskIds: new Set(),
-      subscribed: true
-    };
-
-    this.clients.add(clientInfo);
-    this.globalEventListeners.add(clientInfo);
-
-    this._sendJson(ws, {
-      type: 'connected',
-      message: 'Connected to global event stream',
-      timestamp: Date.now()
-    });
-
-    ws.on('message', (data) => {
-      try {
-        const msg = JSON.parse(data.toString());
-        this._handleGlobalMessage(ws, msg, clientInfo);
-      } catch {
-        this._sendJson(ws, { type: 'error', message: 'Invalid JSON message' });
-      }
-    });
-
-    ws.on('close', () => {
-      this._cleanupClient(clientInfo);
-    });
-
-    ws.on('error', () => {
-      this._cleanupClient(clientInfo);
-    });
-
-    ws.on('pong', () => {
-      if (this.clients.has(clientInfo)) this._setHeartbeat(ws);
-    });
-
-    this._setHeartbeat(ws);
   }
 
   _handleGlobalMessage(ws, msg, clientInfo) {
     if (!this.clients.has(clientInfo)) return;
     switch (msg.type) {
       case 'ping':
-        this._sendJson(ws, { type: 'pong', timestamp: Date.now() });
-        this._setHeartbeat(ws);
+        if (this._sendJson(ws, { type: 'pong', timestamp: Date.now() })) this._setHeartbeat(ws);
         break;
       case 'subscribe':
-        if (typeof msg.taskId === 'string' && msg.taskId.trim()) {
-          this._subscribeToTask(clientInfo, msg.taskId);
-        }
+        this._subscribeToTask(clientInfo, msg.taskId);
         break;
       case 'unsubscribe':
-        if (typeof msg.taskId === 'string' && msg.taskId.trim()) {
-          this._unsubscribeFromTask(clientInfo, msg.taskId);
-        }
+        if (validTaskId(msg.taskId, this.limits)) this._unsubscribeFromTask(clientInfo, msg.taskId);
+        else this._sendJson(ws, { type: 'error', code: 'WS_TASK_ID_INVALID', message: 'Invalid task identity' });
         break;
       default:
-        this._sendJson(ws, { type: 'error', message: `Unknown message type: ${msg.type}` });
+        this._sendJson(ws, { type: 'error', message: 'Unknown message type' });
     }
   }
 
   _subscribeToTask(clientInfo, taskId) {
     if (!this.clients.has(clientInfo)) return;
-    if (!clientInfo.taskIds) clientInfo.taskIds = new Set();
-    clientInfo.taskIds.add(taskId);
-    if (!this.taskSubscriptions.has(taskId)) {
-      this.taskSubscriptions.set(taskId, new Set());
+    if (!validTaskId(taskId, this.limits)) {
+      this._sendJson(clientInfo.ws, { type: 'error', code: 'WS_TASK_ID_INVALID', message: 'Invalid task identity' });
+      return;
     }
-    this.taskSubscriptions.get(taskId).add(clientInfo);
+    if (!this._addTaskSubscription(clientInfo, taskId)) {
+      this._sendJson(clientInfo.ws, { type: 'error', code: 'WS_SUBSCRIPTION_LIMIT', taskId,
+        message: 'Task subscription limit reached; use HTTP to reconcile' });
+      return;
+    }
 
     const task = this.gateway.taskQueue.get(taskId);
-    if (task) this._sendJson(clientInfo.ws, this._buildTaskUpdate(taskId, task));
-
+    if (task && !this._sendJson(clientInfo.ws, this._buildTaskUpdate(taskId, task))) return;
     this._sendJson(clientInfo.ws, {
-      type: 'subscribed',
-      taskId,
-      ...(!task ? { status: 'not_found' } : {}),
-      message: `Subscribed to task ${taskId}`
+      type: 'subscribed', taskId, ...(!task ? { status: 'not_found' } : {}),
+      message: 'Subscribed to task ' + taskId
     });
   }
 
   _unsubscribeFromTask(clientInfo, taskId) {
     this._removeTaskSubscription(clientInfo, taskId);
     this._sendJson(clientInfo.ws, {
-      type: 'unsubscribed',
-      taskId,
-      message: `Unsubscribed from task ${taskId}`
+      type: 'unsubscribed', taskId, message: 'Unsubscribed from task ' + taskId
     });
   }
 
@@ -430,88 +354,59 @@ class WebSocketHandler {
     const subs = this.taskSubscriptions.get(taskId);
     if (subs) {
       subs.delete(clientInfo);
-      if (subs.size === 0) {
-        this.taskSubscriptions.delete(taskId);
-      }
+      if (subs.size === 0) this.taskSubscriptions.delete(taskId);
     }
   }
 
-  _cleanupClient(clientInfo) {
+  _detachClient(clientInfo) {
     this.clients.delete(clientInfo);
-
-    if (clientInfo.type === 'events') {
-      this.globalEventListeners.delete(clientInfo);
-    }
-
-    for (const taskId of clientInfo.taskIds || (clientInfo.taskId ? [clientInfo.taskId] : [])) {
+    this.globalEventListeners.delete(clientInfo);
+    for (const taskId of [...(clientInfo.taskIds || (clientInfo.taskId ? [clientInfo.taskId] : []))]) {
       this._removeTaskSubscription(clientInfo, taskId);
     }
     this._clearHeartbeat(clientInfo.ws);
   }
 
-  _setHeartbeat(ws) {
-    this._clearHeartbeat(ws);
-    const timer = setTimeout(() => {
-      ws._heartbeatTimer = null;
-      ws.terminate();
-    }, WS_HEARTBEAT_TIMEOUT);
-    timer.unref?.();
-    ws._heartbeatTimer = timer;
+  _cleanupClient(clientInfo) {
+    const record = this._transport.records.get(clientInfo.ws);
+    if (record?.clientInfo === clientInfo) this._transport.retire(record, 1001, 'Transport closed', true);
+    else this._detachClient(clientInfo);
   }
 
-  _clearHeartbeat(ws) {
-    if (ws._heartbeatTimer) {
-      clearTimeout(ws._heartbeatTimer);
-      ws._heartbeatTimer = null;
-    }
-  }
+  _setHeartbeat(ws) { this._transport.setHeartbeat(ws); }
+  _clearHeartbeat(ws) { if (ws) this._transport.clearHeartbeat(ws); }
 
+  _heartbeatTick() {
+    this._transport.heartbeat();
+    this._cleanupUpgradeAttempts();
+  }
   _startHeartbeat() {
-    this._heartbeatInterval = setInterval(() => {
-      for (const clientInfo of this.clients) {
-        if (clientInfo.ws.readyState === 1) {
-          // Ping the client. The heartbeat timeout timer is NOT reset
-          // here — it is only reset when we receive a pong (or an
-          // application-level ping). If the client is dead and never
-          // responds, the existing timer will fire and terminate the
-          // connection. Previously this called _setHeartbeat on every
-          // ping, which reset the timer before it could ever fire.
-          clientInfo.ws.ping();
-        }
-      }
-      // Reclaim expired upgrade-attempt entries to bound Map growth.
-      this._cleanupUpgradeAttempts();
-    }, WS_HEARTBEAT_INTERVAL);
-    if (typeof this._heartbeatInterval.unref === 'function') {
-      this._heartbeatInterval.unref();
-    }
+    if (this._heartbeatInterval) return;
+    this._heartbeatInterval = setInterval(() => this._heartbeatTick(), this.limits.heartbeatIntervalMs);
+    this._heartbeatInterval.unref?.();
   }
-
   _stopHeartbeat() {
-    if (this._heartbeatInterval) {
-      clearInterval(this._heartbeatInterval);
-      this._heartbeatInterval = null;
-    }
-    for (const clientInfo of this.clients) {
-      this._clearHeartbeat(clientInfo.ws);
-    }
+    if (this._heartbeatInterval) clearInterval(this._heartbeatInterval);
+    this._heartbeatInterval = null;
+    for (const client of this.clients) this._clearHeartbeat(client.ws);
   }
 
-  _sendJson(ws, data) {
-    if (ws.readyState === 1) {
-      try {
-        ws.send(JSON.stringify(data));
-      } catch {
-        // Ignore send failures for sockets closed between readyState and send.
-      }
-    }
+  _sendJson(ws, data) { return this._transport.send(ws, data); }
+
+  _broadcastSockets(sockets, data) {
+    const recipients = [...sockets];
+    if (!recipients.length) return;
+    const frame = this._transport.prepare(data);
+    for (const ws of recipients) this._transport.sendPrepared(ws, frame);
+  }
+
+  _broadcastClients(clients, data) {
+    this._broadcastSockets(new Set([...clients].map(client => client.ws)), data);
   }
 
   _sendTaskUpdate(taskId, task) {
     const subs = this.taskSubscriptions.get(taskId);
-    if (!subs || subs.size === 0) return;
-    const message = this._buildTaskUpdate(taskId, task);
-    for (const clientInfo of subs) this._sendJson(clientInfo.ws, message);
+    if (subs?.size) this._broadcastClients(subs, this._buildTaskUpdate(taskId, task));
   }
 
   _buildTaskUpdate(taskId, task) {
@@ -542,7 +437,7 @@ class WebSocketHandler {
         message.result = {
           text: task.result?.text || '',
           stable: task.result?.stable || false,
-          elapsedMs: task.result?.elapsedMs || null,
+          elapsedMs: task.result?.elapsedMs ?? null,
           timedOut: task.result?.timedOut || false,
           needsApproval: task.result?.needsApproval || false
         };
@@ -554,7 +449,7 @@ class WebSocketHandler {
         message.result = {
           text: task.result?.text || '',
           stable: task.result?.stable || false,
-          elapsedMs: task.result?.elapsedMs || null
+          elapsedMs: task.result?.elapsedMs ?? null
         };
         message.reviewRequired = true;
         message.followupCount = task.followupTasks?.length || 0;
@@ -605,9 +500,7 @@ class WebSocketHandler {
       timestamp: Date.now()
     };
 
-    for (const clientInfo of subs) {
-      this._sendJson(clientInfo.ws, message);
-    }
+    this._broadcastClients(subs, message);
   }
 
   broadcastApprovalRequired(taskId, question, dialogType) {
@@ -621,7 +514,7 @@ class WebSocketHandler {
 
     const taskSubs = this.taskSubscriptions.get(taskId) || [];
     const recipients = new Set([...this.globalEventListeners, ...taskSubs].map(client => client.ws));
-    for (const ws of recipients) this._sendJson(ws, message);
+    this._broadcastSockets(recipients, message);
   }
 
   notifyTaskStatusChange(taskId, task) {
@@ -634,9 +527,7 @@ class WebSocketHandler {
     }
     if (update.interactionRecoveryRequired) globalMessage.interactionRecoveryRequired = true;
 
-    for (const clientInfo of this.globalEventListeners) {
-      this._sendJson(clientInfo.ws, globalMessage);
-    }
+    this._broadcastClients(this.globalEventListeners, globalMessage);
   }
 
   broadcastEvent(eventType, data) {
@@ -647,47 +538,69 @@ class WebSocketHandler {
       timestamp: Date.now()
     };
 
-    for (const clientInfo of this.globalEventListeners) {
-      this._sendJson(clientInfo.ws, message);
+    this._broadcastClients(this.globalEventListeners, message);
+  }
+
+  _terminateSocket(ws) {
+    try { ws.terminate(); } catch { /* already closed */ }
+  }
+
+  _releasePendingUpgrades() {
+    for (const admission of [...this._pendingUpgrades]) {
+      admission.release();
+      try { admission.socket.destroy(); } catch { /* already closed */ }
     }
   }
 
   invalidateAuthorization() {
     this._authorizationGeneration++;
-    for (const clientInfo of [...this.clients]) {
-      // Remove subscriptions synchronously, before waiting for a peer's
-      // close handshake. Queued callbacks can no longer read task state.
-      this._cleanupClient(clientInfo);
-      if (clientInfo.ws._context) clientInfo.ws._context.authenticated = false;
-      try { clientInfo.ws.close(1008, 'Gateway access configuration changed'); }
-      catch { try { clientInfo.ws.terminate(); } catch { /* already closed */ } }
+    this._releasePendingUpgrades();
+    for (const record of [...this._transport.records.values()]) {
+      if (!record.active) continue;
+      if (record.ws._context) record.ws._context.authenticated = false;
+      this._transport.retire(record, 1008, 'Gateway access configuration changed');
     }
   }
 
-  close() {
+  close({ force = false } = {}) {
+    if (!force && !this.wss && this._closePromise) return this._closePromise;
+    this._closed = true;
+    this._authorizationGeneration++;
     this._stopHeartbeat();
     if (this._upgradeServer && this._upgradeHandler) this._upgradeServer.removeListener('upgrade', this._upgradeHandler);
     this._upgradeServer = null;
     this._upgradeHandler = null;
     this.upgradeAttempts.clear();
-
-    for (const clientInfo of this.clients) {
-      try {
-        clientInfo.ws.close(1001, 'Server shutting down');
-      } catch {
-        // Ignore sockets already closed by the peer.
-      }
+    this._releasePendingUpgrades();
+    const wss = this.wss;
+    this.wss = null;
+    // Direct compatibility callers may have manually supplied client stubs
+    // without an attached physical transport. Actual ws peers use records.
+    for (const client of [...this.clients]) {
+      if (this._transport.records.has(client.ws)) continue;
+      try { client.ws?.close?.(1001, 'Server shutting down'); } catch { /* already closed */ }
+      this._detachClient(client);
     }
-
+    const transportsClosed = this._transport.closeAll(1001, 'Server shutting down', force);
     this.clients.clear();
     this.taskSubscriptions.clear();
     this.globalEventListeners.clear();
-
-    if (this.wss) {
-      this.wss.close();
-      this.wss = null;
+    let nativeServerClosed = Promise.resolve();
+    if (wss) {
+      for (const ws of wss.clients || []) {
+        if (!this._transport.records.has(ws) && !this._transport.retired.has(ws)) this._terminateSocket(ws);
+      }
+      // A forced terminate destroys the TCP socket immediately, but ws drops
+      // its own client reference later, when the native close event arrives.
+      // Shutdown is complete only after both ownership layers have retired.
+      nativeServerClosed = new Promise(resolve => {
+        try { wss.close(() => resolve()); } catch { resolve(); }
+      });
     }
+    this._closePromise = Promise.all([transportsClosed, nativeServerClosed]);
+    return this._closePromise;
   }
+
 }
 
 module.exports = {

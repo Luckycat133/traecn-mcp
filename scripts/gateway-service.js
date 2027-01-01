@@ -350,7 +350,7 @@ function createGatewayService(options = {}) {
       const fileEnv = readEnvFile(paths.repoRoot);
       // Current shell overrides are for a future install/start; they do not
       // describe the already registered service.
-      endpoint = configuredEndpoint(effectiveEnvironment(installed.env, fileEnv));
+      endpoint = configuredEndpoint(effectiveEnvironment(installed.env, fileEnv), paths.repoRoot);
     } catch (error) {
       try { fs.lstatSync(paths.plistPath); plistExists = true; }
       catch (statError) { if (statError.code === 'ENOENT') plistExists = false; }

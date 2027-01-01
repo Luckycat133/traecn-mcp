@@ -209,6 +209,36 @@ or its snapshot/lock sidecars. Committed authentication or origin-policy
 changes disconnect existing WebSocket subscribers so they must authenticate
 again. The HTTP authorization and MCP tool contracts remain unchanged.
 
+### WebSocket resource limits and reconciliation
+
+The gateway admits only `/ws/events` and the exact
+`/ws/tasks/<percent-encoded-task-id>` route. Authentication and the origin
+policy still apply. Upgrades use a separate bounded rate limiter keyed by the
+direct socket peer; forwarding headers cannot create extra identities.
+Pending handshakes and closing sockets count toward the connection limit.
+Uncompleted handshakes expire after five seconds by default, and shutdown
+waits up to one second for a closing socket before terminating it.
+
+Each socket may watch up to 128 task IDs by default, including requests to
+watch a task that does not yet exist. Subscriptions beyond that capacity are
+explicitly rejected with `WS_SUBSCRIPTION_LIMIT`; the initial global
+`connected` message advertises the capacity. The Web Console honors the
+advertised limit and continues authoritative HTTP reconciliation for tasks
+without a dedicated subscription.
+
+WebSocket events are notifications, not durable delivery. Inbound messages
+are bounded (64 KiB each, 256 messages/control frames per second), and each
+socket has a 1 MiB default outbound frame and queued-byte budget. A slow
+consumer is disconnected with close code 1013; an oversized outbound snapshot
+uses 1009 rather than truncating a task result. Reconnect with normal backoff
+and obtain the complete current task state from `GET /api/task/<task-id>`
+before treating a notification as final. After a 1009 close, the Web Console
+keeps its global event connection and HTTP reconciliation but suppresses
+dedicated snapshots for the remainder of that realtime session to avoid a
+deterministic reconnect loop. All WebSocket settings listed in
+`.env.example` are startup-only, use finite positive integers, and are
+independent of the production HTTP rate limit.
+
 ## Logging and Operations
 
 Gateway errors are returned as JSON. Request and security-audit diagnostics

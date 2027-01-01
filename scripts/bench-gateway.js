@@ -72,7 +72,10 @@ async function runBenchmark({ iterations = 200, concurrency = 1 } = {}) {
     TRAECN_ENABLE_MOCK_BRIDGE: '1',
     TRAECN_GATEWAY_TOKEN: 'isolated-benchmark-token',
     TRAECN_RATE_LIMIT_MAX_REQUESTS: '10000',
-    TRAECN_RATE_LIMIT_WINDOW_MS: '60000',
+    // The strict config validator caps the configured rate at 100 req/s.
+    // Give this disposable benchmark a large valid window, not a separate
+    // production rate-limit policy.
+    TRAECN_RATE_LIMIT_WINDOW_MS: '100000',
     TRAECN_CONFIG_FILE: path.join(dataRoot, 'config.json'),
     TRAECN_CONFIG_WATCH: '0',
     TRAECN_AUTO_START_TRAE: '0',
