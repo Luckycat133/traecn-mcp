@@ -38,10 +38,10 @@ function context(overrides = {}) {
     _ensureConnection: async()=>{state.connections++;},
     driver:{
       settings:{
-        switchTab: async()=>{},
-        getContent:async()=>({items:[{label:'Auto Save',controlType:'toggle',toggleChecked:state.writes > 0}]}),
+        switchTab: async(section)=>({tab:'settings',section}),
+        getContent:async()=>({section:'通用',items:[{label:'Auto Save',controlType:'toggle',toggleChecked:state.writes > 0}]}),
         setToggle:async()=>{state.writes++;return {success:true};},
-        backToChat:async()=>{}
+        backToChat:async()=> 'closed: 设置'
       },
       checkForApprovalDialog:async()=>({needsApproval:true,dialogType:'trust',canAutoApprove:true}),
       checkRestrictedMode:async()=>({restricted:false}),

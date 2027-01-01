@@ -51,28 +51,72 @@ function requireDriverCapability(
   return false;
 }
 
-function withSettingsUiLock(ctx, restoreChat, action) {
+function settingsError(code, message, statusCode = 409) {
+  return Object.assign(new Error(message), { code, statusCode });
+}
+
+function withSettingsUiLock(ctx, restoreChat, action, { signal, deadlineCheck } = {}) {
   return ctx._withUiActionLock(async () => {
+    const checkAdmission = () => {
+      deadlineCheck?.();
+      signal?.throwIfAborted();
+      if (ctx._shutdownInProgress) throw settingsError('CDP_DISCONNECTED', 'Gateway is shutting down', 503);
+    };
+    checkAdmission();
+    await ctx._ensureConnection?.();
+    checkAdmission();
+    const driver = ctx.driver;
+    const settings = driver?.settings;
+    const client = ctx.client;
+    const identity = client?.connectionIdentity;
+    const check = () => {
+      checkAdmission();
+      if (ctx.driver !== driver || driver?.settings !== settings || ctx.client !== client ||
+          client?.connectionIdentity !== identity) {
+        throw settingsError('SETTINGS_CONTEXT_CHANGED', 'The settings connection changed. Re-read the current state before any further write.');
+      }
+    };
+    const options = { signal, check };
+    const call = async (method, ...args) => {
+      check();
+      const result = await settings[method](...args, options);
+      check();
+      return result;
+    };
     let result;
-    let primaryError = null;
-    let restoreError = null;
+    let primaryFailed = false;
+    let primaryError;
+    let restoreFailed = false;
+    let restoreError;
     try {
-      result = await action();
+      result = await action({ check, call, settings });
     } catch (err) {
+      primaryFailed = true;
       primaryError = err;
-    } finally {
-      if (restoreChat) {
-        try {
-          await ctx.driver.settings.backToChat();
-        } catch (err) {
-          restoreError = err;
+    }
+    if (restoreChat) {
+      try {
+        if (primaryError?.code === 'SETTINGS_CONTEXT_CHANGED') throw primaryError;
+        const restored = await call('backToChat');
+        if (!/^(?:closed:|clicked:|already in chat$|mock: back to chat$)/.test(String(restored))) {
+          throw settingsError('SETTINGS_RESTORE_FAILED', 'Chat restoration was not confirmed.');
         }
+      } catch (err) {
+        restoreFailed = true;
+        restoreError = err;
       }
     }
-    if (primaryError) throw primaryError;
-    if (restoreError) throw restoreError;
+    if (primaryFailed) {
+      if (restoreFailed && primaryError instanceof Error) primaryError.restoreFailed = true;
+      throw primaryError;
+    }
+    if (restoreFailed) {
+      const error = settingsError('SETTINGS_RESTORE_FAILED', restoreError?.message || 'Chat restoration was not confirmed.');
+      error.operationResult = result;
+      throw error;
+    }
     return result;
-  });
+  }, { signal });
 }
 
 module.exports = {
@@ -83,4 +127,5 @@ module.exports = {
   hasDriverCapability,
   requireDriverCapability,
   withSettingsUiLock,
+  settingsError,
 };

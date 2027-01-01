@@ -243,7 +243,9 @@ function buildSettingsAndDialogPaths() {
         section: { type: 'string' },
         sections: { type: 'array' },
         items: { type: 'array' },
+        restoredChat: { type: 'boolean', description: 'Present when chat restoration was requested.' },
       }),
+      '409': jsonObjectResponse('Settings section or chat restoration was not confirmed', {code:{type:'string'},restoredChat:{type:'boolean'}}),
     },
   });
 
@@ -274,8 +276,10 @@ function buildSettingsAndDialogPaths() {
           label: { type: 'string' },
           value: {},
           result: { type: 'string' },
+          verified: { type: 'boolean' },
+          restoredChat: { type: 'boolean' },
         }),
-        '409': jsonObjectResponse('Confirmation required or value not applied', { code:{type:'string'}, plan:{type:'object'} }),
+        '409': jsonObjectResponse('Confirmation, unique control, context, value or chat restoration not confirmed; a verified write may already have succeeded', { code:{type:'string'}, plan:{type:'object'}, value:{}, verified:{type:'boolean'}, restoredChat:{type:'boolean'} }),
       },
     }
   );
@@ -317,6 +321,7 @@ function buildSettingsAndDialogPaths() {
       '/api/settings/read-all': {
         get: authedOp('Read all TraeCN settings sections', 'settingsReadAll', {
           responses: {
+            '504': { description: 'Read-all deadline elapsed, including waiting for its UI turn' },
             '200': jsonObjectResponse('Full settings snapshot of all sections', {
               sections: { type: 'array', items: { type: 'string' } },
               data: {
@@ -337,6 +342,7 @@ function buildSettingsAndDialogPaths() {
                         enum: ['toggle', 'option', 'text', 'display'],
                       },
                       toggleChecked: { type: 'boolean' },
+                      ambiguous: { type: 'boolean', description: 'Multiple matching visible controls; not writable.' },
                     }),
                   },
                 }),

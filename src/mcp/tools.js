@@ -251,6 +251,8 @@ const TOOL_ERROR_PATTERNS = Object.freeze([
 
 const STABLE_ERROR_CODE_PATTERN = /^([A-Z][A-Z0-9_]+|[a-z][a-z0-9_]*)$/;
 const TOOL_ERROR_GUIDANCE = Object.freeze({
+  SETTINGS_RESTORE_FAILED: { retryable: false, nextAction: 'Read the current setting before deciding again. A write may already have been verified; do not repeat it merely because chat restoration failed.' },
+  SETTINGS_CONTEXT_CHANGED: { retryable: false, nextAction: 'Re-list the visible sections and read the exact setting before deciding on another write.' },
   WINDOW_NOT_VISIBLE: {
     retryable: true,
     nextAction: 'Unlock the Mac and make the existing TraeCN window visible, then retry only the blocked UI operation. Keep any accepted taskId and read its status; do not resubmit that task.'

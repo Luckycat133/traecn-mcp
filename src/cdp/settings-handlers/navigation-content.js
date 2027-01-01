@@ -6,17 +6,17 @@
  */
 
 const { TraeCNAutomationError } = require('../errors');
-const { sleep, safeJsValue } = require('../../shared/utils');
+const { safeJsValue } = require('../../shared/utils');
+const { waitDelay } = require('../../shared/operation-deadline');
 const {
   clickByTextRadix,
-  clickByTextEx,
   evaluate,
   evaluateJSON,
 } = require('../browser-dom');
 const {
   SOLO_MODE_TABS,
-  AGENT_SETTINGS_BODY,
   TEXT_SETTING_CONTROL,
+  VISIBLE_ELEMENT, SETTINGS_SCOPE, settingsContextError,
   dispatchLeftClick,
   _ensureClickHelper,
 } = require('./common');
@@ -59,7 +59,7 @@ async function _goToSettingsTab(client) {
   );
   if (point) {
     await dispatchLeftClick(client, point.x, point.y);
-    await sleep(800);
+    await waitDelay(800, client.signal);
     return;
   }
   const clicked = await clickByTextRadix(
@@ -75,7 +75,7 @@ async function _goToSettingsTab(client) {
   if (!clicked || clicked === 'radix_click_unavailable') {
     throw TraeCNAutomationError.selectorNotFound('settings tab', SOLO_MODE_TABS);
   }
-  await sleep(800);
+  await waitDelay(800, client.signal);
 }
 
 async function _expandSettingsSidebarIfNeeded(client, sectionName) {
@@ -109,32 +109,55 @@ async function _expandSettingsSidebarIfNeeded(client, sectionName) {
   );
   if (result?.status === 'toggle') {
     await dispatchLeftClick(client, result.x, result.y);
-    await sleep(250);
+    await waitDelay(250, client.signal);
     return 'opened';
   }
   return result?.status || result;
 }
 
+async function _readSettingsScope(client, agent = false) {
+  return evaluateJSON(client, `(agent) => {
+    ${VISIBLE_ELEMENT}
+    ${SETTINGS_SCOPE}
+    return settingsSnapshot(agent);
+  }`, [agent]);
+}
+
+async function _waitForSettingsSection(client, section, before, waitMs, agent = false) {
+  const end = performance.now() + waitMs;
+  do {
+    const current = await _readSettingsScope(client, agent);
+    if (current?.section === section && current.ready &&
+        (!before?.token || before.section === section || current.token !== before.token)) return current;
+    if (performance.now() >= end) break;
+    await waitDelay(Math.min(agent ? 125 : 250, Math.max(0, end - performance.now())), client.signal);
+  } while (performance.now() <= end);
+  return null;
+}
+
 async function _clickSidebarItem(client, sectionName, waitMs = 5000) {
   await _expandSettingsSidebarIfNeeded(client, sectionName);
-  const result = await clickByTextEx(client, ['.settings-sidebar-menu-item'], sectionName, {
-    fallbackSelectors: [
-      '[class*="sidebar-item"]',
-      '[class*="menu-item"]',
-      '[class*="sidebar"]',
-      '[class*="menu"]',
-    ],
-    strategies: ['text', 'aria-label'],
-    exact: true,
-    click: 'radix',
-  });
-  if (result.ok) {
-    await _waitForContent(client, waitMs);
-    return 'clicked: ' + result.matchedText;
+  await _ensureClickHelper(client);
+  const result = await evaluate(client, `(sectionName) => {
+    ${VISIBLE_ELEMENT}
+    ${SETTINGS_SCOPE}
+    const matches = settingsSidebarRows(false).filter(row => sectionLabel(row) === sectionName);
+    if (matches.length !== 1) return { ok: false, reason: 'not_found' };
+    const before = settingsSnapshot(false);
+    if (before.section !== sectionName) {
+      if (typeof window.__radixClick !== 'function' || matches[0].disabled ||
+          matches[0].getAttribute?.('aria-disabled') === 'true') return {ok:false,reason:'radix_click_unavailable'};
+      settingsBeginSection(sectionName, before);
+      window.__radixClick(matches[0]);
+    }
+    return { ok: true, matchedText: sectionName, before };
+  }`, [sectionName]);
+  if (result?.ok) {
+    const ready = await _waitForSettingsSection(client, sectionName, result.before, waitMs);
+    return ready ? 'clicked: ' + sectionName : 'native sidebar and content did not confirm the selection';
   }
-  if (result.reason === 'not_found') return 'not found: ' + sectionName;
-  if (result.reason === 'radix_click_unavailable') return 'radix_click_unavailable';
-  return result.reason || 'unknown';
+  if (result?.reason === 'not_found') return 'not found: ' + sectionName;
+  return result?.reason || 'unknown';
 }
 
 async function _listSettingsSidebarSections(client) {
@@ -142,30 +165,9 @@ async function _listSettingsSidebarSections(client) {
     const parsed = await evaluateJSON(
       client,
       `() => {
-        const selectors = [
-          '.settings-sidebar-menu-item',
-          '[class*="settings-sidebar"] [class*="menu-item"]',
-          '[class*="settings"] [class*="sidebar"] [role="button"]',
-          '[class*="settings"] [class*="sidebar"] button'
-        ];
-        const seen = Object.create(null);
-        const sections = [];
-        function add(text) {
-          text = String(text || '').replace(/\\s+/g, ' ').trim();
-          if (!text || text.length > 40 || seen[text]) return;
-          seen[text] = true;
-          sections.push(text);
-        }
-        for (let s = 0; s < selectors.length; s++) {
-          const items = document.querySelectorAll(selectors[s]);
-          for (let i = 0; i < items.length; i++) {
-            const item = items[i];
-            const textEl = item.querySelector('.text');
-            add(textEl ? textEl.textContent : (item.textContent || item.getAttribute('aria-label')));
-          }
-          if (sections.length > 0) break;
-        }
-        return sections;
+        ${VISIBLE_ELEMENT}
+        ${SETTINGS_SCOPE}
+        return [...new Set(settingsSidebarRows(false).map(sectionLabel).filter(Boolean))];
       }`
     );
     if (Array.isArray(parsed)) return parsed.filter(Boolean);
@@ -175,31 +177,34 @@ async function _listSettingsSidebarSections(client) {
   }
 }
 
-async function _waitForContent(client, maxWait = 8000, agent = false) {
+async function _waitForContent(client, maxWait = 8000, agent = false, section = null) {
   const start = Date.now();
   while (Date.now() - start < maxWait) {
-    const parsed = await _inspectSettingsContent(client, agent);
+    const parsed = await _inspectSettingsContent(client, agent, section);
     const items = Array.isArray(parsed) ? parsed : parsed.items;
     if (Array.isArray(items) && items.length > 0) return items;
     if (parsed.type === 'model-table') return [];
-    await sleep(agent ? 125 : 500);
+    await waitDelay(agent ? 125 : 500, client.signal);
   }
   return [];
 }
 
-async function _inspectSettingsContent(client, agent = false) {
+async function _inspectSettingsContent(client, agent = false, section = null) {
   let parsed;
   try {
     parsed =
       (await evaluateJSON(
         client,
-        `(agent) => {
-        const root = agent ? document.querySelector(${safeJsValue(AGENT_SETTINGS_BODY)}) : document;
-        if (!root) return { count: 0, items: [], type: 'none' };
+        `(agent, section) => {
+        ${VISIBLE_ELEMENT}
+        ${SETTINGS_SCOPE}
+        const root = settingsRoot(agent, section);
+        if (!root) return { count: 0, items: [], type: section ? 'scope_changed' : 'none' };
 
         const containerItems = root.querySelectorAll('.icb-setting-item-container');
 
         const tableRows = root.querySelectorAll([
+          ...(section ? ['table tbody tr'] : []),
           '.icube-settings-container table tbody tr',
           '.part.solo_settings table tbody tr',
           '[class*="settings-content"] table tbody tr'
@@ -211,6 +216,7 @@ async function _inspectSettingsContent(client, agent = false) {
           '.user-entitlement-credits-overview-card',
           '.user-entitlement-credits-item',
           '.icd-docset-list',
+          ...(section ? ['.permission-approval-settings .permission-approval-settings-card'] : []),
           '.icube-settings-content-body .permission-approval-settings .permission-approval-settings-card'
         ].join(','));
 
@@ -222,23 +228,26 @@ async function _inspectSettingsContent(client, agent = false) {
           for (let i = 0; i < containerItems.length; i++) {
             const el = containerItems[i];
             const r = el.getBoundingClientRect();
-            const style = getComputedStyle(el);
-            if (r.width <= 0 || r.height <= 0
-              || style.visibility === 'hidden'
-              || style.display === 'none') continue;
+            if (!visible(el)) continue;
             const labelEl = el.querySelector('.icb-setting-item-label');
             const descEl = el.querySelector('.icb-setting-item-description');
             const toggleEl = el.querySelector('input[type="checkbox"]');
             const dropdownEl = el.querySelector('[class*="auto-test-select-option"]');
             const textInputEl = el.querySelector(${safeJsValue(TEXT_SETTING_CONTROL)});
+            const writable = control => !!control && !control.disabled && !control.readOnly && control.getAttribute?.('aria-disabled') !== 'true';
+            const trigger = el.querySelector('[role="combobox"]');
+            const count = (selector, first) => el.querySelectorAll ? el.querySelectorAll(selector).length : Number(!!first);
+            const controlCounts = [count('input[type="checkbox"]', toggleEl), count('[role="combobox"]', trigger), count(${safeJsValue(TEXT_SETTING_CONTROL)}, textInputEl)];
+            const ambiguous = controlCounts.reduce((sum, n) => sum + n, 0) > 1;
             containerResults.push({
               label: labelEl ? labelEl.innerText.trim() : '',
               desc: descEl ? descEl.innerText.trim() : '',
               currentValue: dropdownEl ? dropdownEl.innerText.trim()
                 : (textInputEl ? String(textInputEl.value ?? '') : ''),
-              hasToggle: !!toggleEl && (!agent || !toggleEl.disabled),
-              hasDropdown: !!dropdownEl,
-              hasTextInput: !!textInputEl && (!agent || (!textInputEl.readOnly && !textInputEl.disabled)),
+              ...(ambiguous ? {ambiguous:true} : {}),
+              hasToggle: !ambiguous && writable(toggleEl),
+              hasDropdown: !ambiguous && !!dropdownEl && writable(trigger) && visible(trigger),
+              hasTextInput: !ambiguous && writable(textInputEl) && visible(textInputEl),
               toggleChecked: toggleEl ? toggleEl.checked : null,
               y: Math.round(r.y),
               visible: true
@@ -248,11 +257,7 @@ async function _inspectSettingsContent(client, agent = false) {
 
         if (tableRows.length > 0) {
           for (let i = 0; i < tableRows.length; i++) {
-            const rowRect = tableRows[i].getBoundingClientRect();
-            const rowStyle = getComputedStyle(tableRows[i]);
-            if (rowRect.width <= 0 || rowRect.height <= 0
-              || rowStyle.visibility === 'hidden'
-              || rowStyle.display === 'none') continue;
+            if (!visible(tableRows[i])) continue;
             const cells = tableRows[i].querySelectorAll('td');
             if (cells.length >= 2) {
               const modelName = (cells[0].textContent || '').trim();
@@ -278,10 +283,7 @@ async function _inspectSettingsContent(client, agent = false) {
           for (let i = 0; i < customItems.length; i++) {
             const el = customItems[i];
             const r = el.getBoundingClientRect();
-            const style = getComputedStyle(el);
-            if (r.width <= 0 || r.height <= 0
-              || style.visibility === 'hidden'
-              || style.display === 'none') continue;
+            if (!visible(el)) continue;
             const className = String(el.className || '');
             const text = String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
             if (!text) continue;
@@ -370,7 +372,7 @@ async function _inspectSettingsContent(client, agent = false) {
         const strategy = candidates[0].type;
 
         if (chosen.length === 0) {
-          const emptyModels = root.querySelectorAll('.icube-settings-container .custom-model-no-data');
+          const emptyModels = root.querySelectorAll(section ? '.custom-model-no-data' : '.icube-settings-container .custom-model-no-data');
           const emptyModelVisible = Array.from(emptyModels).some(el => {
             const r = el.getBoundingClientRect();
             const style = getComputedStyle(el);
@@ -381,23 +383,26 @@ async function _inspectSettingsContent(client, agent = false) {
         }
         return { count: chosen.length, items: chosen, type: strategy };
       }`,
-        [agent]
+        [agent, section]
       )) || { count: 0, items: [], type: 'none' };
-  } catch {
+  } catch (err) {
+    client.assertCurrent?.();
+    if (section) throw err;
     parsed = { count: 0, items: [], type: 'none' };
   }
+  if (parsed.type === 'scope_changed') throw settingsContextError();
   return parsed;
 }
 
-async function _readSettingsContent(client, waitMs = 8000, agent = false) {
-  const parsed = await _inspectSettingsContent(client, agent);
+async function _readSettingsContent(client, waitMs = 8000, agent = false, section = null) {
+  const parsed = await _inspectSettingsContent(client, agent, section);
 
   if (parsed.count > 0) {
     return { sections: [], items: parsed.items };
   }
 
   if (parsed.type !== 'model-table') {
-    const waitedItems = await _waitForContent(client, waitMs, agent);
+    const waitedItems = await _waitForContent(client, waitMs, agent, section);
     return { sections: [], items: waitedItems };
   }
 
@@ -451,6 +456,8 @@ module.exports = {
   _clickSidebarItem,
   _listSettingsSidebarSections,
   _waitForContent,
+  _readSettingsScope,
+  _waitForSettingsSection,
   _inspectSettingsContent,
   _readSettingsContent,
   _readTableContent,

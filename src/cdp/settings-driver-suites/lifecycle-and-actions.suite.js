@@ -509,9 +509,9 @@ function register(r) {
       // _clickSidebarItem: clickByTextEx auto-installs radix helper
       evaluations.push({ result: { value: 'installed' } });
       // _clickSidebarItem: match outcome (structured ok shape)
-      evaluations.push({ result: { value: { ok: true, matchedText: name, matchedSelector: '.settings-sidebar-menu-item' } } });
+      evaluations.push({ result: { value: { ok: true, matchedText: name, matchedSelector: '.settings-sidebar-menu-item', before: {section:'Other',token:'old',ready:true} } } });
       // _waitForContent: returns a non-empty array
-      evaluations.push({ result: { value: JSON.stringify([{ label: name + '项' }]) } });
+      evaluations.push({ result: { value: JSON.stringify({section:name,token:'new',ready:true}) } });
       // _readSettingsContent: full structured payload
       evaluations.push({
         result: {
@@ -547,8 +547,8 @@ function register(r) {
       // Exists section: sidebar probe + helper install + match + wait + read
       { result: { value: 'already_visible' } },
       { result: { value: 'installed' } },
-      { result: { value: { ok: true, matchedText: 'Exists', matchedSelector: '.settings-sidebar-menu-item' } } },
-      { result: { value: JSON.stringify([{ label: 'Exists项' }]) } },
+      { result: { value: { ok: true, matchedText: 'Exists', matchedSelector: '.settings-sidebar-menu-item', before: {section:'Other',token:'old',ready:true} } } },
+      { result: { value: JSON.stringify({section:'Exists',token:'new',ready:true}) } },
       {
         result: {
           value: JSON.stringify({

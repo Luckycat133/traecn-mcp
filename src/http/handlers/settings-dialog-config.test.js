@@ -142,6 +142,7 @@ console.log('\n[settings-dialog-config.test.js] Running tests...\n');
         settings: {
           backToChat: async () => {
             backCalls++;
+            return 'closed: 设置';
           },
         },
       },

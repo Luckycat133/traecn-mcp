@@ -60,7 +60,8 @@ function normalizeStatus(data) {
 
 function normalizeSettings(data) {
   const d = unwrapResponse(data) || {};
-  return { ok: true, section: d.section || null, content: d };
+  const failure = operationFailure(data, d);
+  return { ok: !failure, section: d.section || null, content: d, ...failure };
 }
 
 function operationFailure(response, data) {
@@ -82,7 +83,8 @@ function normalizeSetResult(data, requestedLabel = null) {
   const d = unwrapResponse(data) || {};
   const failure = operationFailure(data,d) ||
     (typeof d.label !== 'string' || !Object.prototype.hasOwnProperty.call(d,'value') ? {error:'Settings result was not verified'} : null);
-  return { ok: !failure, label: d.label ?? requestedLabel, value: d.value, ...failure };
+  return { ok: !failure, label: d.label ?? requestedLabel, value: d.value, ...(typeof d.verified === 'boolean' ? {verified:d.verified} : {}),
+    ...(typeof d.restoredChat === 'boolean' ? {restoredChat:d.restoredChat} : {}), ...failure };
 }
 
 function normalizeApproveResult(data, requestedAction = null) {

@@ -354,7 +354,7 @@ asyncTest('Gateway lists settings sections from Trae UI and restores chat', asyn
   gateway.driver = {
     settings: {
       listSections: async () => { calls.push('open-settings'); return ['通用', '模型', 'MCP']; },
-      backToChat: async () => calls.push('back-to-chat')
+      backToChat: async () => { calls.push('back-to-chat'); return 'closed: 设置'; }
     }
   };
   let responseData = null;
@@ -372,9 +372,9 @@ asyncTest('Gateway reads one settings section from Trae UI and restores chat', a
   gateway._ensureConnection = async () => {};
   gateway.driver = {
     settings: {
-      switchTab: async section => calls.push(`section:${section}`),
-      getContent: async () => ({ sections: [], items: [{ label: 'Auto Save', hasToggle: true }] }),
-      backToChat: async () => calls.push('back-to-chat')
+      switchTab: async section => { calls.push(`section:${section}`); return {tab:'settings',section}; },
+      getContent: async () => ({ section:'通用', sections: [], items: [{ label: 'Auto Save', hasToggle: true }] }),
+      backToChat: async () => { calls.push('back-to-chat'); return 'closed: 设置'; }
     }
   };
   let responseData = null;
@@ -395,15 +395,15 @@ asyncTest('Gateway retries one lazy settings page when its first read is empty',
   gateway._ensureConnection = async () => {};
   gateway.driver = {
     settings: {
-      switchTab: async section => calls.push(`section:${section}`),
+      switchTab: async section => { calls.push(`section:${section}`); return {tab:'settings',section}; },
       getContent: async () => {
         calls.push('read');
         readCount++;
         return readCount === 1
-          ? { sections: [], items: [] }
-          : { sections: [], items: [{ label: 'Tab-Cue', controlType: 'toggle' }] };
+          ? { section:'CUE', sections: [], items: [] }
+          : { section:'CUE', sections: [], items: [{ label: 'Tab-Cue', controlType: 'toggle' }] };
       },
-      backToChat: async () => calls.push('back-to-chat')
+      backToChat: async () => { calls.push('back-to-chat'); return 'closed: 设置'; }
     }
   };
   let responseData = null;
@@ -421,9 +421,9 @@ asyncTest('Gateway reports an error when an activated settings page stays unread
   gateway._ensureConnection = async () => {};
   gateway.driver = {
     settings: {
-      switchTab: async () => {},
-      getContent: async () => ({ sections: [], items: [] }),
-      backToChat: async () => {}
+      switchTab: async section => ({tab:'settings',section}),
+      getContent: async () => ({ section:'CUE', sections: [], items: [] }),
+      backToChat: async () => 'closed: 设置'
     }
   };
   let responseData = null;
@@ -447,9 +447,9 @@ asyncTest('Gateway lists one setting dropdown options from Trae UI and restores 
   gateway._ensureConnection = async () => {};
   gateway.driver = {
     settings: {
-      switchTab: async section => calls.push(`section:${section}`),
+      switchTab: async section => { calls.push(`section:${section}`); return {tab:'settings',section}; },
       listOptions: async label => { calls.push(`options:${label}`); return ['简体中文', 'English']; },
-      backToChat: async () => calls.push('back-to-chat')
+      backToChat: async () => { calls.push('back-to-chat'); return 'closed: 设置'; }
     }
   };
   let responseData = null;
@@ -466,11 +466,12 @@ asyncTest('Gateway dispatches each settings control kind to its exact Trae UI ac
   const gateway = new Gateway();
   const calls = [];
   const values = new Map();
+  let active;
   gateway._ensureConnection = async () => {};
   gateway.driver = {
     settings: {
-      switchTab: async section => calls.push(['section', section]),
-      getContent: async () => ({ items: [
+      switchTab: async section => { active = section; calls.push(['section', section]); return {tab:'settings',section}; },
+      getContent: async () => ({ section:active, items: [
         { label: 'Auto Save', controlType: 'toggle', toggleChecked: values.get('Auto Save') || false },
         { label: '语言', controlType: 'option', currentValue: values.get('语言') || '简体中文' },
         { label: '服务器地址', controlType: 'text', currentValue: values.get('服务器地址') || '' }
@@ -478,7 +479,7 @@ asyncTest('Gateway dispatches each settings control kind to its exact Trae UI ac
       setToggle: async (label, enabled) => { values.set(label, enabled); calls.push(['toggle', label, enabled]); },
       setDropdown: async (label, value) => { values.set(label, value); calls.push(['option', label, value]); },
       typeText: async (label, text) => { values.set(label, text); calls.push(['text', label, text]); },
-      backToChat: async () => calls.push(['back'])
+      backToChat: async () => { calls.push(['back']); return 'closed: 设置'; }
     }
   };
   gateway._json = (req, res, data) => data;
@@ -507,10 +508,10 @@ asyncTest('Gateway reports the actual unchanged setting when a driver write did 
   let restored = false;
   gateway._ensureConnection = async () => {};
   gateway.driver = { settings: {
-    switchTab: async () => {},
-    getContent: async () => ({ items: [{ label: '字号', controlType: 'text', currentValue: '14' }] }),
+    switchTab: async section => ({tab:'settings',section}),
+    getContent: async () => ({ section:'通用', items: [{ label: '字号', controlType: 'text', currentValue: '14' }] }),
     typeText: async () => 'typed: 15',
-    backToChat: async () => { restored = true; }
+    backToChat: async () => { restored = true; return 'closed: 设置'; }
   } };
   let responseStatus;
   gateway._json = (req, res, data, status = 200) => { responseStatus = status; return data; };
@@ -530,8 +531,8 @@ asyncTest('Gateway never writes a mismatched or missing settings control', async
   const gateway = new Gateway();
   gateway._ensureConnection = async () => {};
   gateway.driver = { settings: {
-    switchTab: async () => {},
-    getContent: async () => ({ items: [{ label: '语言', controlType: 'option', currentValue: '简体中文' }] }),
+    switchTab: async section => ({tab:'settings',section}),
+    getContent: async () => ({ section:'通用', items: [{ label: '语言', controlType: 'option', currentValue: '简体中文' }] }),
     setToggle: async () => { throw new Error('must not mutate'); }
   } };
   let responseStatus;

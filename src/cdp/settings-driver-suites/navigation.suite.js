@@ -108,11 +108,14 @@ function settingsDropdownFixture({ labelText = 'Markdown 文件的默认打开�
     querySelector: () => ({ innerText: '通用' })
   };
   const sidebar = { getBoundingClientRect: rect(100, 180), querySelectorAll: () => [activeSection] };
+  const body = { getBoundingClientRect: rect(100,100), querySelectorAll: selector => selector.includes('icb-setting-item-container') ? [row] : [] };
+  row.querySelectorAll = selector => selector.includes('combobox') ? [trigger] : [];
   const document = {
     location: agent ? { pathname: '/test/solo/solo-lite.html' } : undefined,
-    querySelector: selector => agent && selector.includes('icube-settings-content-body') ? document : null,
+    querySelector: selector => agent && selector.includes('icube-settings-content-body') ? body : null,
     querySelectorAll: selector => {
       if (agent && selector === '.icube-settings-sidebar-container') return [sidebar];
+      if (agent && selector.includes('.icube-settings-content-body')) return [body];
       if (selector.includes('icb-setting-item-container')) return [row];
       if (selector === '[role="option"]') return opened ? [...choices, unrelated] : [unrelated];
       if (selector.includes('auto-test-select-option')) return [current, unrelated, ...(opened ? choices : [])];
@@ -268,8 +271,8 @@ function register(r) {
     const toggle = row('语音转录快捷键', 'checkbox', checkbox);
     const threshold = row('工作树磁盘空间占用提醒', 'text', input);
     const display = row('自定义产物存储路径', 'text', readOnly);
-    const body = { querySelectorAll: selector => selector === '.icb-setting-item-container' && ++contentReads > delayedContent
-      ? (activeSection === '通用' ? [toggle, display] : [threshold]) : [] };
+    const body = node({ querySelectorAll: selector => selector.includes('.icb-setting-item-container') && ++contentReads > delayedContent
+      ? (activeSection === '通用' ? [toggle, display] : [threshold]) : [] });
     const document = {
       location: { pathname: '/test/solo/solo-lite.html' },
       get activeElement() { return focused; },
@@ -280,6 +283,7 @@ function register(r) {
       },
       querySelectorAll(selector) {
         if (selector === '.icube-settings-sidebar-container') return settingsOpen ? [sidebar] : [];
+        if (selector.includes('.icube-settings-content-body')) return settingsOpen ? [body] : [];
         if (selector.includes('accountMenuItem')) return menuOpen ? [settings] : [];
         if (selector === '.icb-setting-item-container') throw new Error('Agent settings must read the active settings body');
         return [];
@@ -321,8 +325,18 @@ function register(r) {
     const driver = new SettingsDriver(fixture.client);
     await driver.switchTab('运行环境');
     const content = await driver.getContent();
-    assert.strictEqual(fixture.getContentReads(), 3);
+    assert.ok(fixture.getContentReads() >= 4, 'the selected section must be confirmed and freshly read');
     assert.deepStrictEqual(content.items.map(item => item.label), ['工作树磁盘空间占用提醒']);
+  });
+
+  asyncTest('Agent current-section HTTP reads wait for lazy content without changing section', async () => {
+    const fixture = agentSettingsFixture({ delayedContent: 2 });
+    const driver = new SettingsDriver(fixture.client);
+    await driver.switchTab();
+    const content = await driver.getContent({check() {}});
+    assert.equal(content.section, '通用');
+    assert.deepStrictEqual(content.items.map(item => item.label), ['语音转录快捷键', '自定义产物存储路径']);
+    assert.deepStrictEqual(fixture.events, ['account', '设置']);
   });
 
   asyncTest('Agent dropdown waits for options to render and reads back a delayed selection', async () => {

@@ -5,7 +5,7 @@ const { SETTINGS_SECTIONS } = require('./settings-driver');
 
 class MockSettingsDriver {
   constructor() {
-    this.currentSection = 'general';
+    this.currentSection = '通用';
     this.values = new Map();
   }
 
@@ -15,19 +15,24 @@ class MockSettingsDriver {
   }
 
   async getContent() {
-    const section = this.currentSection || 'general';
+    return this._content(this.currentSection || '通用');
+  }
+
+  _content(section) {
+    const key = JSON.stringify([section, 'Mock setting']);
     return {
+      section,
       sections: SETTINGS_SECTIONS,
       items: [
         {
           label: 'Mock setting',
           desc: `Mock value for ${section}`,
-          currentValue: this.values.has('Mock setting') ? this.values.get('Mock setting') : 'enabled',
+          currentValue: this.values.has(key) ? this.values.get(key) : 'enabled',
           hasToggle: true,
           hasDropdown: false,
           hasTextInput: false,
           controlType: 'toggle',
-          toggleChecked: this.values.get('Mock setting') !== false,
+          toggleChecked: this.values.get(key) !== false,
           visible: true
         }
       ],
@@ -44,30 +49,14 @@ class MockSettingsDriver {
   }
 
   async readAll() {
-    const result = {};
-    for (const section of SETTINGS_SECTIONS) {
-      result[section] = {
-        sections: [],
-        items: [
-          {
-            label: `${section} mock setting`,
-            desc: 'Mock settings data',
-            currentValue: 'enabled',
-            hasToggle: true,
-            hasDropdown: false,
-            hasTextInput: false,
-            controlType: 'toggle',
-            toggleChecked: true,
-            visible: true
-          }
-        ]
-      };
-    }
-    return result;
+    return Object.fromEntries(SETTINGS_SECTIONS.map(section => {
+      const { items } = this._content(section);
+      return [section, { sections: [], items }];
+    }));
   }
 
   async set(label, value) {
-    this.values.set(label, value);
+    this.values.set(JSON.stringify([this.currentSection, label]), value);
     return { success: true, label, value, mode: 'mock' };
   }
 

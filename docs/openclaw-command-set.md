@@ -173,7 +173,16 @@ as high risk is advisory and does not add a new authorization path. The
   `value`, `kind`, and `restoreChat` intent. Omitted kind means `auto`;
   for booleans, auto and toggle represent the same successful operation.
   Omitted `restoreChat` means false. The three MCP setting tools bind their
-  exact control kind and chat-restoration behavior automatically.
+  exact control kind and chat-restoration behavior automatically. Settings
+  operations serialize through one UI turn, confirm the selected native section
+  and unique visible control, and verify the result against the same connection
+  and section. A timed-out read-all is not allowed to navigate after its queue
+  deadline. Duplicate visible labels/options are not writable choices.
+  If `SETTINGS_RESTORE_FAILED` follows a write, inspect its `verified`,
+  `value`, and `restoredChat` fields before deciding: the write can have
+  succeeded even if returning to chat failed. Do not automatically repeat it.
+  `SETTINGS_CONTEXT_CHANGED` means the original section or connection was
+  lost; list/read the exact visible setting again before deciding on a write.
 - For `approve_dialog` or `dismiss_dialog`, bind the intended action, answer,
   exact expected command, risk acknowledgement, audit reason, and any explicit
   `taskId` + `interactionRequestId` together. For tracked work, prefer the

@@ -10,11 +10,12 @@
 
 const { TraeCNAutomationError } = require('./errors');
 const { sleep } = require('../shared/utils');
+const { waitDelay } = require('../shared/operation-deadline');
 const { clickByTextRadix, clickByTextEx, evaluate } = require('./browser-dom');
 const {
   SETTINGS_SECTIONS,
   SOLO_MODE_TABS,
-  dedupeNormalizedSettingItems,
+  dedupeNormalizedSettingItems, guardSettingsClient, settingsContextError,
   dispatchLeftClick,
   _ensureClickHelper,
 } = require('./settings-handlers/common');
@@ -30,7 +31,7 @@ const {
   _goToSettingsTab,
   _clickSidebarItem,
   _listSettingsSidebarSections,
-  _readSettingsContent,
+  _readSettingsContent, _readSettingsScope,
   _readTableContent,
 } = require('./settings-handlers/navigation-content');
 const {
@@ -49,15 +50,19 @@ class SettingsDriver {
         ? options.ensureVisibleWindow
         : async () => {};
     this._agentSettings = false;
+    this._section = null;
     this._currentTab = null; // 'chat' | 'settings' | 'agents' | 'mcp'
   }
 
-  async switchTab(section) {
+  async switchTab(section, options = {}) {
+    const client = guardSettingsClient(this.client, options);
+    this._section = null;
+    client.assertCurrent();
     await this._ensureVisibleWindow();
-    await _ensureClickHelper(this.client);
+    await _ensureClickHelper(client);
 
     const settingsOpen = await evaluate(
-      this.client,
+      client,
       `() => {
         if (document.location?.pathname.endsWith('/solo/solo-lite.html')) return 'agent';
         const soloTab = document.querySelector('.icube-solo-mode-tab-item.active');
@@ -83,13 +88,13 @@ class SettingsDriver {
 
     this._agentSettings = settingsOpen === 'agent';
     if (this._agentSettings) {
-      const state = await _agentSettingsUi(this.client);
+      const state = await _agentSettingsUi(client);
       if (!state.open) {
-        await _goToAgentSettings(this.client);
+        await _goToAgentSettings(client);
       } else if (
         !state.active &&
         !(await _waitForAgentSettingsUi(
-          () => _agentSettingsUi(this.client),
+          () => _agentSettingsUi(client),
           (value) => Boolean(value.active)
         ))
       ) {
@@ -98,119 +103,135 @@ class SettingsDriver {
         ]);
       }
     } else if (!settingsOpen) {
-      await _goToSettingsTab(this.client);
-      await sleep(1500);
+      await _goToSettingsTab(client);
+      await waitDelay(1500, client.signal);
     }
 
     this._currentTab = 'settings';
 
     if (section) {
       const clickResult = this._agentSettings
-        ? await _clickAgentSettingsSection(this.client, section)
-        : await _clickSidebarItem(this.client, section);
+        ? await _clickAgentSettingsSection(client, section)
+        : await _clickSidebarItem(client, section);
       if (!String(clickResult).startsWith('clicked:')) {
         throw TraeCNAutomationError.settingsSectionNotActivated(section, clickResult);
       }
-      if (!this._agentSettings) await sleep(1200);
+      if (!this._agentSettings) await waitDelay(1200, client.signal);
+      client.assertCurrent();
+      this._section = section;
     }
 
     return { tab: 'settings', section: section || null };
   }
 
-  async listSections() {
-    await this.switchTab();
-    return this._settingsSections();
+  async listSections(options = {}) {
+    await this.switchTab(null, options);
+    return this._settingsSections(guardSettingsClient(this.client, options));
   }
 
-  async _settingsSections() {
+  async _settingsSections(client = this.client) {
     if (this._agentSettings) {
-      const state = await _agentSettingsUi(this.client);
+      const state = await _agentSettingsUi(client);
       if (!state.active) throw TraeCNAutomationError.settingsContentUnavailable('Agent sidebar');
       return state.sections;
     }
-    const discovered = await _listSettingsSidebarSections(this.client);
+    const discovered = await _listSettingsSidebarSections(client);
+    client.assertCurrent?.();
     return discovered.length > 0 ? discovered : SETTINGS_SECTIONS.slice();
   }
 
-  async listOptions(label) {
-    await this._ensureVisibleWindow();
-    return _listDropdownOptions(this.client, label, this._agentSettings);
+  async _activeSection(client, options) {
+    if (this._section) return this._section;
+    // HTTP read/write operations must bind even the legacy current-section
+    // request to the visibly selected native surface.
+    if (options?.check) {
+      const end = performance.now() + (this._agentSettings ? 3000 : 8000);
+      let observedSection = null;
+      do {
+        const state = await _readSettingsScope(client, this._agentSettings);
+        if (observedSection && state?.section && observedSection !== state.section) {
+          throw settingsContextError();
+        }
+        observedSection ||= state?.section || null;
+        if (observedSection && state?.section === observedSection && state.ready) {
+          this._section = observedSection;
+          return this._section;
+        }
+        if (performance.now() >= end) break;
+        await waitDelay(Math.min(125, end - performance.now()), client.signal);
+      } while (performance.now() <= end);
+      throw settingsContextError();
+    }
+    return this._section;
   }
 
-  async getContent() {
-    if (!this._agentSettings) await sleep(2000);
-    const data = await _readSettingsContent(this.client, undefined, this._agentSettings);
+  async listOptions(label, options = {}) {
+    const client = guardSettingsClient(this.client, options);
+    await this._ensureVisibleWindow();
+    const section = await this._activeSection(client, options);
+    return _listDropdownOptions(client, label, this._agentSettings, section);
+  }
+
+  async getContent(options = {}) {
+    const client = guardSettingsClient(this.client, options);
+    if (!this._agentSettings) await waitDelay(2000, client.signal);
+    const section = await this._activeSection(client, options);
+    const data = await _readSettingsContent(client, undefined, this._agentSettings, section);
+    client.assertCurrent();
     return {
+      ...(section ? { section } : {}),
       sections: data.sections || [],
       items: dedupeNormalizedSettingItems(data.items),
       raw: data,
     };
   }
 
-  async readAll() {
-    const result = {};
+  async readAll(options = {}) {
+    const client = guardSettingsClient(this.client, options);
+    const result = Object.create(null);
     const sectionPerSectionWaitMs = 1200;
     const sectionPostClickSleepMs = 250;
     const overallHardLimitMs = 30000;
-    const startedAt = Date.now();
+    const startedAt = performance.now();
 
-    await this.switchTab();
-    const sections = await this._settingsSections();
-
-    const seenSection = new Set();
-    const orderedSections = [];
-    for (const s of sections) {
-      const key = String(s || '').trim();
-      if (!key || seenSection.has(key)) continue;
-      seenSection.add(key);
-      orderedSections.push(key);
-    }
+    await this.switchTab(null, options);
+    const sections = await this._settingsSections(client);
+    const orderedSections = [...new Set(sections.map(section => String(section || '').trim()).filter(Boolean))];
 
     for (const section of orderedSections) {
-      if (Date.now() - startedAt >= overallHardLimitMs) {
-        result[section] = {
-          sections: [],
-          items: [],
-          skipped: true,
-          reason: 'overall_timeout',
-        };
+      client.assertCurrent();
+      if (performance.now() - startedAt >= overallHardLimitMs) {
+        result[section] = { sections: [], items: [], skipped: true, reason: 'overall_timeout' };
         continue;
       }
 
       let clickResult;
+      this._section = null;
       try {
         clickResult = this._agentSettings
-          ? await _clickAgentSettingsSection(this.client, section)
-          : await _clickSidebarItem(this.client, section, sectionPerSectionWaitMs);
+          ? await _clickAgentSettingsSection(client, section)
+          : await _clickSidebarItem(client, section, sectionPerSectionWaitMs);
       } catch (e) {
+        client.assertCurrent();
         clickResult = 'error: ' + e.message;
       }
 
       if (!String(clickResult).startsWith('clicked:')) {
-        result[section] = {
-          sections: [],
-          items: [],
-          skipped: true,
-          reason: 'section_not_found',
-        };
+        result[section] = { sections: [], items: [], skipped: true, reason: 'section_not_found' };
         continue;
       }
-
-      if (!this._agentSettings) await sleep(sectionPostClickSleepMs);
-
-      let data;
+      this._section = section;
+      if (!this._agentSettings) await waitDelay(sectionPostClickSleepMs, client.signal);
       try {
-        data = await _readSettingsContent(this.client, sectionPerSectionWaitMs, this._agentSettings);
-      } catch (e) {
-        data = { sections: [], items: [], error: e.message };
+        const data = await _readSettingsContent(client, sectionPerSectionWaitMs, this._agentSettings, section);
+        client.assertCurrent();
+        result[section] = { sections: data.sections || [], items: dedupeNormalizedSettingItems(data.items) };
+      } catch {
+        client.assertCurrent();
+        result[section] = { sections: [], items: [], skipped: true, reason: 'content_unavailable' };
       }
-
-      result[section] = {
-        sections: data.sections || [],
-        items: dedupeNormalizedSettingItems(data.items),
-      };
     }
-
+    client.assertCurrent();
     return result;
   }
 
@@ -220,22 +241,27 @@ class SettingsDriver {
       : this.setDropdown(label, value);
   }
 
-  async setDropdown(label, value) {
+  async setDropdown(label, value, options = {}) {
+    const client = guardSettingsClient(this.client, options);
     await this._ensureVisibleWindow();
-    return _setDropdown(this.client, label, value, this._agentSettings);
+    return _setDropdown(client, label, value, this._agentSettings, await this._activeSection(client, options));
   }
 
-  async setToggle(label, checked) {
+  async setToggle(label, checked, options = {}) {
+    const client = guardSettingsClient(this.client, options);
     await this._ensureVisibleWindow();
-    if (this._agentSettings) return _setAgentToggle(this.client, label, checked);
-    return _setToggle(this.client, label, checked);
+    const section = await this._activeSection(client, options);
+    if (this._agentSettings) return _setAgentToggle(client, label, checked, section);
+    return _setToggle(client, label, checked, section);
   }
 
-  async typeText(label, text) {
+  async typeText(label, text, options = {}) {
+    const client = guardSettingsClient(this.client, options);
     await this._ensureVisibleWindow();
-    if (this._agentSettings) return _typeIntoAgentInput(this.client, label, text);
-    await _ensureClickHelper(this.client);
-    return _typeIntoInput(this.client, label, text);
+    const section = await this._activeSection(client, options);
+    if (this._agentSettings) return _typeIntoAgentInput(client, label, text, section);
+    await _ensureClickHelper(client);
+    return _typeIntoInput(client, label, text, section);
   }
 
   async click(text) {
@@ -295,9 +321,11 @@ class SettingsDriver {
     }
   }
 
-  async backToChat() {
+  async backToChat(options = {}) {
+    const client = guardSettingsClient(this.client, options);
+    this._section = null;
     const closePoint = await evaluate(
-      this.client,
+      client,
       `() => {
       if (document.location?.pathname.endsWith('/solo/solo-lite.html')) return 'agent';
       function visible(el) {
@@ -321,11 +349,11 @@ class SettingsDriver {
     }`
     );
     if (closePoint === 'agent') {
-      const before = await _agentSettingsUi(this.client);
-      if (!before.open) return 'not found';
-      if (!(await _agentSettingsUi(this.client, 'back'))) return 'not found';
+      const before = await _agentSettingsUi(client);
+      if (!before.open) return options.check ? 'already in chat' : 'not found';
+      if (!(await _agentSettingsUi(client, 'back'))) return 'not found';
       const after = await _waitForAgentSettingsUi(
-        () => _agentSettingsUi(this.client),
+        () => _agentSettingsUi(client),
         (state) => !state.open
       );
       if (!after) return 'settings still visible';
@@ -333,30 +361,33 @@ class SettingsDriver {
       return 'clicked: 返回应用';
     }
     if (closePoint) {
-      await dispatchLeftClick(this.client, closePoint.x, closePoint.y);
-      await sleep(800);
-      if (!(await this._settingsSurfaceHidden())) return 'settings still visible';
+      await dispatchLeftClick(client, closePoint.x, closePoint.y);
+      await waitDelay(800, client.signal);
+      if (!(await this._settingsSurfaceHidden(client))) return 'settings still visible';
       this._currentTab = 'chat';
       return 'closed: 设置';
     }
-    const result = await clickByTextEx(this.client, ['.icube-solo-mode-tab-item'], '编辑器', {
+    const result = await clickByTextEx(client, ['.icube-solo-mode-tab-item'], '编辑器', {
       strategies: ['text'],
       exact: true,
       click: 'radix',
     });
-    await sleep(800);
+    await waitDelay(800, client.signal);
     if (result.ok) {
-      if (!(await this._settingsSurfaceHidden())) return 'settings still visible';
+      if (!(await this._settingsSurfaceHidden(client))) return 'settings still visible';
       this._currentTab = 'chat';
       return 'clicked: 编辑器';
     }
-    if (result.reason === 'not_found') return 'not found';
+    if (result.reason === 'not_found') {
+      if (options.check && await this._settingsSurfaceHidden(client)) return 'already in chat';
+      return 'not found';
+    }
     return result.reason || 'unknown';
   }
 
-  async _settingsSurfaceHidden() {
+  async _settingsSurfaceHidden(client = this.client) {
     return evaluate(
-      this.client,
+      client,
       `() => {
       const roots = [
         document.querySelector('.icube-solo-mode-tab-item.active[data-tab-key="solo_settings"]'),
@@ -380,5 +411,5 @@ module.exports = {
   SOLO_MODE_TABS,
   _clickSidebarItem,
   _listSettingsSidebarSections,
-  _readSettingsContent,
+  _readSettingsContent, _readSettingsScope,
 };

@@ -294,30 +294,40 @@ class Gateway {
     this._uiTurnWaiters?.clear();
   }
 
-  async _withUiActionLock(action) {
+  async _withUiActionLock(action, { signal } = {}) {
+    signal?.throwIfAborted();
     if (this._shutdownInProgress) throw TraeCNAutomationError.cdpDisconnected('Gateway is shutting down');
     const previous = this.uiActionChain || Promise.resolve();
     let release;
-    this.uiActionChain = new Promise((resolve) => { release = resolve; });
+    const done = new Promise((resolve) => { release = resolve; });
+    // A cancelled queued turn must not release its successor ahead of the active owner.
+    this.uiActionChain = Promise.resolve(previous).then(() => done, () => done);
     if (!this._uiTurnWaiters) this._uiTurnWaiters = new Set();
     let cancelWait;
+    let abortWait;
     let entered = false;
     try {
       await new Promise((resolve, reject) => {
         cancelWait = reject;
         this._uiTurnWaiters.add(cancelWait);
+        abortWait = () => reject(signal.reason);
+        signal?.addEventListener('abort', abortWait, { once: true });
+        if (signal?.aborted) abortWait();
         // Only the waiting turn is cancelled. An already-running operation
         // retains the lock until it settles and checks shutdown at its own
         // asynchronous boundaries.
         Promise.resolve(previous).then(resolve, resolve);
       });
       this._uiTurnWaiters.delete(cancelWait);
+      signal?.removeEventListener('abort', abortWait);
+      signal?.throwIfAborted();
       if (this._shutdownInProgress) throw TraeCNAutomationError.cdpDisconnected('Gateway is shutting down');
       entered = true;
       this.uiActionInFlight = (this.uiActionInFlight || 0) + 1;
       return await action();
     } finally {
       this._uiTurnWaiters.delete(cancelWait);
+      if (abortWait) signal?.removeEventListener('abort', abortWait);
       if (entered) this.uiActionInFlight = Math.max(0, this.uiActionInFlight - 1);
       release();
     }

@@ -306,7 +306,7 @@ function settingsDropdownFixture({ labelText = 'Markdown 文件的默认打开�
 }
 
 function settingsToggleFixture({ checked = true, applyClick = true } = {}) {
-  const input = { checked, dispatchEvent: event => { if (event.type === 'click' && applyClick) input.checked = !input.checked; } };
+  const input = { checked, getBoundingClientRect:()=>({width:20,height:20}), dispatchEvent: event => { if (event.type === 'click' && applyClick) input.checked = !input.checked; } };
   const label = { textContent: '语音转录快捷键', innerText: '语音转录快捷键',
     getBoundingClientRect: () => ({ width: 100, height: 32 }), querySelector: () => null, click: () => {},
     closest: () => row };
@@ -345,9 +345,15 @@ function register(r) {
     const initial = [
       { result: { value: { status: 'already_visible' } } },
       { result: { value: 'installed' } },
-      { result: { value: { ok: true, matchedText: '模型' } } }
+      { result: { value: { ok: true, matchedText: '模型', before: {section:'通用', token:'old', ready:true} } } }
     ];
-    const tableClient = vmSettingsClient(modelTableDom());
+    const body = modelTableDom();
+    body.getBoundingClientRect = () => ({width:400,height:400});
+    const original = body.querySelectorAll;
+    body.querySelectorAll = selector => selector.includes('table tbody tr') ? original('.icube-settings-container table tbody tr') : original(selector);
+    const active = {getBoundingClientRect:()=>({width:100,height:24}),classList:{contains:x=>x==='active'},querySelector:()=>({textContent:'模型'})};
+    const sidebar = {getBoundingClientRect:()=>({width:100,height:200}),querySelectorAll:()=>[active]};
+    const tableClient = vmSettingsClient({querySelectorAll: selector => selector === '.icube-settings-sidebar-container' ? [sidebar] : selector.includes('.icube-settings-content-body') ? [body] : []});
     const client = {
       send: (method, params) => initial.length ? Promise.resolve(initial.shift()) : tableClient.send(method, params)
     };
@@ -364,9 +370,9 @@ function register(r) {
       // clickByTextEx auto-installs the radix helper.
       { result: { value: 'installed' } },
       // clickByTextEx match evaluation: returns the structured ok shape.
-      { result: { value: { ok: true, matchedText: '通用', matchedSelector: '.settings-sidebar-menu-item' } } },
+      { result: { value: { ok: true, matchedText: '通用', matchedSelector: '.settings-sidebar-menu-item', before: {section:'Other',token:'old',ready:true} } } },
       // _waitForContent poll: returns a JSON-stringified items array.
-      { result: { value: JSON.stringify([{ label: 'A', desc: 'd' }]) } }
+      { result: { value: JSON.stringify({section:'通用',token:'new',ready:true}) } }
     ]);
     const start = Date.now();
     const value = await _clickSidebarItem(client, '通用', 5000);
@@ -394,9 +400,9 @@ function register(r) {
       { result: { value: 'opened' } },
       // clickByTextEx installs its click helper, then finds the now-visible item.
       { result: { value: 'installed' } },
-      { result: { value: { ok: true, matchedText: 'MCP', matchedSelector: '.settings-sidebar-menu-item' } } },
+      { result: { value: { ok: true, matchedText: 'MCP', matchedSelector: '.settings-sidebar-menu-item', before: {section:'Other',token:'old',ready:true} } } },
       // Content is available after the section click.
-      { result: { value: JSON.stringify([{ label: 'MCP Server' }]) } }
+      { result: { value: JSON.stringify({section:'MCP',token:'new',ready:true}) } }
     ]);
 
     const value = await _clickSidebarItem(client, 'MCP', 500);
@@ -412,8 +418,8 @@ function register(r) {
     };
     const remaining = [
       { result: { value: 'installed' } },
-      { result: { value: { ok: true, matchedText: 'MCP', matchedSelector: '.settings-sidebar-menu-item' } } },
-      { result: { value: JSON.stringify([{ label: 'MCP Server' }]) } }
+      { result: { value: { ok: true, matchedText: 'MCP', matchedSelector: '.settings-sidebar-menu-item', before: {section:'Other',token:'old',ready:true} } } },
+      { result: { value: JSON.stringify({section:'MCP',token:'new',ready:true}) } }
     ];
     let firstEvaluation = true;
     const client = {
@@ -439,8 +445,8 @@ function register(r) {
     const evaluations = [
       { result: { value: { status: 'toggle', x: 30, y: 40 } } },
       { result: { value: 'installed' } },
-      { result: { value: { ok: true, matchedText: 'MCP', matchedSelector: '.settings-sidebar-menu-item' } } },
-      { result: { value: JSON.stringify([{ label: 'MCP Server' }]) } }
+      { result: { value: { ok: true, matchedText: 'MCP', matchedSelector: '.settings-sidebar-menu-item', before: {section:'Other',token:'old',ready:true} } } },
+      { result: { value: JSON.stringify({section:'MCP',token:'new',ready:true}) } }
     ];
     const inputEvents = [];
     const client = {
@@ -483,7 +489,7 @@ function register(r) {
     const row = {
       getBoundingClientRect: () => ({ x: 10, y: 20, width: 300, height: 40 }),
       querySelector: selector => selector === '.icb-setting-item-label' ? { innerText: '测试文本输入' }
-        : selector.includes('input[type="text"]') ? { value: 'fixture value 42' } : null
+        : selector.includes('input[type="text"]') ? { value: 'fixture value 42',getBoundingClientRect:()=>({width:100,height:20}) } : null
     };
     const out = await _readSettingsContent(vmSettingsClient({
       querySelectorAll: selector => selector === '.icb-setting-item-container' ? [row] : []
