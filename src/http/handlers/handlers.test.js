@@ -384,6 +384,7 @@ asyncTest('handleCleanupForeignQueue dry-run lists queue-probe Solo chats withou
   const ctx = {
     client: { isConnected: true },
     _ensureConnection: async () => {},
+    _withUiActionLock: require('../gateway').Gateway.prototype._withUiActionLock,
     _json: (req, res, body, status) => { res.status = status; res.body = body; return res; },
     driver: {
       listSoloChats: async () => ({
@@ -416,6 +417,7 @@ asyncTest('handleCleanupForeignQueue execute deletes matched queue-probe chats',
   const ctx = {
     client: { isConnected: true },
     _ensureConnection: async () => {},
+    _withUiActionLock: require('../gateway').Gateway.prototype._withUiActionLock,
     _json: (req, res, body, status) => { res.status = status; res.body = body; return res; },
     driver: {
       listSoloChats: async () => ({
@@ -445,6 +447,7 @@ asyncTest('handleCleanupForeignQueue execute returns 501 when deletion is unsupp
   const ctx = {
     client: { isConnected: true },
     _ensureConnection: async () => {},
+    _withUiActionLock: require('../gateway').Gateway.prototype._withUiActionLock,
     _json: (req, res, body, status) => { res.status = status; res.body = body; return res; },
     driver: {
       listSoloChats: async () => ({

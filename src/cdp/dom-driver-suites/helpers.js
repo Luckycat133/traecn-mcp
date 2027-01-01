@@ -258,13 +258,17 @@ function interruptedResponseFixture({
 }
 
 
-function nativeSoloSidebarFixture() {
+function nativeSoloSidebarFixture({selectionUpdates=true} = {}) {
   const actions = [];
   const sidebar = {
     className: 'soloaisidebar', offsetParent: {}, clientHeight: 200, scrollHeight: 200, scrollTop: 0,
     parentElement: null,
     getBoundingClientRect: () => ({ x: 0, y: 0, width: 250, height: 200, right: 250 }),
     querySelectorAll: () => rows
+  };
+  const select = sessionId => {
+    actions.push(['select',sessionId]);
+    if(selectionUpdates)for(const row of rows)row.className=`index-module__task-item___zOpfg ${row.sessionId===sessionId?'index-module__selected___VDArP':''}`;
   };
   const makeRow = (sessionId, active = false) => ({
     sessionId, className: `index-module__task-item___zOpfg ${active ? 'index-module__selected___VDArP' : ''}`,
@@ -277,8 +281,8 @@ function nativeSoloSidebarFixture() {
         click: () => actions.push(['menu', sessionId]) } : null,
     getBoundingClientRect: () => ({ x: 0, y: 80, left: 0, top: 80, width: 250, height: 40 }),
     scrollIntoView() {},
-    dispatchEvent: () => actions.push(['select', sessionId]),
-    click: () => actions.push(['select', sessionId])
+    dispatchEvent: () => select(sessionId),
+    click: () => select(sessionId)
   });
   const rows = [makeRow('6ac05d3c1407a4b5492e7496', true), makeRow('6ac05c911407a4b5492e7476')];
   const page = { clientHeight: 800, scrollHeight: 800, offsetParent: {}, querySelectorAll: () => [] };
@@ -313,7 +317,7 @@ function soloSidebarRafFixture({ scrollable = true, raf = 'never', native = true
   const rows = ['6ac05c911407a4b5492e7476', '6ac05d3c1407a4b5492e7496'].map((sessionId, index) => {
     const title = sameTitle ? 'Same title' : `Legacy title ${index}`;
     return {
-      sessionId, className: `index-module__task-item___zOpfg ${bothActive || index === activeIndex ? 'index-module__selected___VDArP' : ''}`,
+      sessionId, get className() {return `index-module__task-item___zOpfg ${bothActive || index===activeIndex?'index-module__selected___VDArP':''}`;},
       innerText: `${title} 进行中 09:41`, textContent: `${title} 进行中 09:41`,
       offsetParent: sidebar, parentElement: sidebar, clientHeight: 0, scrollHeight: 0,
       getAttribute: name => name === 'data-session-id' ? (native ? sessionId : null) : null,
@@ -321,7 +325,7 @@ function soloSidebarRafFixture({ scrollable = true, raf = 'never', native = true
       querySelector: selector => selector.includes('title') ? { innerText: title, textContent: title } : null,
       getBoundingClientRect: () => ({ x: 0, y: 80, left: 0, top: 80, width: 250, height: 40 }),
       scrollIntoView() {},
-      dispatchEvent: () => events.clicks.push(sessionId), click: () => events.clicks.push(sessionId)
+      dispatchEvent: () => {events.clicks.push(sessionId);activeIndex=index;}, click: () => {events.clicks.push(sessionId);activeIndex=index;}
     };
   });
   const page = { clientHeight: 800, scrollHeight: 800, offsetParent: {}, querySelectorAll: () => [] };
@@ -415,7 +419,8 @@ function createDeleteHappyPathDriver() {
       if (expression.includes('var candidate =')) {
         assert.strictEqual(payload.awaitPromise, true);
         assert.ok(expression.includes('"Wait for Trae Queue 进行中 14:07"'));
-        assert.ok(expression.indexOf('candidate.title') < expression.indexOf('candidate.index'));
+        assert.ok(expression.includes('candidate.title'));
+        assert.ok(!expression.includes('candidate.index'), 'a deletion lookup must never substitute a stale row index for its supplied title');
         assert.ok(expression.includes('findScrollHost'));
         assert.ok(expression.includes('scrollTop'));
         return {

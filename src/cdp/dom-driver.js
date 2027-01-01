@@ -247,9 +247,10 @@ class DomDriver {
     return messagingModule.typeMessage(this, text);
   }
 
-  async sendMessage(text) {
+  async sendMessage(text, options) {
+    options?.check?.();
     await this._ensureVisibleWindow();
-    return messagingModule.sendMessage(this, text);
+    return messagingModule.sendMessage(this, text, options);
   }
 
   async stopGeneration(expectedSessionId) {

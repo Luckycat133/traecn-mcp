@@ -95,9 +95,16 @@ function captureUiOwner(ctx) {
   const view = wrapDriver(driver);
   const call = async (method, ...args) => {
     check();
-    const result = await view[method](...args);
-    check();
-    return result;
+    try {
+      const result = await view[method](...args);
+      check();
+      return result;
+    } catch (error) {
+      // A rejected response from a retired connection is not evidence about
+      // the current native surface either (including its review gate).
+      check();
+      throw error;
+    }
   };
   return { driver, client, view, check, call, wrapDriver,
     dispose() { for(const [transport,event,listener] of subscriptions.splice(0)) {

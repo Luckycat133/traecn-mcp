@@ -56,7 +56,7 @@ class TaskOrchestrator {
     this.taskStoreUnavailable = taskStoreUnavailable;
   }
 
-  createQueuedTask(body = {}, queueStatus = {}, { deferPersistence = false, batchOwner = null, legacySessionSubmission = false, legacyDirect = false, initialModelProbe = null } = {}) {
+  createQueuedTask(body = {}, queueStatus = {}, { deferPersistence = false, batchOwner = null, legacySessionSubmission = false, legacyDirect = false, legacySoloSubmission = false, initialModelProbe = null } = {}) {
     if (this.isGenericQueueProbeTask(body && body.task)) {
       throw TraeCNAutomationError.invalidInput(
         'task',
@@ -129,6 +129,10 @@ class TaskOrchestrator {
         typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : null,
       ...(legacySessionSubmission && body.sessionId ? {legacySessionSubmission:true} : {}),
       ...(legacyDirect ? {legacyDirect:true} : {}),
+      // A synchronous Solo send is admitted directly into its conservative
+      // native-dispatch checkpoint. There is no recoverable queued window
+      // in which another worker can send it before the originating request.
+      ...(legacySoloSubmission ? {legacySoloSubmission:true,submissionPending:true} : {}),
       idempotencyKey:
         typeof body.idempotencyKey === 'string' && body.idempotencyKey.trim()
           ? body.idempotencyKey.trim()
@@ -149,7 +153,7 @@ class TaskOrchestrator {
         body.desiredMode === 'solo' || body.desiredMode === 'ide' ? body.desiredMode : null,
       newConversation: body.newConversation !== false,
       ...(batchOwner ? { batchOwner: { ...batchOwner } } : {}),
-      status: 'queued',
+      status: legacySoloSubmission ? 'executing' : 'queued',
       createdAt: now,
       deadline,
       maxDeadline,
@@ -164,7 +168,7 @@ class TaskOrchestrator {
       notifyUrl: typeof body.notifyUrl === 'string' ? body.notifyUrl : null,
       submittedToTrae: false,
       submittedAt: null,
-      queueState: queueStatus.running ? 'running' : 'queued',
+      queueState: legacySoloSubmission || queueStatus.running ? 'running' : 'queued',
       queuePosition: queueStatus.queuePosition || queueStatus.position || null,
       currentModel: queueStatus.currentModel || null,
       queueEstimatedWait: queueStatus.queueEstimatedWait || null,

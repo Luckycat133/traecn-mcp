@@ -390,12 +390,14 @@ function startAutoCheckIn(ctx) {
   ctx._setInterval(tick, 60 * 60 * 1000);
 }
 
-async function assertProjectWorkspace(ctx, projectPath) {
+async function assertProjectWorkspace(ctx, projectPath, {driver=ctx.driver,check}={}) {
   const requestedPath = typeof projectPath === 'string' ? projectPath.trim() : '';
   if (!requestedPath || ctx.mockBridge) return null;
-  if (!ctx.driver || typeof ctx.driver.getWorkspaceContext !== 'function') return null;
+  if (!driver || typeof driver.getWorkspaceContext !== 'function') return null;
 
-  const workspace = await ctx.driver.getWorkspaceContext();
+  check?.();
+  const workspace = await driver.getWorkspaceContext();
+  check?.();
   const canonicalPath = (value) => {
     const resolved = path.resolve(value);
     try {

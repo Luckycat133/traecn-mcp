@@ -114,6 +114,31 @@ asyncTest('an enabled native send button accepts one trusted click at its own co
   assert.strictEqual(fixture.events.filter(event => event.key === 'Enter').length, 0);
 });
 
+asyncTest('a cancelled owned submission cannot dispatch after verified composer typing', async () => {
+  for(const trigger of ['button','keyboard']) {
+    const fixture=submissionFixture({trigger,rendered:true,trustedOnly:true});
+    const cancelled=Object.assign(new Error('offline cancellation'),{code:'TASK_CANCELLED'});
+    await assert.rejects(()=>sendMessage(fixture.driver,fixture.expected,{check:()=>{
+      if(fixture.events.some(event=>event.method==='Input.insertText'))throw cancelled;
+    }}),error=>error===cancelled);
+    assert.strictEqual(fixture.sends(),0);
+    assert.strictEqual(fixture.events.filter(event=>event.key==='Enter' || event.type==='mousePressed').length,0);
+  }
+});
+
+asyncTest('a previously selected native target changing during typing prevents the actual send', async () => {
+  const fixture=submissionFixture({trigger:'button',rendered:true,trustedOnly:true});
+  let reads=0;
+  fixture.driver.getActiveSoloChat=async()=>({active:{sessionId:++reads===1?'original-native':'different-native'}});
+  await assert.rejects(()=>sendMessage(fixture.driver,fixture.expected,{expectedSessionId:'original-native'}),error=>{
+    assert.strictEqual(error.code,'SEND_FAILED');
+    assert.strictEqual(error.details.submissionDispatched,undefined);
+    return true;
+  });
+  assert.strictEqual(reads,2);assert.strictEqual(fixture.sends(),0);
+  assert.strictEqual(fixture.events.filter(event=>event.key==='Enter' || event.type==='mousePressed').length,0);
+});
+
 asyncTest('native and aria-disabled send buttons do not dispatch or fall back to Enter', async () => {
   for (const disability of [{ nativeDisabled: true }, { ariaDisabled: true }]) {
     const fixture = submissionFixture({ trigger: 'button', ...disability });

@@ -8,6 +8,7 @@ const { isGenericQueueProbeTask } = require('../shared/utils');
 const { safeErrorMessage } = require('./error-mapping');
 const { reconcilePendingInteraction } = require('./interaction-checkpoint');
 const { batchExecutionBlocked } = require('./batch-state');
+const { captureUiOwner, uiError } = require('./ui-turn-ownership');
 const { isInactiveBackgroundTask, hardQueueDeadlineExpired, hasStableSubmissionBinding, hasUncertainSubmission } = require('./task-lifecycle-guards');
 
 const DEFAULT_BACKGROUND_POLL_INTERVAL_MS = 15000;
@@ -18,82 +19,109 @@ async function collectSubmittedBackgroundTask(ctx, taskId, task) {
     if (isInactiveBackgroundTask(ctx, task)) return task.result;
     await ctx._ensureConnection();
     if (isInactiveBackgroundTask(ctx, task)) return task.result;
-    const expectedSessionId = task.soloChat?.sessionId;
-    const mounted =
-      ctx.traeTarget?.workspaceKind === 'agent' &&
-      expectedSessionId &&
-      typeof ctx.driver?.getActiveSoloChat === 'function'
-        ? (await ctx.driver.getActiveSoloChat())?.active
-        : null;
-    if (isInactiveBackgroundTask(ctx, task)) return task.result;
-    if (mounted?.sessionId !== expectedSessionId || !expectedSessionId) {
-      await ctx._switchToTaskSoloChat(task, 'collect_result');
-    }
-    if (isInactiveBackgroundTask(ctx, task)) return task.result;
-    if (ctx.driver && typeof ctx.driver.getActiveSoloChat === 'function') {
-      const activeSnapshot = await ctx.driver.getActiveSoloChat();
+    const owner=captureUiOwner(ctx);
+    try {
+      const expectedSessionId = task.soloChat?.sessionId;
+      const mounted =
+        ctx.traeTarget?.workspaceKind === 'agent' &&
+        expectedSessionId &&
+        typeof owner.view?.getActiveSoloChat === 'function'
+          ? (await owner.call('getActiveSoloChat'))?.active
+          : null;
       if (isInactiveBackgroundTask(ctx, task)) return task.result;
-      const activeChat = activeSnapshot?.active || null;
-      if (activeChat?.status === 'running') {
-        task.queueState = 'running';
-        task.queueMessage =
-          activeChat.title || activeChat.text || 'submitted Solo chat is still running';
-        ctx.taskHistoryStore.recordStep(taskId, 'submitted_solo_chat_still_running', {
+      if (mounted?.sessionId !== expectedSessionId || !expectedSessionId) {
+        await ctx._switchToTaskSoloChat(task, 'collect_result',{driver:owner.view,check:owner.check});
+        owner.check();
+      }
+      if (isInactiveBackgroundTask(ctx, task)) return task.result;
+      if (typeof owner.view.getActiveSoloChat === 'function') {
+        const activeSnapshot = await owner.call('getActiveSoloChat');
+        if (isInactiveBackgroundTask(ctx, task)) return task.result;
+        const activeChat = activeSnapshot?.active || null;
+        if (expectedSessionId && activeChat?.sessionId !== expectedSessionId) {
+          throw uiError('NATIVE_CONVERSATION_UNCONFIRMED',"The submitted task's native Solo conversation is not active. Retry collection of the original task.");
+        }
+        if (activeChat?.status === 'running') {
+          task.queueState = 'running';
+          task.queueMessage =
+            activeChat.title || activeChat.text || 'submitted Solo chat is still running';
+          ctx.taskHistoryStore.recordStep(taskId, 'submitted_solo_chat_still_running', {
+            success: true,
+            details: { active: activeChat },
+          });
+          ctx._syncTaskHistoryMirror(task);
+          ctx._persistActiveQueue();
+          if (ctx.wsHandler) {
+            ctx.wsHandler.notifyTaskStatusChange(taskId, task);
+          }
+          return { text: '', stable: false, elapsedMs: 0, running: true };
+        }
+      }
+      const queueStatus = await owner.call('checkQueueStatus');
+      if (isInactiveBackgroundTask(ctx, task)) return task.result;
+      ctx._updateQueuedTaskSnapshot(task, queueStatus);
+      ctx._syncTaskHistoryMirror(task);
+      ctx._persistActiveQueue();
+
+      if (queueStatus.running === true || queueStatus.queued === true) {
+        ctx.taskHistoryStore.recordStep(taskId, 'submitted_task_still_active', {
           success: true,
-          details: { active: activeChat },
+          details: ctx._queueDetailsFromStatus(queueStatus, task.currentModel),
         });
-        ctx._syncTaskHistoryMirror(task);
-        ctx._persistActiveQueue();
         if (ctx.wsHandler) {
           ctx.wsHandler.notifyTaskStatusChange(taskId, task);
         }
-        return { text: '', stable: false, elapsedMs: 0, running: true };
+        return {
+          text: '',
+          stable: false,
+          elapsedMs: 0,
+          queued: queueStatus.queued === true,
+          running: queueStatus.running === true,
+        };
       }
-    }
-    const queueStatus = await ctx.driver.checkQueueStatus();
-    if (isInactiveBackgroundTask(ctx, task)) return task.result;
-    ctx._updateQueuedTaskSnapshot(task, queueStatus);
-    ctx._syncTaskHistoryMirror(task);
-    ctx._persistActiveQueue();
 
-    if (queueStatus.running === true || queueStatus.queued === true) {
-      ctx.taskHistoryStore.recordStep(taskId, 'submitted_task_still_active', {
-        success: true,
-        details: ctx._queueDetailsFromStatus(queueStatus, task.currentModel),
-      });
-      if (ctx.wsHandler) {
-        ctx.wsHandler.notifyTaskStatusChange(taskId, task);
+      let result;
+      try {
+        result = await owner.view.collectResponse({
+          expectedTask: task.task,
+          expectedSessionId: task.soloChat?.sessionId,
+          shouldStop: () => !owner.isCurrent() || collectShouldStop(ctx, task),
+        });
+      } catch (error) {
+        owner.check();
+        if (isInactiveBackgroundTask(ctx,task)) return task.result;
+        // A review gate can be attributed only while this collector still
+        // owns the same mounted native conversation and connection. Never
+        // release the UI turn and recover whatever gate is visible later.
+        if (expectedSessionId && /review gate/i.test(error.message || '') &&
+            typeof owner.view.getActiveSoloChat==='function' &&
+            (await owner.call('getActiveSoloChat'))?.active?.sessionId===expectedSessionId) {
+          result=await ctx._recoverAwaitingReviewFromGate(task,{driver:owner.view,check:owner.check});
+        }
+        if(!result)throw error;
       }
-      return {
-        text: '',
-        stable: false,
-        elapsedMs: 0,
-        queued: queueStatus.queued === true,
-        running: queueStatus.running === true,
-      };
-    }
-
-    const result = await ctx.driver.collectResponse({
-      expectedTask: task.task,
-      expectedSessionId: task.soloChat?.sessionId,
-      shouldStop: () => collectShouldStop(ctx, task),
-    });
-    if (ctx._shutdownInProgress) return result;
-    if (isInactiveBackgroundTask(ctx, task)) {
-      if (task.cancelPersistencePending || task.statePersistencePending || !ctx._isTerminalTaskStatus(task.status)) return result;
-      ctx.taskHistoryStore.recordStep(taskId, 'collected_result_ignored', {
-        success: true,
-        details: {
-          status: task.status,
-          reason: 'task already reached a terminal state before collectResponse returned',
-        },
-      });
-      ctx._syncTaskHistoryMirror(task);
-      ctx._persistActiveQueue();
+      if (ctx._shutdownInProgress) return result;
+      owner.check();
+      if (isInactiveBackgroundTask(ctx, task)) {
+        if (task.cancelPersistencePending || task.statePersistencePending || !ctx._isTerminalTaskStatus(task.status)) return result;
+        ctx.taskHistoryStore.recordStep(taskId, 'collected_result_ignored', {
+          success: true,
+          details: {
+            status: task.status,
+            reason: 'task already reached a terminal state before collectResponse returned',
+          },
+        });
+        ctx._syncTaskHistoryMirror(task);
+        ctx._persistActiveQueue();
+        return result;
+      }
+      await ctx._finalizeCollectedBackgroundResult(taskId, task, result,{driver:owner.view,check:owner.check});
       return result;
-    }
-    await ctx._finalizeCollectedBackgroundResult(taskId, task, result);
-    return result;
+    } catch(error) {
+      if(ctx._shutdownInProgress || isInactiveBackgroundTask(ctx,task))return task.result;
+      owner.check();
+      throw error;
+    } finally {owner.dispose();}
   });
 }
 
@@ -101,7 +129,7 @@ async function handleTaskExecutionError(ctx, taskId, task, err, logKind) {
   if (ctx._shutdownInProgress) return 'break';
   if (isInactiveBackgroundTask(ctx, task)) return 'continue';
   console.error(`[Queue] ${logKind}`, taskId, 'error:', err.message);
-  if (!hasUncertainSubmission(task) && /review gate/i.test(err.message || '')) {
+  if (logKind !== 'Submitted task recovery' && !hasUncertainSubmission(task) && /review gate/i.test(err.message || '')) {
     const recoveredResult = await ctx._recoverAwaitingReviewFromGate(task);
     if (ctx._shutdownInProgress) return 'break';
     if (isInactiveBackgroundTask(ctx, task)) return 'continue';
@@ -278,7 +306,9 @@ async function processQueuedTask(ctx, taskId, task, ensureConnected) {
     }
     try {
       try {
-        await ctx.driver.sendMessage(task.task);
+        await ctx.driver.sendMessage(task.task,{expectedSessionId:task.soloChat?.sessionId,check:()=>{
+          if(isInactiveBackgroundTask(ctx,task))throw uiError('TASK_INACTIVE','The task is no longer active.');
+        }});
       } catch (error) {
         if (!ctx._shutdownInProgress && error?.details?.submissionDispatched !== true) {
           // The driver explicitly distinguishes errors after its dispatch

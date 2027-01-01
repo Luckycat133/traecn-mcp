@@ -289,7 +289,7 @@ async function executeLegacyTurn(req,res,ctx,body,scope,owner,publish,publishErr
   const modelProbeIntervalMs=ctx._modelProbeIntervalMs(body.modelProbeIntervalMs);
   const followupTasks=ctx._normalizeFollowupTasks(body.followupTasks);
   verifyLegacySession(ctx,scope);
-  await ctx._assertProjectWorkspace(scope.projectPath);
+  await ctx._assertProjectWorkspace(scope.projectPath,{driver:owner.view,check:owner.check});
   owner.check();
   ensureRequestActive(req,res);
 

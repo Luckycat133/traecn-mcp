@@ -18,6 +18,7 @@ const AUTO_APPROVE_SCHEMA = {
 
 function soloChatTargetSchema(description) {
   const schema = objectSchema({
+    sessionId: { type: 'string', description: 'Exact native Solo conversation identity when available.' },
     index: { type: 'number' },
     titleIncludes: { type: 'string' },
     textIncludes: { type: 'string' },
@@ -420,10 +421,11 @@ function buildDelegationAndSoloPaths() {
         'Submit a task into a real Solo-mode conversation and track it for queued-result collection',
         'submitSoloChatTask',
         {
-          parameters: [retryKey(LEGACY_TASK_RETRY)],
+          parameters: [retryKey('Stable key for one Solo submission. The original task and dispatch checkpoint are durable before native send. After an uncertain acknowledgement, inspect that task or retry with the same key, never a second prompt.')],
           requestBody: jsonObjectBody(
             {
-              task: { type: 'string' },
+              task: { type: 'string', maxLength: 100000 },
+              sessionId: { type: 'string', description: 'Optional existing logical gateway session. Its bound workspace is inherited.' },
               projectPath: {
                 type: 'string',
                 description:
@@ -448,11 +450,12 @@ function buildDelegationAndSoloPaths() {
             { requiredFields: ['task'], requiredBody: true }
           ),
           responses: descResponses({
-            '202': 'Submitted task tracking result',
+            '200': 'Authoritative terminal replay for the original task identity',
+            '202': 'Native submission acknowledged and original conversation binding durably recorded; queue details are observational',
             ...LEGACY_RETRY_ERRORS,
             '404': 'Requested Solo chat not found',
-            '409': 'Workspace mismatch, key collision, original request in progress or unavailable result',
-            '503': 'Workspace or task ownership unavailable, or retry registry at capacity',
+            '409': 'Workspace/session mismatch, unconfirmed Solo mode or conversation, key collision, cancellation or retired connection',
+            '503': 'Workspace or durable task ownership unavailable, or retry registry at capacity; inspect the retained task ID when supplied',
           }),
         }
       ),

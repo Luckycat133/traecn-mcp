@@ -290,15 +290,14 @@ function buildOpenContextMenuExpression(candidate) {
       ${SIDEBAR_ROWS_EXPRESSION}
       if (agentSidebar) return { success: false, reason: 'standalone_agent_delete_not_verified' };
       var items = sidebarRows();
-      var target = null;
-      for (var i = 0; i < items.length; i++) {
-        var text = rowText(items[i]);
-        if (candidate && candidate.sessionId) {
-          if (items[i].getAttribute('data-session-id') === candidate.sessionId) { target = items[i]; break; }
-        } else if (candidate && candidate.title && text.indexOf(candidate.title) !== -1) { target = items[i]; break; }
-      }
-      if (!target && candidate && !candidate.sessionId && Number.isInteger(candidate.index) && items[candidate.index]) target = items[candidate.index];
-      if (!target) return { success: false, reason: 'row_not_found', count: items.length };
+      function exact(value) { return String(value || '').replace(/\\s+/g,' ').trim(); }
+      var matches = items.filter(function(el) {
+        if (candidate && candidate.sessionId) return el.getAttribute('data-session-id') === candidate.sessionId;
+        var expected = exact(candidate && (candidate.title || candidate.text));
+        return Boolean(expected) && (exact(rowTitle(el).slice(0,120)) === expected || exact(rowText(el).slice(0,500)) === expected);
+      });
+      if (matches.length !== 1) return { success: false, reason: matches.length ? 'candidate_ambiguous' : 'row_not_found', count: items.length };
+      var target = matches[0];
 
       var actionButton = target.querySelector('[class*="task-item-action___"], [class*="task-item-actions-wrap___"], [class*="conversation-item-action"], [class*="chat-item-action"]');
       if (actionButton) {
@@ -348,30 +347,22 @@ function buildLocateCandidateRowExpression({ candidate, canPrepareVisibility, st
       }
       var candidate = ${safeJsValue(candidate)};
       function visibleItems() {
-        var nodes = sidebarRows();
-        var seen = new Set();
-        var items = [];
-        for (var i = 0; i < nodes.length; i++) {
-          var text = rowText(nodes[i]);
-          var sessionId = (nodes[i].getAttribute('data-session-id') || '').trim();
-          var identity = sessionId || text;
-          if (!identity || seen.has(identity)) continue;
-          seen.add(identity);
-          items.push({ el: nodes[i], text: text, sessionId: sessionId, index: items.length });
-        }
-        return items;
+        return sidebarRows().map(function(el,index) {
+          return { el:el,text:rowText(el),sessionId:(el.getAttribute('data-session-id') || '').trim(),index:index };
+        });
       }
       function findTarget() {
-        var items = visibleItems();
-        var target = null;
-        if (candidate.sessionId) return items.find(function(item) { return item.sessionId === candidate.sessionId; }) || null;
-        if (candidate.title) target = items.find(function(item) { return norm(item.text).indexOf(norm(candidate.title)) !== -1; });
-        if (!target && candidate.text) target = items.find(function(item) { return norm(item.text).indexOf(norm(candidate.text)) !== -1; });
-        if (!target && Number.isInteger(candidate.index)) target = items.find(function(item) { return item.index === candidate.index; });
-        return target;
+        var items=visibleItems();
+        var matches=items.filter(function(item) {
+          if (candidate.sessionId) return item.sessionId===candidate.sessionId;
+          var expected=norm(candidate.title || candidate.text);
+          return Boolean(expected) && (norm(rowTitle(item.el).slice(0,120))===expected || norm(item.text.slice(0,500))===expected);
+        });
+        if (matches.length>1) return { error:'candidate_ambiguous' };
+        return matches[0] || null;
       }
       function pointForTarget(target) {
-        if (!target) return null;
+        if (!target || target.error) return target;
         try { target.el.scrollIntoView({ block: 'center', inline: 'center' }); } catch (e) {}
         if (${standaloneAgent}) {
           if (rowTitle(target.el) !== candidate.title || target.el.querySelector('.taskItem.taskItemSelected, .taskWorktreeIcon')) {
@@ -436,7 +427,9 @@ function buildLocateCandidateRowExpression({ candidate, canPrepareVisibility, st
         }
         if (maxTop - scrollHost.scrollTop > 1) return { error: 'sidebar_scan_incomplete' };
       } finally {
-        if (!candidate.sessionId || !target) scrollHost.scrollTop = originalTop;
+        // Keep a confirmed target mounted for its subsequent row-menu action.
+        // Restore scroll on a failed or ambiguous lookup.
+        if (!target || target.error) scrollHost.scrollTop = originalTop;
       }
       return { error: 'candidate_not_found', count: visibleItems().length };
     })()
@@ -617,6 +610,7 @@ function buildStandaloneDeleteControlExpression(candidate, step) {
 }
 
 module.exports = {
+  SIDEBAR_ROWS_EXPRESSION,
   STANDALONE_DELETE_VERIFY_MS,
   SIDEBAR_PAINT_WAIT_MS,
   waitForStandaloneUi,

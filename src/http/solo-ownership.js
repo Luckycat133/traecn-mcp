@@ -8,6 +8,7 @@
 const { NATIVE_TURN_OWNERSHIP } = require('../cdp/dom-handlers/response-collection');
 const { TraeCNAutomationError } = require('../cdp/errors');
 const { isInactiveBackgroundTask } = require('./task-lifecycle-guards');
+const { uiError } = require('./ui-turn-ownership');
 
 function normalizeSoloChatTarget(value = {}) {
   if (!value || typeof value !== 'object') return null;
@@ -229,10 +230,11 @@ function keepSubmittedTaskWaitingForOwnedResult(ctx, taskId, task, result, reaso
   }
 }
 
-async function switchToTaskSoloChat(ctx, task, action = 'operate') {
+async function switchToTaskSoloChat(ctx, task, action = 'operate', {driver=ctx.driver,check}={}) {
+  check?.();
   if (isInactiveBackgroundTask(ctx, task)) return { skipped: true, reason: 'task_inactive' };
   if (!task?.soloChat) return { skipped: true, reason: 'no_solo_chat_target' };
-  if (!ctx.driver || typeof ctx.driver.switchSoloChat !== 'function') {
+  if (!driver || typeof driver.switchSoloChat !== 'function') {
     return { success: false, reason: 'driver_does_not_support_solo_chats' };
   }
   const criteriaList = [];
@@ -256,7 +258,8 @@ async function switchToTaskSoloChat(ctx, task, action = 'operate') {
   let criteria = null;
   for (const item of criteriaList) {
     criteria = item;
-    result = await ctx.driver.switchSoloChat(item);
+    result = await driver.switchSoloChat(item);
+    check?.();
     if (isInactiveBackgroundTask(ctx, task)) return { skipped: true, reason: 'task_inactive' };
     if (result.success !== false) break;
   }
@@ -264,14 +267,15 @@ async function switchToTaskSoloChat(ctx, task, action = 'operate') {
     result?.success === false &&
     !task.soloChat.sessionId &&
     Number.isInteger(task.soloChat.index) &&
-    typeof ctx.driver.getActiveSoloChat === 'function'
+    typeof driver.getActiveSoloChat === 'function'
   ) {
     const submittedTasks = Array.from(ctx.taskQueue.entries()).filter(
       ([, queuedTask]) =>
         queuedTask?.submittedToTrae === true && queuedTask.status === 'executing'
     );
     if (submittedTasks.length === 1 && submittedTasks[0][0] === task.taskId) {
-      const snapshot = await ctx.driver.getActiveSoloChat();
+      const snapshot = await driver.getActiveSoloChat();
+      check?.();
       if (isInactiveBackgroundTask(ctx, task)) return { skipped: true, reason: 'task_inactive' };
       const active = snapshot?.active || null;
       if (active?.active === true && active.index === task.soloChat.index) {
@@ -302,13 +306,17 @@ async function switchToTaskSoloChat(ctx, task, action = 'operate') {
   return result;
 }
 
-async function captureTaskSoloChat(ctx, task, {driver=ctx.driver,check}={}) {
+async function captureTaskSoloChat(ctx, task, {driver=ctx.driver,check,expectedSessionId}={}) {
   check?.();
   if (isInactiveBackgroundTask(ctx, task) || !driver || typeof driver.getActiveSoloChat !== 'function') return null;
   const snapshot = await driver.getActiveSoloChat();
   check?.();
   if (isInactiveBackgroundTask(ctx, task)) return null;
   const active = snapshot?.active || null;
+  if (expectedSessionId && active?.sessionId !== expectedSessionId) {
+    throw uiError('NATIVE_CONVERSATION_UNCONFIRMED',
+      'The original Solo conversation is no longer active. Inspect the original task before retrying.');
+  }
   if (!active) return null;
   const candidates = ctx._soloChatCandidateTexts(task.task, active.title, active.text);
   const activeCandidates = ctx._soloChatCandidateTexts(active.title, active.text);

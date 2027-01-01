@@ -97,9 +97,12 @@ async function switchSoloChat(driver, criteria = {}) {
   });
   const { verifyNative, ...value } = result.result?.value || { success: false, reason: 'unknown' };
   if (value.success) {
-    if (verifyNative) {
+    if (value.sessionId || verifyNative) {
+      // A native row click is not a selected conversation until its exact
+      // identity becomes active. Workbench-native IDs have the same post-
+      // condition as the standalone surface, without inventing IDs for old rows.
       const state = await waitForStandaloneUi(async () => {
-        const snapshot = await driver.listSoloChats({ visibleOnly: true, standaloneAgent: true });
+        const snapshot = await driver.listSoloChats({ visibleOnly: true, standaloneAgent: verifyNative===true });
         if (snapshot?.mode !== 'solo' || !Array.isArray(snapshot.chats)) return {};
         const active = snapshot.chats.filter(chat => chat.active);
         if (active.length > 1) return {};

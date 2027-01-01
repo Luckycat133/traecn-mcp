@@ -186,7 +186,8 @@ assert.ok(acceptanceAuditSource.includes('long_queue_proof_runner'), 'acceptance
 assert.ok(acceptanceAuditSource.includes('solo_cleanup_full_scan'), 'acceptance audit must track full-scan Solo cleanup coverage');
 assert.ok(soloCleanupSource.includes('findScrollHost') && soloCleanupSource.includes('scrollTop') && soloCleanupSource.includes('awaitPromise: true'), 'Solo chat cleanup must scan scrollable sidebars, not only visible rows');
 assert.ok(soloCleanupSource.includes('parentElement') && soloCleanupSource.includes('document.scrollingElement'), 'Solo chat cleanup must probe ancestor/document scroll containers, not only sidebar descendants');
-assert.ok(soloCleanupSource.indexOf('candidate.title') >= 0 && soloCleanupSource.indexOf('candidate.title') < soloCleanupSource.indexOf('candidate.index'), 'Solo cleanup deletion should prefer stable title/text matching before index fallback');
+assert.ok(['candidate.title','candidate.text','candidate.sessionId','candidate_ambiguous'].every(signal=>soloCleanupSource.includes(signal)) && !soloCleanupSource.includes('candidate.index'), 'Solo cleanup must use exact native or unambiguous title/text identity without positional fallback');
+assert.ok(domDriverTestSource.includes('a deletion lookup must never substitute a stale row index'), 'Solo deletion regression must reject stale positional candidates');
 assert.ok(domDriverTestSource.includes('deleteSoloChats does not treat menu text insertion as deletion success'), 'DOM driver tests must prevent menu-text false deletion success');
 assert.ok(acceptanceAuditSource.includes('app_settings_control_contract'), 'acceptance audit must track app settings/model/mode control');
 assert.ok(acceptanceAuditSource.includes('multi_session_result_isolation'), 'acceptance audit must track multi-session result isolation');

@@ -25,6 +25,7 @@
 const dom = require('../browser-dom');
 const { TraeCNAutomationError } = require('../errors');
 const { sleep, safeJsValue } = require('../../shared/utils');
+const { SIDEBAR_ROWS_EXPRESSION } = require('./solo-chat-helpers');
 
 function jsStringLiteral(value) {
   return JSON.stringify(String(value || ''))
@@ -84,8 +85,19 @@ async function typeMessage(driver, text) {
   await sleep(driver.config.postActionDelayMs);
 }
 
-async function sendMessage(driver, text) {
+async function sendMessage(driver, text, {check,expectedSessionId} = {}) {
+  const verifyTarget=async()=>{
+    check?.();
+    if(!expectedSessionId)return;
+    const active=typeof driver.getActiveSoloChat==='function' ? (await driver.getActiveSoloChat())?.active : null;
+    check?.();
+    if(active?.sessionId!==expectedSessionId) {
+      throw TraeCNAutomationError.sendFailed('the requested native conversation is not active');
+    }
+  };
+  await verifyTarget();
   const existingReviewGate = await driver.checkTaskReviewGate();
+  check?.();
   if (existingReviewGate.awaitingReview && existingReviewGate.reviewCount !== 0) {
     const gateResolution = await driver.resolveTaskReviewGate('keep_all');
     if (!gateResolution.success) {
@@ -94,6 +106,7 @@ async function sendMessage(driver, text) {
     await sleep(driver.config.postActionDelayMs * 2);
   }
 
+  check?.();
   const normalizedExpected = String(text || '').replace(/\s+/g, ' ').trim();
   driver._pendingUserTask = normalizedExpected;
   const composerSels = buildComposerSelectorList(driver);
@@ -179,6 +192,7 @@ async function sendMessage(driver, text) {
 
   let submissionDispatched = false;
   try {
+    await verifyTarget();
     if (driver.config.sendTrigger === 'button') {
       const btnSels = buildSendButtonSelectorList(driver);
       const buttonResult = await driver.client.send('Runtime.evaluate', {
@@ -215,11 +229,13 @@ async function sendMessage(driver, text) {
         `,
         returnByValue: true
       });
+      check?.();
       const buttonInfo = runtimeValue(buttonResult, 'send button inspection produced no result');
       if (!buttonInfo.ok) {
         throw TraeCNAutomationError.sendFailed(buttonInfo.reason || 'send button inspection failed');
       }
       if (buttonInfo.missing) {
+        check?.();
         submissionDispatched = true;
         await driver.client.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', modifiers: 2 });
         await driver.client.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', modifiers: 2 });
@@ -229,6 +245,7 @@ async function sendMessage(driver, text) {
         }
         const point = { x: buttonInfo.x, y: buttonInfo.y };
         await driver.client.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point, buttons: 0 });
+        check?.();
         // Pointer-down handlers may submit before mouse release. A lost
         // acknowledgement at either stage cannot prove that nothing ran.
         submissionDispatched = true;
@@ -305,9 +322,24 @@ async function stopGeneration(driver, expectedSessionId) {
   const result = await driver.client.send('Runtime.evaluate', {
     expression: `
       (function() {
+        var expectedSessionId = ${safeJsValue(expectedSessionId || null)};
+        if (expectedSessionId) {
+          var sidebar = document.querySelector('.soloaisidebar, .task-list-panel') || document.querySelector('[class*="sidebar"]');
+          if (!sidebar) return { success: false, reason: 'active_conversation_mismatch' };
+          ${SIDEBAR_ROWS_EXPRESSION}
+          var selectedRows = sidebarRows().filter(function(el) {
+            return agentSidebar ? Boolean(el.querySelector('.taskItem.taskItemSelected'))
+              : /active|selected|current|focus/i.test(String(el.className || '')) || el.getAttribute('aria-selected') === 'true';
+          });
+          if (selectedRows.length !== 1 || selectedRows[0].getAttribute('data-session-id') !== expectedSessionId) {
+            return { success: false, reason: 'active_conversation_mismatch' };
+          }
+        }
         var stopIcon = document.querySelector('.codicon-stop-circle,[class*="stop-circle"],[class*="stop"]');
         var button = stopIcon ? stopIcon.closest('button,[role="button"],.chat-input-v2-send-button') : null;
-        if (!button) button = document.querySelector('button.chat-input-v2-send-button:not(.disabled), .chat-input-v2-send-button:not(.disabled)');
+        // For a bound Solo task a generic enabled send control is not a
+        // stop control. Never submit a draft while attempting cancellation.
+        if (!button && !expectedSessionId) button = document.querySelector('button.chat-input-v2-send-button:not(.disabled), .chat-input-v2-send-button:not(.disabled)');
         if (!button) return { success: false, reason: 'stop_button_not_found' };
         var rect = button.getBoundingClientRect();
         var cx = rect.x + rect.width / 2;
@@ -459,7 +491,7 @@ async function delegate(driver, task, options = {}) {
   }
 
   options.check?.();
-  await driver.sendMessage(effectiveTask);
+  await driver.sendMessage(effectiveTask,{check:options.check});
   const expectedSessionId = await options.onSubmitted?.();
   if (options.shouldStop?.()) return {text:'',stable:false,interrupted:true};
   options.check?.();

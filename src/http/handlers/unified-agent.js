@@ -7,6 +7,7 @@ const { readIdempotencyKey } = require('../response-idempotency');
 const { isGenericQueueProbeTask } = require('../../shared/utils');
 const { TraeCNAutomationError } = require('../../cdp/errors');
 const { isKnownStandaloneAgentVersion } = require('../../trae-adapters/registry');
+const { withOwnedUiTurn, captureUiOwner, ensureRequestActive } = require('../ui-turn-ownership');
 
 const ROUTES = [
   { method: 'POST', path: '/api/tasks/submit', handler: '_handleUnifiedSubmit', idempotency: 'durable-task', requiresAuth: true, requiresRateLimit: true, requiresBody: true },
@@ -140,92 +141,109 @@ async function handleSubmit(req, res, ctx) {
     }
   }
 
-  await ctx._ensureConnection();
-  if ((ctx.traeTarget?.workspaceKind === 'agent' || isKnownStandaloneAgentVersion(ctx.traeEnvironment?.appVersion)) &&
-      (await ctx.driver.inspectWorkspaceBlockers()).loginVisible) {
-    return ctx._json(req, res, {
-      error: 'Sign in to TraeCN before submitting a task.',
-      code: 'LOGIN_REQUIRED'
-    }, 409);
-  }
-  if (projectPath) await ctx._ensureRequestedWorkspace(projectPath);
-  if (!projectPath && ctx._selectedWorkspacePath && typeof ctx._assertProjectWorkspace === 'function') {
+  return withOwnedUiTurn(ctx,req,res,async initialOwner=>{
+    let owner=initialOwner;
     try {
-      await ctx._assertProjectWorkspace(ctx._selectedWorkspacePath);
-      projectPath = ctx._selectedWorkspacePath;
-    } catch {
-      ctx._selectedWorkspacePath = null;
-    }
-  }
-  if (!desiredMode && typeof ctx.driver.detectMode === 'function') {
-    const detected = await ctx.driver.detectMode();
-    desiredMode = detected?.mode === 'solo' || detected?.mode === 'ide' ? detected.mode : null;
-  }
-  if (!desiredModel && typeof ctx.driver.getCurrentModel === 'function') {
-    const currentModel = await ctx.driver.getCurrentModel();
-    desiredModel = typeof currentModel === 'string' && currentModel.trim() ? currentModel.trim() : null;
-  }
-  if (!soloChat && body.newConversation !== true && desiredMode === 'solo' && typeof ctx.driver.listSoloChats === 'function') {
-    const listed = await ctx.driver.listSoloChats();
-    const active = (listed.chats || []).find(chat => chat.active === true);
-    if (active) {
-      soloChat = parseConversationId(conversationId(active));
-    }
-  }
+      // The waiting submission may have been accepted by an earlier turn.
+      // Recheck before opening a workspace or inspecting native context.
+      if(idempotencyKey) {
+        const replay=ctx._resolveTaskIdempotency(idempotencyKey,requestIntent);
+        if(replay)return ctx._json(req,res,replay.data,replay.statusCode);
+      }
+      if ((ctx.traeTarget?.workspaceKind === 'agent' || isKnownStandaloneAgentVersion(ctx.traeEnvironment?.appVersion)) &&
+          (await owner.call('inspectWorkspaceBlockers')).loginVisible) {
+        return ctx._json(req, res, {
+          error: 'Sign in to TraeCN before submitting a task.',
+          code: 'LOGIN_REQUIRED'
+        }, 409);
+      }
+      if (projectPath) {
+        owner.check();ensureRequestActive(req,res);
+        // This explicitly requested workspace operation may legitimately attach
+        // a different native page. Recapture only here, within the same turn,
+        // and verify the requested workspace on the new connection.
+        await ctx._ensureRequestedWorkspace(projectPath);
+        ensureRequestActive(req,res);
+        owner=captureUiOwner(ctx);
+        await ctx._assertProjectWorkspace?.(projectPath,{driver:owner.view,check:owner.check});
+        owner.check();
+      }
+      if (!projectPath && ctx._selectedWorkspacePath && typeof ctx._assertProjectWorkspace === 'function') {
+        try {
+          await ctx._assertProjectWorkspace(ctx._selectedWorkspacePath,{driver:owner.view,check:owner.check});
+          owner.check();
+          projectPath = ctx._selectedWorkspacePath;
+        } catch {
+          owner.check();
+          ctx._selectedWorkspacePath = null;
+        }
+      }
+      if (!desiredMode && typeof owner.view.detectMode === 'function') {
+        const detected = await owner.call('detectMode');
+        desiredMode = detected?.mode === 'solo' || detected?.mode === 'ide' ? detected.mode : null;
+      }
+      if (!desiredModel && typeof owner.view.getCurrentModel === 'function') {
+        const currentModel = await owner.call('getCurrentModel');
+        desiredModel = typeof currentModel === 'string' && currentModel.trim() ? currentModel.trim() : null;
+      }
+      if (!soloChat && body.newConversation !== true && desiredMode === 'solo' && typeof owner.view.listSoloChats === 'function') {
+        const listed = await owner.call('listSoloChats');
+        const active = (listed.chats || []).filter(chat => chat.active === true);
+        if(active.length>1)return ctx._json(req,res,{error:'The current Solo conversation is ambiguous.',code:'NATIVE_CONVERSATION_UNCONFIRMED'},409);
+        if(active.length===1)soloChat=parseConversationId(conversationId(active[0]));
+      }
 
-  const queuedBody = {
-    task: message,
-    ...(projectPath ? { projectPath } : {}),
-    ...(desiredModel ? { desiredModel } : {}),
-    ...(desiredMode ? { desiredMode } : {}),
-    ...(soloChat ? { soloChat } : {}),
-    ...(idempotencyKey ? { idempotencyKey } : {}),
-    ...(idempotencyFingerprint ? { idempotencyFingerprint } : {}),
-    newConversation: body.newConversation === true,
-    followupTasks,
-    ...(body.completionChecks ? { completionChecks: body.completionChecks } : {}),
-    autoContinue: !reviewRequired,
-    reviewRequired,
-    autoApproveDialog: 'auto'
-  };
-  // Context discovery yields to other HTTP submissions. Recheck the original
-  // intent immediately before synchronous acceptance so one key creates one
-  // durable task even when several callers passed the early replay check.
-  if (idempotencyKey) {
-    const replay = ctx._resolveTaskIdempotency(idempotencyKey, requestIntent);
-    if (replay) return ctx._json(req, res, replay.data, replay.statusCode);
-  }
-  const task = ctx._createQueuedTask(queuedBody, {
-    queued: true,
-    running: false,
-    queueMessage: 'accepted for gateway-managed execution'
+      owner.check();ensureRequestActive(req,res);
+      const queuedBody = {
+        task: message,
+        ...(projectPath ? { projectPath } : {}),
+        ...(desiredModel ? { desiredModel } : {}),
+        ...(desiredMode ? { desiredMode } : {}),
+        ...(soloChat ? { soloChat } : {}),
+        ...(idempotencyKey ? { idempotencyKey } : {}),
+        ...(idempotencyFingerprint ? { idempotencyFingerprint } : {}),
+        newConversation: body.newConversation === true,
+        followupTasks,
+        ...(body.completionChecks ? { completionChecks: body.completionChecks } : {}),
+        autoContinue: !reviewRequired,
+        reviewRequired,
+        autoApproveDialog: 'auto'
+      };
+      // Context discovery yields to other HTTP submissions. Recheck the original
+      // intent immediately before synchronous acceptance so one key creates one
+      // durable task even when several callers passed the early replay check.
+      if (idempotencyKey) {
+        const replay = ctx._resolveTaskIdempotency(idempotencyKey, requestIntent);
+        if (replay) return ctx._json(req, res, replay.data, replay.statusCode);
+      }
+      const task = ctx._createQueuedTask(queuedBody, {
+        queued: true,
+        running: false,
+        queueMessage: 'accepted for gateway-managed execution'
+      });
+      task.desiredModel = desiredModel;
+      task.desiredMode = desiredMode;
+      task.newConversation = queuedBody.newConversation;
+      ctx._ensureBackgroundPolling();
+      const response = { taskId: task.taskId, status: 'accepted' };
+      const sent = ctx._json(req, res, response, 202);
+      ctx._wakeBackgroundPolling?.();
+      return sent;
+    } finally {if(owner!==initialOwner)owner.dispose();}
   });
-  task.desiredModel = desiredModel;
-  task.desiredMode = desiredMode;
-  task.newConversation = queuedBody.newConversation;
-  ctx._ensureBackgroundPolling();
-  const response = { taskId: task.taskId, status: 'accepted' };
-  const sent = ctx._json(req, res, response, 202);
-  ctx._wakeBackgroundPolling?.();
-  return sent;
 }
 
-async function handleListConversations(req, res, ctx) {
-  await ctx._ensureConnection();
-  const modeInfo = typeof ctx.driver.detectMode === 'function'
-    ? await ctx.driver.detectMode()
-    : { mode: 'unknown' };
-  const mode = modeInfo.mode || 'unknown';
-  if (mode !== 'solo' || typeof ctx.driver.listSoloChats !== 'function') {
-    return ctx._json(req, res, { mode, conversations: [] });
-  }
-  const listed = await ctx.driver.listSoloChats();
-  const conversations = (Array.isArray(listed.chats) ? listed.chats : []).map(chat => ({
-    id: conversationId(chat),
-    title: chat.title || '',
-    active: chat.active === true
-  }));
-  return ctx._json(req, res, { mode: 'solo', conversations });
+async function handleListConversations(req,res,ctx) {
+  return withOwnedUiTurn(ctx,req,res,async owner=>{
+    const modeInfo=typeof owner.view.detectMode==='function'?await owner.call('detectMode'):{mode:'unknown'};
+    const mode=modeInfo.mode || 'unknown';
+    if(mode!=='solo' || typeof owner.view.listSoloChats!=='function')return ctx._json(req,res,{mode,conversations:[]});
+    const listed=await owner.call('listSoloChats');
+    const conversations=(Array.isArray(listed.chats)?listed.chats:[]).map(chat=>({
+      id:conversationId(chat),title:chat.title || '',active:chat.active===true,
+    }));
+    return ctx._json(req,res,{mode:'solo',conversations});
+  });
 }
 
 async function handleListModels(req, res, ctx) {
@@ -265,59 +283,69 @@ async function handleManageConversation(req, res, ctx) {
   if (action === 'delete' && (typeof body.expectedTitle !== 'string' || !body.expectedTitle.trim())) {
     return ctx._json(req, res, { error: 'expectedTitle is required for permanent deletion' }, 400);
   }
-  await ctx._ensureConnection();
-  const standaloneAgent = ctx.traeTarget?.workspaceKind === 'agent';
-  const expectedTitle = action === 'delete'
-    ? (standaloneAgent ? body.expectedTitle : stableConversationTitle(body.expectedTitle))
-    : '';
-  if (action === 'delete' && !expectedTitle) {
-    return ctx._json(req, res, { error: 'expectedTitle is required for permanent deletion' }, 400);
+  // Reject a known unsupported deletion without opening a UI turn, and
+  // repeat the version/surface check on the actual admitted attachment.
+  if(action==='delete' && ctx.traeTarget?.workspaceKind==='agent' && ctx.traeEnvironment?.appVersion!=='3.4.15') {
+    return ctx._json(req,res,{error:'Standalone Agent conversation deletion is not supported. Delete it in TraeCN if needed.',code:'STANDALONE_AGENT_DELETE_UNSUPPORTED'},501);
   }
-  if (action === 'delete' && standaloneAgent && ctx.traeEnvironment?.appVersion !== '3.4.15') {
-    return ctx._json(req, res, {
-      error: 'Standalone Agent conversation deletion is not supported. Delete it in TraeCN if needed.',
-      code: 'STANDALONE_AGENT_DELETE_UNSUPPORTED'
-    }, 501);
-  }
-  return ctx._withUiActionLock(async () => {
+  return withOwnedUiTurn(ctx,req,res,async owner=>{
+    const standaloneAgent = ctx.traeTarget?.workspaceKind === 'agent';
+    const expectedTitle = action === 'delete'
+      ? (standaloneAgent ? body.expectedTitle : stableConversationTitle(body.expectedTitle))
+      : '';
+    if (action === 'delete' && !expectedTitle) {
+      return ctx._json(req, res, { error: 'expectedTitle is required for permanent deletion' }, 400);
+    }
+    if (action === 'delete' && standaloneAgent && ctx.traeEnvironment?.appVersion !== '3.4.15') {
+      return ctx._json(req, res, {
+        error: 'Standalone Agent conversation deletion is not supported. Delete it in TraeCN if needed.',
+        code: 'STANDALONE_AGENT_DELETE_UNSUPPORTED'
+      }, 501);
+    }
     if (action === 'create') {
-      const before = typeof ctx.driver.listSoloChats === 'function' ? await ctx.driver.listSoloChats() : null;
+      const before = typeof owner.view.listSoloChats === 'function' ? await owner.call('listSoloChats') : null;
       const existingSessions = new Set((before?.chats || []).map(chat => chat.sessionId).filter(Boolean));
-      const success = await ctx.driver.newChat();
-      const after = success !== false && typeof ctx.driver.listSoloChats === 'function'
-        ? await ctx.driver.listSoloChats()
+      const opened = await owner.call('newChat');
+      const success = opened===true || opened?.success===true;
+      const after = success && typeof owner.view.listSoloChats === 'function'
+        ? await owner.call('listSoloChats')
         : null;
       const active = (after?.chats || []).find(chat => chat.active === true && chat.sessionId
         && !existingSessions.has(chat.sessionId));
       return ctx._json(req, res, {
         action,
-        success: success !== false,
-        fresh: success !== false,
+        success,
+        fresh: success,
         conversationId: active ? conversationId(active) : null,
-        creationDeferred: success !== false && !active
+        creationDeferred: success && !active
       });
     }
     const target = parseConversationId(body.conversationId);
     if (!target) return ctx._json(req, res, { error: 'valid conversationId is required' }, 400);
     if (action === 'select') {
-      const result = await ctx.driver.switchSoloChat(target);
+      const result = await owner.call('switchSoloChat',target);
       return ctx._json(req, res, { action, conversationId: body.conversationId, ...result }, result.success === false ? 404 : 200);
     }
     if (standaloneAgent && !target.sessionId) {
       return ctx._json(req, res, { error: 'A native conversationId is required for standalone Agent deletion.' }, 400);
     }
-    const listed = await ctx.driver.listSoloChats(standaloneAgent ? { standaloneAgent: true } : undefined);
+    const listed = await owner.call('listSoloChats',standaloneAgent ? { standaloneAgent: true } : undefined);
     if (standaloneAgent && listed?.mode !== 'solo') {
       return ctx._json(req, res, { error: 'Standalone Agent conversation list is unavailable.' }, 409);
     }
-    const chat = (listed.chats || []).find(candidate => (
+    const matching = (listed.chats || []).filter(candidate => (
       target.sessionId
         ? candidate.sessionId === target.sessionId
         : target.index !== undefined
         ? candidate.index === target.index
         : stableConversationTitle(candidate.title || candidate.text) === target.titleIncludes
     ));
-    if (!chat) return ctx._json(req, res, { error: 'conversation not found' }, 404);
+    if (matching.length===0) return ctx._json(req, res, { error: 'conversation not found' }, 404);
+    if(matching.length!==1) {
+      auditSecurityAction(ctx,req,'conversation.delete',String(body.conversationId),{},'failure','conversation_identity_ambiguous');
+      return ctx._json(req,res,{error:'conversation_identity_ambiguous',message:'Select an exact native conversation identity before deletion.'},409);
+    }
+    const chat=matching[0];
     const actualTitle = standaloneAgent ? chat.title : stableConversationTitle(chat.title || chat.text);
     if (actualTitle !== expectedTitle) {
       auditSecurityAction(ctx, req, 'conversation.delete', String(body.conversationId), {
@@ -339,7 +367,7 @@ async function handleManageConversation(req, res, ctx) {
         message: 'Select a different conversation before permanently deleting this one.'
       }, 409);
     }
-    const result = await ctx.driver.deleteSoloChats({
+    const result = await owner.call('deleteSoloChats',{
       ...(standaloneAgent ? { standaloneAgent: true } : {}),
       candidates: [{
         index: chat.index,

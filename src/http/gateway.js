@@ -641,7 +641,7 @@ Object.assign(Gateway.prototype, {
   // CDP connection, workspace & mode management
   _runCheckIn(options) { return cdpConnectionManager.runCheckIn(this, options); },
   _startAutoCheckIn() { return cdpConnectionManager.startAutoCheckIn(this); },
-  _assertProjectWorkspace(projectPath) { return cdpConnectionManager.assertProjectWorkspace(this, projectPath); },
+  _assertProjectWorkspace(projectPath, options) { return cdpConnectionManager.assertProjectWorkspace(this, projectPath, options); },
   _ensureRequestedWorkspace(projectPath) { return cdpConnectionManager.ensureRequestedWorkspace(this, projectPath); },
   ...cdpConnectionManager.CONNECTION_PROTOTYPE_METHODS,
   _selectTraeMode(mode) { return cdpConnectionManager.selectTraeMode(this, mode); },
@@ -713,7 +713,7 @@ Object.assign(Gateway.prototype, {
   _soloChatMatchesActive: soloOwnership.soloChatMatchesActive,
   _findSubmittedTaskForActiveSoloChat(active) { return soloOwnership.findSubmittedTaskForActiveSoloChat(this, active); },
   _keepSubmittedTaskWaitingForOwnedResult(taskId, task, result, reason) { return soloOwnership.keepSubmittedTaskWaitingForOwnedResult(this, taskId, task, result, reason); },
-  _switchToTaskSoloChat(task, action) { return soloOwnership.switchToTaskSoloChat(this, task, action); },
+  _switchToTaskSoloChat(task, action, options) { return soloOwnership.switchToTaskSoloChat(this, task, action, options); },
   _captureTaskSoloChat(task, options) { return soloOwnership.captureTaskSoloChat(this, task, options); },
   _collectSubmittedBackgroundTask(taskId, task) { return backgroundPoller.collectSubmittedBackgroundTask(this, taskId, task); },
   _ensureBackgroundPolling() { return backgroundPoller.ensureBackgroundPolling(this); },

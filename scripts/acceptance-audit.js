@@ -435,25 +435,27 @@ async function main() {
     statusTitleVariant: liveUatSource.includes('Wait for Trae Queue 进行中 17:34')
   });
 
-  const titleBeforeIndex = soloCleanupSource.indexOf('candidate.title') >= 0
-    && soloCleanupSource.indexOf('candidate.index') >= 0
-    && soloCleanupSource.indexOf('candidate.title') < soloCleanupSource.indexOf('candidate.index');
+  // Deletion uses observed native identity or an exact unambiguous title/text.
+  // The former positional fallback could delete a different conversation.
+  const exactDeletionIdentity = hasAll(soloCleanupSource, ['candidate.title','candidate.text','candidate.sessionId','candidate_ambiguous'])
+    && !soloCleanupSource.includes('candidate.index');
   add(results, 'solo_cleanup_full_scan', (
     hasAll(soloCleanupSource, ['async function listSoloChats', 'findScrollHost', 'scrollTop', 'awaitPromise: true', "scanned: 'scroll'"])
-      && hasAll(soloCleanupSource, ['async function _locateCandidateRow', 'candidate.title', 'candidate.text', 'candidate.index'])
-      && titleBeforeIndex
+      && hasAll(soloCleanupSource, ['async function _locateCandidateRow', 'candidate.title', 'candidate.text', 'candidate.sessionId'])
+      && exactDeletionIdentity
       && hasAll(domDriverTestSource, [
         'deleteSoloChats re-queries sidebar to verify deletion by title',
         'deleteSoloChats does not treat menu text insertion as deletion success',
         'findScrollHost',
         'scrollTop',
-        'candidate.title'
+        'candidate.title',
+        'a deletion lookup must never substitute a stale row index'
       ])
       && gatewayTestSource.includes('Gateway cleanup endpoint repeats passes for queue probes revealed after deletion')
-  ) ? 'passed' : 'missing', 'Solo queue cleanup scans beyond the currently visible sidebar rows and verifies deletion by stable title/text matching.', {
+  ) ? 'passed' : 'missing', 'Solo queue cleanup scans beyond the currently visible sidebar rows and verifies deletion by exact native or unambiguous title/text identity without positional fallback.', {
     listScrollScan: soloCleanupSource.includes('findScrollHost') && soloCleanupSource.includes('scrollTop') && soloCleanupSource.includes("scanned: 'scroll'"),
     asyncRuntimeEvaluation: soloCleanupSource.includes('awaitPromise: true'),
-    titleBeforeIndex,
+    exactDeletionIdentity,
     deleteVerificationRegression: domDriverTestSource.includes('deleteSoloChats does not treat menu text insertion as deletion success'),
     repeatedCleanupPasses: gatewayTestSource.includes('Gateway cleanup endpoint repeats passes for queue probes revealed after deletion')
   });

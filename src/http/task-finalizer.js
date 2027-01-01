@@ -124,11 +124,17 @@ async function commitBackgroundTaskState(ctx, taskId, task, status, payload = {}
 
   const acknowledgedCancellation = status==='cancelled' && task.cancelRequested===true &&
     previousStatus==='executing' && task.submittedToTrae===true;
-  if (acknowledgedCancellation && task.legacyDirect && !hasStableSubmissionBinding(task) &&
+  if (acknowledgedCancellation && (task.legacyDirect || task.legacySoloSubmission) && !hasStableSubmissionBinding(task) &&
       !Object.prototype.hasOwnProperty.call(task,'stopResult')) {
     // Local cancellation is durable, but a missing native identity is not
     // authority to stop whichever conversation happens to be visible.
     task.stopResult={success:false,reason:'native_identity_unconfirmed'};
+    ctx._persistActiveQueue();
+  }
+  if (status==='cancelled' && task.cancelRequested===true && previousStatus==='executing' &&
+      task.legacySoloSubmission && !task.submittedToTrae && task.submissionPending &&
+      !Object.prototype.hasOwnProperty.call(task,'stopResult')) {
+    task.stopResult={success:false,reason:'native_submission_unconfirmed'};
     ctx._persistActiveQueue();
   }
   const needsNativeStop =

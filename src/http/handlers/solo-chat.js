@@ -1,19 +1,17 @@
 'use strict';
 
 const { parseBody } = require('../request-gate');
-const { legacyTaskBody, markIdempotencyEffect } = require('../response-idempotency');
-const { isGenericQueueProbeTask, sleep } = require('../../shared/utils');
+const { legacyTaskBody } = require('../response-idempotency');
+const { isGenericQueueProbeTask } = require('../../shared/utils');
+const { withOwnedUiTurn, uiError } = require('../ui-turn-ownership');
+const { resolveLegacySession } = require('../legacy-session-scope');
+const { submitSoloConversation } = require('../solo-submission');
+const { waitForGatewayDelay } = require('../task-lifecycle-guards');
 
 /**
- * solo-chat handlers.
- *
- * Moved verbatim from src/http/gateway.js. Each handler is now an
- * exported function with signature `function handleX(req, res, ctx, ...pathParams)`
- * taking the gateway instance as `ctx`. Behavior is preserved 1:1.
- *
- * The Gateway retains thin delegating shims (e.g. `_handleCreateSession`) so
- * existing gateway.test.js cases that call `gateway._handleCreateSession(...)`
- * continue to work unchanged.
+ * Legacy Solo conversation routes. Even a list may scroll a virtualized
+ * sidebar or activate the window, so native reads and mutations share the
+ * gateway's exclusive UI turn. Submission lifecycle lives in solo-submission.
  */
 
 const ROUTES = [
@@ -77,187 +75,101 @@ const ROUTES = [
   ];
 
 async function handleNewChat(req, res, ctx) {
-  await ctx._ensureConnection();
-  const success = await ctx.driver.newChat();
-  ctx._json(req, res, { success });
-}
-async function handleListSoloChats(req, res, ctx) {
-  await ctx._ensureConnection();
-  const result = typeof ctx.driver.listSoloChats === 'function'
-    ? await ctx.driver.listSoloChats()
-    : { mode: 'unsupported', chats: [], count: 0, reason: 'driver_does_not_support_solo_chats' };
-  ctx._json(req, res, result);
-}
-async function handleSwitchSoloChat(req, res, ctx) {
-  const body = await parseBody(req);
-  await ctx._ensureConnection();
-  const result = typeof ctx.driver.switchSoloChat === 'function'
-    ? await ctx.driver.switchSoloChat({
-      sessionId: body.sessionId,
-      index: Number.isInteger(body.index) ? body.index : null,
-      textIncludes: body.textIncludes,
-      titleIncludes: body.titleIncludes
-    })
-    : { success: false, reason: 'driver_does_not_support_solo_chats' };
-  ctx._json(req, res, result, result.success === false ? 404 : 200);
-}
-async function handleSubmitSoloChatTask(req, res, ctx) {
-  const body = legacyTaskBody(req, await parseBody(req));
-  if (isGenericQueueProbeTask(body && body.task)) {
-    return ctx._json(req, res, {
-      error: 'generic_queue_probe_task_rejected',
-      message: 'Do not send queue probe prompts to Trae. Use /api/queue-status, /api/preflight, or wait_task for local waiting.'
-    }, 400);
-  }
-  if (!body.task) {
-    return ctx._json(req, res, { error: 'task is required' }, 400);
-  }
-  if (typeof body.task !== 'string' || body.task.length > 100000) {
-    return ctx._json(req, res, { error: 'task must be a string with max 100000 characters' }, 400);
-  }
-
-  return await ctx._withUiActionLock(async () => {
-    await ctx._ensureConnection();
-    if (typeof ctx.driver.switchMode === 'function') {
-      await ctx.driver.switchMode('solo');
-    }
-    if (typeof ctx.driver.sendMessage !== 'function') {
-      return ctx._json(req, res, { error: 'driver does not support message submission' }, 501);
-    }
-
-    const requestedSoloChat = ctx._normalizeSoloChatTarget(body.soloChat || body.soloChatTarget || {
-      index: body.soloChatIndex,
-      titleIncludes: body.soloChatTitleIncludes,
-      textIncludes: body.soloChatTextIncludes
-    });
-
-    if (requestedSoloChat) {
-      if (typeof ctx.driver.switchSoloChat !== 'function') {
-        return ctx._json(req, res, { success: false, reason: 'driver_does_not_support_solo_chats' }, 501);
-      }
-      const switchResult = await ctx.driver.switchSoloChat(ctx._soloChatSwitchCriteria(requestedSoloChat));
-      if (switchResult.success === false) {
-        return ctx._json(req, res, switchResult, 404);
-      }
-    } else if (body.newChat !== false) {
-      if (typeof ctx.driver.newChat !== 'function') {
-        return ctx._json(req, res, { error: 'driver does not support new chat creation' }, 501);
-      }
-      await ctx.driver.newChat();
-    }
-
-    await ctx._assertProjectWorkspace(body.projectPath);
-    markIdempotencyEffect(req);
-    await ctx.driver.sendMessage(body.task);
-    const queueStatus = typeof ctx.driver.checkQueueStatus === 'function'
-      ? await ctx.driver.checkQueueStatus()
-      : { queued: true, running: false, canSubmit: false };
-    const task = ctx._createQueuedTask({
-      ...body,
-      soloChat: requestedSoloChat,
-      includeProcessText: body.includeProcessText === true
-    }, {
-      ...queueStatus,
-      queued: queueStatus.queued !== false,
-      queueMessage: queueStatus.queueMessage || queueStatus.message || 'submitted to Solo chat'
-    });
-    task.status = 'executing';
-    task.submittedToTrae = true;
-    task.submittedAt = Date.now();
-    task.queueState = queueStatus.running ? 'running' : (queueStatus.queued ? 'queued' : 'submitted');
-    task.queueMessage = queueStatus.queueMessage || queueStatus.message || 'submitted to Solo chat';
-    await ctx._captureTaskSoloChat(task);
-    ctx._syncTaskHistoryMirror(task);
-    ctx._persistActiveQueue();
-    ctx._ensureBackgroundPolling();
-
-    return ctx._json(req, res, {
-      taskId: task.taskId,
-      status: task.status,
-      submittedToTrae: true,
-      soloChat: task.soloChat || null,
-      queueDetails: ctx._queueDetailsFromStatus(queueStatus, task.currentModel),
-      reviewRequired: task.reviewRequired,
-      autoContinue: task.autoContinue === true,
-      followupCount: task.followupTasks.length,
-      message: '任务已提交到 Solo 对话，后台会切回该对话收集结果'
-    }, 202);
+  return withOwnedUiTurn(ctx,req,res,async owner=>{
+    const success=await owner.call('newChat');
+    return ctx._json(req,res,{success});
   });
 }
+async function handleListSoloChats(req, res, ctx) {
+  return withOwnedUiTurn(ctx,req,res,async owner=>{
+    const result=typeof owner.view.listSoloChats==='function'
+      ? await owner.call('listSoloChats')
+      : {mode:'unsupported',chats:[],count:0,reason:'driver_does_not_support_solo_chats'};
+    return ctx._json(req,res,result);
+  });
+}
+async function handleSwitchSoloChat(req, res, ctx) {
+  const body=await parseBody(req);
+  return withOwnedUiTurn(ctx,req,res,async owner=>{
+    const result=typeof owner.view.switchSoloChat==='function'
+      ? await owner.call('switchSoloChat',{
+        sessionId:body.sessionId,index:Number.isInteger(body.index)?body.index:null,
+        textIncludes:body.textIncludes,titleIncludes:body.titleIncludes,
+      })
+      : {success:false,reason:'driver_does_not_support_solo_chats'};
+    return ctx._json(req,res,result,result.success===false?404:200);
+  });
+}
+async function handleSubmitSoloChatTask(req, res, ctx) {
+  const body=legacyTaskBody(req,await parseBody(req));
+  if(isGenericQueueProbeTask(body.task))return ctx._json(req,res,{
+    error:'generic_queue_probe_task_rejected',
+    message:'Do not send queue probe prompts to Trae. Use /api/queue-status, /api/preflight, or wait_task for local waiting.'
+  },400);
+  if(!body.task)return ctx._json(req,res,{error:'task is required'},400);
+  if(typeof body.task!=='string' || body.task.length>100000)return ctx._json(req,res,{error:'task must be a string with max 100000 characters'},400);
+  const scope=resolveLegacySession(ctx,body);
+  const rawTarget=body.soloChat ?? body.soloChatTarget ?? {
+    index:body.soloChatIndex,titleIncludes:body.soloChatTitleIncludes,textIncludes:body.soloChatTextIncludes,
+  };
+  const requested=ctx._normalizeSoloChatTarget(rawTarget);
+  const criteria=ctx._soloChatSwitchCriteria(requested);
+  const explicitTarget=body.soloChat!=null || body.soloChatTarget!=null ||
+    body.soloChatIndex!=null || body.soloChatTitleIncludes!=null || body.soloChatTextIncludes!=null;
+  if((requested || explicitTarget) && !criteria?.sessionId && !criteria?.titleIncludes && !criteria?.textIncludes && !Number.isInteger(criteria?.index)) {
+    throw uiError('INVALID_SOLO_CHAT_QUERY','A Solo conversation target requires a native ID, title, text, or index.',400);
+  }
+  return withOwnedUiTurn(ctx,req,res,async owner=>{
+    const outcome=await submitSoloConversation(ctx,owner,req,res,body,scope,requested);
+    return ctx._json(req,res,outcome.data,outcome.status);
+  });
+}
+
+function sanitizeCandidates(candidates,{observed=false}={}) {
+  return candidates.map(c=>({
+    index:Number.isInteger(c?.index)?c.index:null,
+    title:typeof c?.title==='string'?c.title:'',
+    // Only internally observed identities are used by the legacy auto-
+    // discovery path. Explicit old clients still supply index plus title.
+    ...(observed && typeof c?.sessionId==='string' && c.sessionId?{sessionId:c.sessionId}:{}),
+  })).filter(c=>c.index!==null && c.title);
+}
+function noDeleteResult(req,res,ctx,dryRun,candidates) {
+  return ctx._json(req,res,{deleted:0,attempted:candidates.length,dryRun,
+    candidates,message:candidates.length?`dryRun=true; would attempt to delete ${candidates.length} candidate(s)`:'no candidates to delete'});
+}
 async function handleDeleteSoloChats(req, res, ctx) {
-  const body = await parseBody(req);
-  const dryRun = body.dryRun === true;
-  const candidatesIn = Array.isArray(body.candidates) ? body.candidates : [];
-  // Auto-discover queue-probe spam when no candidates given.
-  let candidates = candidatesIn;
-  if (candidates.length === 0) {
-    await ctx._ensureConnection();
-    const listed = typeof ctx.driver.listSoloChats === 'function'
-      ? await ctx.driver.listSoloChats()
-      : { mode: 'unsupported', chats: [], count: 0 };
-    if (!Array.isArray(listed.chats)) {
-      return ctx._json(req, res, {
-        error: 'solo_chats_unavailable',
-        mode: listed.mode,
-        reason: listed.reason || 'no_chats_returned'
-      }, 404);
+  const body=await parseBody(req);
+  const dryRun=body.dryRun===true;
+  const candidatesIn=Array.isArray(body.candidates)?body.candidates:[];
+  // An explicit dry-run is a pure response and doesn't need to open a UI.
+  const explicit=sanitizeCandidates(candidatesIn);
+  if(candidatesIn.length>0 && (dryRun || explicit.length===0))return noDeleteResult(req,res,ctx,dryRun,explicit);
+  return withOwnedUiTurn(ctx,req,res,async owner=>{
+    let candidates=explicit;
+    if(candidatesIn.length===0) {
+      const listed=typeof owner.view.listSoloChats==='function'
+        ? await owner.call('listSoloChats'):{mode:'unsupported',chats:[],count:0};
+      if(!Array.isArray(listed.chats))return ctx._json(req,res,{
+        error:'solo_chats_unavailable',mode:listed.mode,reason:listed.reason || 'no_chats_returned',
+      },404);
+      candidates=sanitizeCandidates(listed.chats.filter(c=>isQueueProbeChatTitle(c?.title)),{observed:true});
     }
-    candidates = listed.chats
-      .filter(c => typeof c.title === 'string' && isQueueProbeChatTitle(c.title))
-      .map(c => ({ index: c.index, title: c.title }));
-  }
-  // Sanitize candidates: only allow {index:number, title:string}
-  candidates = candidates
-    .map(c => ({
-      index: Number.isInteger(c && c.index) ? c.index : null,
-      title: typeof (c && c.title) === 'string' ? c.title : ''
-    }))
-    .filter(c => c.index !== null && c.title);
-
-  if (candidates.length === 0) {
-    return ctx._json(req, res, {
-      deleted: 0,
-      attempted: 0,
-      dryRun,
-      candidates: [],
-      message: 'no candidates to delete'
-    });
-  }
-
-  if (dryRun) {
-    return ctx._json(req, res, {
-      deleted: 0,
-      attempted: candidates.length,
-      dryRun: true,
-      candidates,
-      message: `dryRun=true; would attempt to delete ${candidates.length} candidate(s)`
-    });
-  }
-
-  await ctx._ensureConnection();
-  if (typeof ctx.driver.deleteSoloChats !== 'function') {
-    return ctx._json(req, res, {
-      error: 'driver_does_not_support_delete_solo_chats'
-    }, 501);
-  }
-  const result = await ctx.driver.deleteSoloChats({ candidates });
-  return ctx._json(req, res, {
-    deleted: result.deleted,
-    attempted: candidates.length,
-    dryRun: false,
-    attempts: result.attempts,
-    message: result.deleted === candidates.length
-      ? `deleted ${result.deleted}/${candidates.length} candidate(s)`
-      : `deleted ${result.deleted}/${candidates.length}; see attempts[] for failures`
-  }, result.deleted === candidates.length ? 200 : 207);
+    if(candidates.length===0 || dryRun)return noDeleteResult(req,res,ctx,dryRun,candidates);
+    if(typeof owner.view.deleteSoloChats!=='function')return ctx._json(req,res,{error:'driver_does_not_support_delete_solo_chats'},501);
+    const result=await owner.call('deleteSoloChats',{candidates});
+    return ctx._json(req,res,{deleted:result.deleted,attempted:candidates.length,dryRun:false,attempts:result.attempts,
+      message:result.deleted===candidates.length?`deleted ${result.deleted}/${candidates.length} candidate(s)`:
+        `deleted ${result.deleted}/${candidates.length}; see attempts[] for failures`,
+    },result.deleted===candidates.length?200:207);
+  });
 }
 
 function isQueueProbeChatTitle(title) {
   if (typeof title !== 'string') return false;
-  const t = title.toLowerCase();
-  return t.includes('wait for trae queue')
-    || t.includes('wait for queue')
-    || /^\s*queue\s*(probe|status|wait)/i.test(t);
+  // Do not automatically delete a legitimate task merely because its
+  // title mentions queues. Preserve only the exact historical probe labels.
+  return isGenericQueueProbeTask(title) || /^queue\s*(probe|status|wait)$/i.test(title.trim());
 }
 
 function isForeignQueueConversation(chat) {
@@ -273,6 +185,7 @@ function extractForeignSoloChatCandidates(soloChatsResult) {
   const candidates = chats.filter(isForeignQueueConversation)
     .map(chat => ({
       index: chat.index,
+      ...(typeof chat.sessionId==='string' && chat.sessionId?{sessionId:chat.sessionId}:{}),
       title: chat.title || '',
       text: chat.text || '',
       status: chat.status || null,
@@ -303,11 +216,12 @@ function clampInt(value, fallback, min, max) {
   return Math.min(max, Math.max(min, Math.floor(parsed)));
 }
 
-async function listCleanupCandidates(ctx) {
+async function listCleanupCandidates(ctx,owner) {
   let listResult;
   try {
-    listResult = await ctx.driver.listSoloChats();
+    listResult = await owner.call('listSoloChats');
   } catch (err) {
+    owner.check();
     const retryable = isRetryableCdpError(err, ctx);
     return {
       error: {
@@ -326,37 +240,36 @@ async function listCleanupCandidates(ctx) {
 }
 
 async function handleCleanupForeignQueue(req, res, ctx) {
-  const body = await parseBody(req);
+  const body=await parseBody(req);
+  let admitted=false;
   try {
-    await ctx._ensureConnection();
-  } catch (err) {
-    const retryable = isRetryableCdpError(err, ctx);
-    return ctx._json(req, res, {
-      error: 'Failed to ensure CDP connection for cleanup',
-      code: retryable ? 'CDP_DRIVER_NOT_READY' : 'CDP_CONNECTION_ERROR',
-      retryable,
-      details: String(err && err.message ? err.message : 'unknown error')
-    }, retryable ? 503 : 500);
+    return await withOwnedUiTurn(ctx,req,res,async owner=>{
+      admitted=true;
+      return cleanupForeignQueue(req,res,ctx,body,owner);
+    });
+  } catch(err) {
+    if(admitted || err?.code==='REQUEST_ABANDONED' || err?.code==='CDP_DISCONNECTED')throw err;
+    if(err?.code==='DRIVER_NOT_READY')return ctx._json(req,res,{
+      error:'CDP driver not initialized; TraeCN may not be reachable',code:'CDP_DRIVER_MISSING',ready:false,
+    },503);
+    const retryable=isRetryableCdpError(err,ctx);
+    return ctx._json(req,res,{
+      error:'Failed to ensure CDP connection for cleanup',
+      code:retryable?'CDP_DRIVER_NOT_READY':'CDP_CONNECTION_ERROR',retryable,
+      details:String(err && err.message?err.message:'unknown error'),
+    },retryable?503:500);
   }
+}
 
-  if (!ctx.driver) {
-    return ctx._json(req, res, {
-      error: 'CDP driver not initialized; TraeCN may not be reachable',
-      code: 'CDP_DRIVER_MISSING',
-      ready: false
-    }, 503);
-  }
-
-  if (typeof ctx.driver.listSoloChats !== 'function') {
-    return ctx._json(req, res, { error: 'driver does not support listSoloChats' }, 501);
-  }
+async function cleanupForeignQueue(req,res,ctx,body,owner) {
+  if(typeof owner.view.listSoloChats!=='function')return ctx._json(req,res,{error:'driver does not support listSoloChats'},501);
 
   const executeDelete = body.execute === true && body.dryRun !== true;
   const maxPasses = executeDelete ? clampInt(body.maxPasses, 1, 1, 20) : 1;
   const settleMs = clampInt(body.settleMs, 250, 0, 5000);
-  const canDelete = ctx.traeTarget?.workspaceKind !== 'agent' && typeof ctx.driver.deleteSoloChats === 'function';
+  const canDelete = ctx.traeTarget?.workspaceKind !== 'agent' && typeof owner.view.deleteSoloChats === 'function';
   const support = canDelete ? 'delete_supported' : 'delete_unsupported';
-  const first = await listCleanupCandidates(ctx);
+  const first = await listCleanupCandidates(ctx,owner);
   if (first.error) {
     return ctx._json(req, res, first.error.body, first.error.status);
   }
@@ -388,42 +301,49 @@ async function handleCleanupForeignQueue(req, res, ctx) {
   const passes = [];
   let deleted = 0;
   let latest = first.match;
-  for (let pass = 1; pass <= maxPasses; pass++) {
-    if (pass > 1) {
-      const next = await listCleanupCandidates(ctx);
-      if (next.error) {
-        return ctx._json(req, res, next.error.body, next.error.status);
+  try {
+    for (let pass = 1; pass <= maxPasses; pass++) {
+      if (pass > 1) {
+        const next = await listCleanupCandidates(ctx,owner);
+        if (next.error) {
+          return ctx._json(req, res, {...next.error.body,deleted,passes}, next.error.status);
+        }
+        latest = next.match;
       }
-      latest = next.match;
+      if (latest.candidates.length === 0) break;
+
+      let deleteResult;
+      try {
+        deleteResult = await owner.call('deleteSoloChats',{candidates:latest.candidates});
+      } catch (err) {
+        owner.check();
+        const retryable = isRetryableCdpError(err, ctx);
+        return ctx._json(req, res, {
+          error: 'Failed to delete Solo chats during cleanup',
+          code: retryable ? 'CDP_DRIVER_NOT_READY' : 'SOLO_DELETE_FAILED',
+          retryable,
+          details: err.message,
+          ready: !!(ctx.client && ctx.client.isConnected),
+          candidates: latest.candidates,deleted,passes
+        }, retryable ? 503 : 500);
+      }
+
+      const passDeleted = Number(deleteResult && deleteResult.deleted) || 0;
+      deleted += passDeleted;
+      passes.push({
+        pass,
+        matched: latest.candidates.length,
+        deleted: passDeleted,
+        attempts: Array.isArray(deleteResult && deleteResult.attempts) ? deleteResult.attempts : []
+      });
+
+      if (passDeleted === 0 || pass >= maxPasses) break;
+      if (settleMs > 0) await waitForGatewayDelay(ctx,settleMs);
+      owner.check();
     }
-    if (latest.candidates.length === 0) break;
-
-    let deleteResult;
-    try {
-      deleteResult = await ctx.driver.deleteSoloChats({ candidates: latest.candidates });
-    } catch (err) {
-      const retryable = isRetryableCdpError(err, ctx);
-      return ctx._json(req, res, {
-        error: 'Failed to delete Solo chats during cleanup',
-        code: retryable ? 'CDP_DRIVER_NOT_READY' : 'SOLO_DELETE_FAILED',
-        retryable,
-        details: err.message,
-        ready: !!(ctx.client && ctx.client.isConnected),
-        candidates: latest.candidates
-      }, retryable ? 503 : 500);
-    }
-
-    const passDeleted = Number(deleteResult && deleteResult.deleted) || 0;
-    deleted += passDeleted;
-    passes.push({
-      pass,
-      matched: latest.candidates.length,
-      deleted: passDeleted,
-      attempts: Array.isArray(deleteResult && deleteResult.attempts) ? deleteResult.attempts : []
-    });
-
-    if (passDeleted === 0 || pass >= maxPasses) break;
-    if (settleMs > 0) await sleep(settleMs);
+  } catch(error) {
+    if(error?.code!=='UI_CONTEXT_CHANGED')throw error;
+    return ctx._json(req,res,{error:error.message,code:error.code,deleted,passes,partial:true},409);
   }
 
   return ctx._json(req, res, {

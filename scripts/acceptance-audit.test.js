@@ -220,6 +220,7 @@ test('require-complete exits nonzero when real GLM-5.2 proof is missing', () => 
   assert.strictEqual(settingsControl.status, 'passed');
   const soloCleanup = report.results.find(entry => entry.name === 'solo_cleanup_full_scan');
   assert.strictEqual(soloCleanup.status, 'passed');
+  assert.strictEqual(soloCleanup.evidence.exactDeletionIdentity,true);
   const longQueue = report.results.find(entry => entry.name === 'real_long_queue_result_retrieval');
   assert.strictEqual(longQueue.status, 'missing');
 });

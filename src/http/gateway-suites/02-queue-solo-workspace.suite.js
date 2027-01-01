@@ -168,8 +168,8 @@ asyncTest('Gateway submits Solo chat task and captures chat target for result co
   };
   gateway.driver = {
     config: { queuePerTaskTimeoutMs: 1000 },
-    switchMode: async (mode) => calls.push(['switchMode', mode]),
-    newChat: async () => calls.push(['newChat']),
+    switchMode: async (mode) => { calls.push(['switchMode', mode]); return {success:true,currentMode:mode}; },
+    newChat: async () => { calls.push(['newChat']); return true; },
     sendMessage: async (task) => calls.push(['sendMessage', task]),
     checkQueueStatus: async () => ({ queued: true, running: false, queuePosition: 3, queueMessage: '排队中' }),
     getActiveSoloChat: async () => ({
@@ -203,7 +203,7 @@ asyncTest('Gateway rejects Solo submission when the requested project folder is 
   gateway._ensureBackgroundPolling = () => {};
   gateway.driver = {
     config: { queuePerTaskTimeoutMs: 1000 },
-    switchMode: async () => {},
+    switchMode: async () => ({success:true,currentMode:'solo'}),
     switchSoloChat: async () => ({ success: true, index: 0, title: 'Existing review' }),
     getWorkspaceContext: async () => ({ title: 'gemini-web-mcp', folderName: 'gemini-web-mcp' }),
     sendMessage: async () => { sent = true; }
@@ -239,7 +239,7 @@ asyncTest('Gateway uses projectPath as a workspace guard without injecting it in
   };
   gateway.driver = {
     config: { queuePerTaskTimeoutMs: 1000 },
-    switchMode: async () => {},
+    switchMode: async () => ({success:true,currentMode:'solo'}),
     switchSoloChat: async () => ({ success: true, index: 0, title: 'Existing review' }),
     getWorkspaceContext: async () => ({ title: 'TRAECNclaw', folderName: 'TRAECNclaw' }),
     sendMessage: async (message) => { sentMessage = message; },
