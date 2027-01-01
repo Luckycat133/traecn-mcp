@@ -4,9 +4,14 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { Readable } = require('stream');
-const TEST_QUEUE_PERSISTENCE_PATH = path.join(os.tmpdir(), 'traecnclaw-gateway-test-active-queue.json');
-const TEST_HISTORY_PERSISTENCE_PATH = path.join(os.tmpdir(), 'traecnclaw-gateway-test-history.json');
-const TEST_EVENT_PERSISTENCE_PATH = path.join(os.tmpdir(), 'traecnclaw-gateway-test-events.json');
+// Each test process owns its snapshot and writer lease. An interrupted or
+// earlier verification must never leave a shared fixed-path lock that a
+// later process interprets as somebody else's live task store.
+const TEST_ROOT = fs.mkdtempSync(path.join(os.tmpdir(),'traecn-gateway-suite-'));
+const TEST_QUEUE_PERSISTENCE_PATH = path.join(TEST_ROOT, 'traecnclaw-gateway-test-active-queue.json');
+const TEST_HISTORY_PERSISTENCE_PATH = path.join(TEST_ROOT, 'traecnclaw-gateway-test-history.json');
+const TEST_EVENT_PERSISTENCE_PATH = path.join(TEST_ROOT, 'traecnclaw-gateway-test-events.json');
+process.once('exit',()=>{try{fs.rmSync(TEST_ROOT,{recursive:true,force:true});}catch{/* test-owned fixture cleanup */}});
 process.env.TRAECN_ACTIVE_QUEUE_PERSISTENCE_PATH = TEST_QUEUE_PERSISTENCE_PATH;
 process.env.TRAECN_TASK_HISTORY_PERSISTENCE_PATH = TEST_HISTORY_PERSISTENCE_PATH;
 process.env.TRAECN_TASK_EVENT_PERSISTENCE_PATH = TEST_EVENT_PERSISTENCE_PATH;

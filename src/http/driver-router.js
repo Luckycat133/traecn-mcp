@@ -147,6 +147,21 @@ const DRIVER_SPEC = {
   command: COMMAND_ACTIONS
 };
 
+function validateDriverAction(name, params) {
+  const spec = Object.hasOwn(DRIVER_SPEC,name) ? DRIVER_SPEC[name] : null;
+  if (!spec) throw new TraeCNAutomationError(`Unknown driver: ${name}`, 'UNKNOWN_DRIVER', { name });
+  const action = params?.action;
+  if (typeof action !== 'string' || !action.trim()) {
+    throw new TraeCNAutomationError('action is required', 'MISSING_ACTION', { driver:name });
+  }
+  if (!Object.hasOwn(spec,action)) {
+    throw new TraeCNAutomationError(`Unknown action for ${name}: ${action}`, 'UNKNOWN_ACTION', {
+      driver:name, action, available:Object.keys(spec)
+    });
+  }
+  return { action, paramKeys:spec[action] };
+}
+
 class DriverRouter {
   constructor(domDriver) {
     if (!domDriver) throw new Error('DriverRouter requires a DomDriver instance');
@@ -174,36 +189,24 @@ class DriverRouter {
    * @param {object} params `{action, ...positionalArgs}`
    * @returns {Promise<*>} Result from the driver method.
    */
-  async invoke(name, params) {
-    const spec = DRIVER_SPEC[name];
-    if (!spec) {
-      throw new TraeCNAutomationError(`Unknown driver: ${name}`, 'UNKNOWN_DRIVER', { name });
-    }
-    const driver = this._getDriver(name);
-    if (!driver) {
-      throw new TraeCNAutomationError(`Driver not initialized: ${name}`, 'DRIVER_NOT_READY', { name });
-    }
-    const { action, ...rest } = params || {};
-    if (!action) {
-      throw new TraeCNAutomationError('action is required', 'MISSING_ACTION', { driver: name });
-    }
-    const paramKeys = spec[action];
-    if (!paramKeys) {
-      throw new TraeCNAutomationError(`Unknown action for ${name}: ${action}`, 'UNKNOWN_ACTION', { driver: name, action, available: Object.keys(spec) });
-    }
+  async invoke(name, params, { wrapDriver = identity => identity } = {}) {
+    const { action, paramKeys } = validateDriverAction(name,params);
+    const child = this._getDriver(name);
+    if (!child) throw new TraeCNAutomationError(`Driver not initialized: ${name}`, 'DRIVER_NOT_READY', { name });
+    const driver = wrapDriver(child);
     const fn = driver[action];
     if (typeof fn !== 'function') {
-      throw new TraeCNAutomationError(`Driver ${name} has no method: ${action}`, 'METHOD_MISSING', { driver: name, action });
+      throw new TraeCNAutomationError(`Driver ${name} has no method: ${action}`, 'METHOD_MISSING', { driver:name,action });
     }
-    const args = paramKeys.map(k => k in rest ? rest[k] : undefined);
-    return await fn.call(driver, ...args);
+    const args = paramKeys.map(key => Object.hasOwn(params,key) ? params[key] : undefined);
+    return fn.call(driver,...args);
   }
 
   listActions(name) {
-    const spec = DRIVER_SPEC[name];
+    const spec = Object.hasOwn(DRIVER_SPEC,name) ? DRIVER_SPEC[name] : null;
     if (!spec) return [];
     return Object.entries(spec).map(([action, params]) => ({ action, params }));
   }
 }
 
-module.exports = { DriverRouter, DRIVER_SPEC };
+module.exports = { DriverRouter, DRIVER_SPEC, validateDriverAction };

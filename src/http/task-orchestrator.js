@@ -56,7 +56,7 @@ class TaskOrchestrator {
     this.taskStoreUnavailable = taskStoreUnavailable;
   }
 
-  createQueuedTask(body = {}, queueStatus = {}, { deferPersistence = false, batchOwner = null } = {}) {
+  createQueuedTask(body = {}, queueStatus = {}, { deferPersistence = false, batchOwner = null, legacySessionSubmission = false, legacyDirect = false, initialModelProbe = null } = {}) {
     if (this.isGenericQueueProbeTask(body && body.task)) {
       throw TraeCNAutomationError.invalidInput(
         'task',
@@ -113,7 +113,7 @@ class TaskOrchestrator {
       }
       this.taskHistoryStore.ensureTask(historyTaskId, body.task, { status:'queued', metadata });
     } else {
-      historyTaskId = this.taskHistoryStore.createTask(null, body.task, { metadata });
+      historyTaskId = this.taskHistoryStore.createTask(body.sessionId || null, body.task, { metadata });
     }
 
     const driverConfig = this.getDriverConfig() || {};
@@ -127,6 +127,8 @@ class TaskOrchestrator {
       taskId: historyTaskId,
       sessionId:
         typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : null,
+      ...(legacySessionSubmission && body.sessionId ? {legacySessionSubmission:true} : {}),
+      ...(legacyDirect ? {legacyDirect:true} : {}),
       idempotencyKey:
         typeof body.idempotencyKey === 'string' && body.idempotencyKey.trim()
           ? body.idempotencyKey.trim()
@@ -169,9 +171,9 @@ class TaskOrchestrator {
       queueMessage: queueStatus.queueMessage || queueStatus.message || null,
       fallbackModels,
       modelProbeIntervalMs,
-      lastModelProbeAt: null,
-      nextModelProbeAt: fallbackModels.length > 0 ? now : null,
-      modelProbeResults: [],
+      lastModelProbeAt: initialModelProbe?.lastModelProbeAt || null,
+      nextModelProbeAt: initialModelProbe?.nextModelProbeAt ?? (fallbackModels.length > 0 ? now : null),
+      modelProbeResults: Array.isArray(initialModelProbe?.results) ? initialModelProbe.results : [],
       result: null,
       error: null,
       reviewDecision: null,

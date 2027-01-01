@@ -141,6 +141,10 @@ function dispatchCancellation(gateway, taskId) {
 }
 
 function storageOnlyPolling(gateway, calls) {
+  // A retained persistence checkpoint can now start the real poller as
+  // soon as its native owner yields. Explicitly take over that fixture's
+  // timer before installing the manually-driven storage-only probe.
+  gateway._stopBackgroundPolling();
   let runProbe;
   gateway._setInterval = callback => { runProbe = callback; return { unref() {} }; };
   gateway._ensureConnection = async () => { calls.connection++; };
@@ -461,7 +465,7 @@ asyncTest('late delegate rejection retains the submitted identity when error per
   gateway._clearTimeout = clearImmediate;
   gateway.driver = {
     checkQueueStatus: async () => ({ queued: false, running: false, canSubmit: true }),
-    delegate: () => { modelCalls++; return new Promise((_resolve, reject) => { rejectDelegate = reject; }); }
+    delegate: async (_task,options) => { modelCalls++; await options.onSubmitted(); return new Promise((_resolve,reject)=>{rejectDelegate=reject;}); }
   };
   try {
     const request = Readable.from([JSON.stringify({ task: 'original late delegate failure' })]);
@@ -472,11 +476,12 @@ asyncTest('late delegate rejection retains the submitted identity when error per
     rejectDelegate(new Error('captured late model error'));
     await new Promise(resolve => setImmediate(resolve));
     await new Promise(resolve => setImmediate(resolve));
-    assert.strictEqual(task.error, 'captured late model error');
+    assert.match(task.error, /Native task result was not confirmed/);
     assert.deepStrictEqual(task.statePersistencePending, { previousStatus: 'executing', status: 'error' });
     assert.strictEqual(service.taskLocks.has(task.taskId), false);
     assert.strictEqual(events.events.length, 0);
     assert.strictEqual(modelCalls, 1);
+    assert.ok(gateway.pollingTimer, 'retained state automatically schedules persistence recovery');
     failWrites = false;
     const calls = { connection: 0, model: 0 };
     await storageOnlyPolling(gateway, calls)();

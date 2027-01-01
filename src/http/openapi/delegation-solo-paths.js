@@ -39,7 +39,7 @@ function buildFallbackModelProperties() {
   };
 }
 
-const LEGACY_TASK_RETRY = 'Stable key for one legacy task intent; accepted tracked tasks retain their identity across restart. Synchronous responses and uncertain direct sends before tracked acceptance are protected for five minutes in the running gateway. Use /api/tasks/submit for fully durable managed submission.';
+const LEGACY_TASK_RETRY = 'Stable key for one legacy task intent; accepted tracked tasks retain their identity across restart. A native direct send is checkpointed before dispatch; the 180-second synchronous observation window can end while the original task remains exclusively owned. Use the same key or task ID, not a second prompt.';
 const LEGACY_RETRY_ERRORS = {
   '400': 'Invalid request body or Idempotency-Key',
   '409': 'Different intent, original request in progress, or original result unavailable; do not resend with another key',
@@ -61,6 +61,8 @@ function legacyTaskResultResponses() {
     }),
     ...descResponses({
       '202': 'Tracked task accepted (taskId supplied), or retryable queue advice without a task identity',
+      '404': 'Named logical session is not available',
+      '504': 'The original native submission or result was not confirmed; inspect its task identity before retrying',
       ...LEGACY_RETRY_ERRORS,
     }),
   };
@@ -75,12 +77,12 @@ function buildDelegationAndSoloPaths() {
           projectPath: {
             type: 'string',
             description:
-              'Optional workspace guard. The path must match the project open in TraeCN.',
+              'Optional session workspace binding. The path must match the project open in TraeCN.',
           },
         }),
         responses: {
           '201': jsonObjectResponse('Session created', {
-            sessionId: { type: 'string' },
+            sessionId: { type:'string',description:'Existing logical gateway session; optional for standalone delegation.' },
             createdAt: { type: 'string' },
           }),
           ...descResponses(LEGACY_RETRY_ERRORS),
@@ -116,10 +118,14 @@ function buildDelegationAndSoloPaths() {
         requestBody: jsonObjectBody(
           {
             task: { type: 'string', description: 'The task to delegate' },
+            sessionId: { type:'string',description:'If supplied, must equal the route sessionId.' },
+            background: { type:'boolean',default:false },
+            reviewRequired: { type:'boolean',default:false },
+            autoContinue: { type:'boolean',default:false },
             projectPath: {
               type: 'string',
               description:
-                'Optional workspace guard. The path must match the project open in TraeCN; it is never added to the model prompt.',
+                'Optional workspace guard. A bound session workspace is inherited and cannot be replaced by a different request path; it is never added to the model prompt.',
             },
             includeProcessText: {
               type: 'boolean',
@@ -249,7 +255,7 @@ function buildDelegationAndSoloPaths() {
       ),
     },
     '/api/delegate': {
-      post: authedOp('Delegate a task (auto-creates session)', 'delegate', {
+      post: authedOp('Delegate a task through the gateway (optional existing session)', 'delegate', {
         parameters: [retryKey(LEGACY_TASK_RETRY)],
         requestBody: jsonObjectBody(
           {
@@ -288,7 +294,7 @@ function buildDelegationAndSoloPaths() {
             sessionId: {
               type: 'string',
               description:
-                'Logical session to append the user prompt and eventual assistant result to',
+                'Existing logical gateway session to append one accepted task and its authoritative result to',
             },
             chatId: { type: 'string', description: 'Optional chat ID for notification callback' },
             soloChat: soloChatTargetSchema(

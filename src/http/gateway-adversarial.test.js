@@ -192,7 +192,7 @@ asyncTest(
       gateway.sessions.set(sessionId, {
         id: sessionId,
         createdAt: new Date().toISOString(),
-        messages: [{ role: 'user', content: 'Build report' }],
+        messages: [],
       });
 
       let resolveDelegate;
@@ -203,7 +203,8 @@ asyncTest(
         async checkQueueStatus() {
           return { queued: false, running: false, canSubmit: true };
         },
-        delegate() {
+        async delegate(_task,options) {
+          await options.onSubmitted();
           return new Promise((resolve) => {
             resolveDelegate = resolve;
           });
@@ -269,7 +270,7 @@ asyncTest(
 );
 
 asyncTest(
-  'delegate sync-timeout fallback releases task lock immediately if persistence throws before settlement attaches',
+  'legacy delegation releases task lock and cannot send if its pre-dispatch persistence fails',
   async () => {
     const { gateway, cleanup } = createIsolatedGateway();
     try {
@@ -288,8 +289,10 @@ asyncTest(
       gateway._setTimeout = (cb, delay) =>
         originalSetTimeout(cb, delay === 180000 ? 1 : delay);
 
+      let sends=0;
+      gateway.driver.delegate=async()=>{sends++;return {text:'must not send',stable:true};};
       gateway._persistActiveQueue = () => {
-        throw new Error('simulated mid-handoff persistence failure');
+        throw new Error('simulated pre-dispatch persistence failure');
       };
 
       const { req, res } = makeReqRes({}, '/api/delegate-async', 'POST', {
@@ -297,9 +300,10 @@ asyncTest(
       });
       await assert.rejects(
         () => gateway._handleDelegateAsync(req, res),
-        /simulated mid-handoff persistence failure/
+        error=>error.code==='TASK_STORE_UNAVAILABLE'
       );
       assert.strictEqual(gateway.taskLocks.size, 0, 'no orphaned task lock may remain');
+      assert.strictEqual(sends,0,'unconfirmed dispatch checkpoint must not reach native send');
     } finally {
       cleanup();
     }

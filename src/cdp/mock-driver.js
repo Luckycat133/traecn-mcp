@@ -151,8 +151,11 @@ class MockDriver extends DomDriver {
     };
   }
 
-  async delegate(task) {
+  async delegate(task, options = {}) {
+    options.check?.();
     this.sentMessages.push(task);
+    await options.onSubmitted?.();
+    if (options.shouldStop?.()) return {text:'',stable:false,interrupted:true};
     return this.collectResponse();
   }
 

@@ -30,17 +30,19 @@ asyncTest('Gateway recovers review-gate persistence into awaiting_review result'
   assert.ok(recovered.text.includes('审查结果内容'));
 });
 
-asyncTest('Gateway sync delegate_async recovers review gate into awaiting_review task', async () => {
+asyncTest('Gateway acknowledged sync delegate_async recovers its review gate into awaiting_review task', async () => {
   const gateway = new Gateway();
   gateway.mockBridge = true;
   gateway.driver = {
     config: { queuePerTaskTimeoutMs: 1234 },
     checkQueueStatus: async () => ({ queued: false, running: false, canSubmit: false }),
-    delegate: async () => {
-      throw new Error('Task review gate blocked new chat: review_gate_persisted');
+    delegate: async (_task,options) => {
+      await options.onSubmitted();
+      throw new Error('Owned response stopped at review gate');
     }
   };
   gateway._ensureConnection = async () => {};
+  gateway._captureTaskSoloChat = async task => {task.soloChat={sessionId:'owned-review-fixture'};};
   gateway._recoverAwaitingReviewFromGate = async () => ({
     text: 'Findings\nP2 src/http/gateway.js: review gate recovery returned a concrete actionable finding with enough detail to be reviewable by the caller.',
     stable: true,
@@ -339,7 +341,7 @@ asyncTest('Gateway delegate-async executes immediately when fallback probe finds
       currentModel = model;
       return { success: true, model, switchResult: 'clicked: ' + model };
     },
-    delegate: async () => ({ text: 'review done', stable: true, elapsedMs: 10, timedOut: false })
+    delegate: async (_task,options) => {await options.onSubmitted();return { text:'review done',stable:true,elapsedMs:10,timedOut:false };}
   };
   gateway._ensureConnection = async () => {};
 
@@ -371,6 +373,7 @@ asyncTest('Gateway delegate-async executes immediately when fallback probe finds
 
 asyncTest('Gateway sync delegate returns background task immediately when model is queued', async () => {
   const gateway = new Gateway();
+  gateway.mockBridge = true;
   gateway.driver = {
     config: { queuePerTaskTimeoutMs: 1000 },
     checkQueueStatus: async () => ({
@@ -429,13 +432,15 @@ asyncTest('Gateway sync delegate timeout converts submitted request to tracked b
   gateway.driver = {
     config: { queuePerTaskTimeoutMs: 1000 },
     checkQueueStatus: async () => ({ queued: false, running: false, canSubmit: true, currentModel: 'DeepSeek-V4-Pro' }),
-    delegate: async (task) => {
+    delegate: async (task,options) => {
       delegatedPrompt = task;
+      await options.onSubmitted();
       return delegatePromise;
     }
   };
   gateway._ensureConnection = async () => {};
   gateway._setTimeout = (callback) => setTimeout(callback, 0);
+  gateway._captureTaskSoloChat=async task=>{task.soloChat={sessionId:'timeout-owned-fixture'};};
   gateway.taskHistoryStore = {
     createTask: () => 'task_timeout_background',
     recordStep: () => {},
@@ -486,12 +491,13 @@ asyncTest('Gateway sync delegate keeps collecting incomplete review output in ba
   gateway.driver = {
     config: { queuePerTaskTimeoutMs: 1000 },
     checkQueueStatus: async () => ({ queued: false, running: false, canSubmit: true, currentModel: 'DeepSeek-V4-Pro' }),
-    delegate: async () => ({
+    delegate: async (_task,options) => { await options.onSubmitted(); return {
       text: '好，让我来 review 这个 TRAECNclaw 项目。 0/5 已完成 了解项目结构和架构 审查核心代码：gateway.js 总结发现的问题和建议 审查安全和配置 审查测试质量',
       stable: true,
       elapsedMs: 15341
-    })
+    }; }
   };
+  gateway._captureTaskSoloChat=async task=>{task.soloChat={sessionId:'partial-owned-fixture'};};
   gateway._ensureConnection = async () => {};
   gateway._ensureBackgroundPolling = () => {};
 
@@ -515,7 +521,7 @@ asyncTest('Gateway sync delegate keeps collecting incomplete review output in ba
 
   assert.strictEqual(responseStatus, 202);
   assert.strictEqual(responseData.status, 'executing');
-  assert.match(responseData.message, /后台继续收集/);
+  assert.match(responseData.message, /继续追踪/);
   const task = gateway.taskQueue.get(responseData.taskId);
   assert.strictEqual(task.status, 'executing');
   assert.strictEqual(task.submittedToTrae, true);

@@ -379,7 +379,10 @@ async function switchAgent(driver, agentName) {
  * - IDE: no sidebar toggle needed, tracks task via chat panel.
  */
 async function delegate(driver, task, options = {}) {
-  await driver.newChat();
+  options.check?.();
+  const opened = await driver.newChat();
+  options.check?.();
+  if (opened === false || opened?.success === false) throw TraeCNAutomationError.freshChatFailed('native new chat was not confirmed');
   driver._invalidateModeCache();
 
   const modeInfo = await driver.detectMode();
@@ -455,8 +458,12 @@ async function delegate(driver, task, options = {}) {
     return { text: '', stable: false, elapsedMs: 0, needsApproval: true, question: dialogBefore.question, dialogType: dialogBefore.dialogType };
   }
 
+  options.check?.();
   await driver.sendMessage(effectiveTask);
-  const response = await driver.collectResponse();
+  const expectedSessionId = await options.onSubmitted?.();
+  if (options.shouldStop?.()) return {text:'',stable:false,interrupted:true};
+  options.check?.();
+  const response = await driver.collectResponse({expectedTask:effectiveTask,expectedSessionId,shouldStop:options.shouldStop});
 
   if (response && response.text) {
     driver._lastTaskText = response.text;

@@ -302,9 +302,11 @@ async function switchToTaskSoloChat(ctx, task, action = 'operate') {
   return result;
 }
 
-async function captureTaskSoloChat(ctx, task) {
-  if (isInactiveBackgroundTask(ctx, task) || !ctx.driver || typeof ctx.driver.getActiveSoloChat !== 'function') return null;
-  const snapshot = await ctx.driver.getActiveSoloChat();
+async function captureTaskSoloChat(ctx, task, {driver=ctx.driver,check}={}) {
+  check?.();
+  if (isInactiveBackgroundTask(ctx, task) || !driver || typeof driver.getActiveSoloChat !== 'function') return null;
+  const snapshot = await driver.getActiveSoloChat();
+  check?.();
   if (isInactiveBackgroundTask(ctx, task)) return null;
   const active = snapshot?.active || null;
   if (!active) return null;

@@ -8,6 +8,7 @@
 
 const crypto = require('crypto');
 const { TraeCNAutomationError } = require('../cdp/errors');
+const { hasStableSubmissionBinding } = require('./task-lifecycle-guards');
 const { interactionContentFingerprint } = require('./interaction-checkpoint');
 
 async function finalizeBackgroundTask(ctx, taskId, task, status, payload = {}) {
@@ -121,6 +122,15 @@ async function commitBackgroundTaskState(ctx, taskId, task, status, payload = {}
     throw persistenceError;
   }
 
+  const acknowledgedCancellation = status==='cancelled' && task.cancelRequested===true &&
+    previousStatus==='executing' && task.submittedToTrae===true;
+  if (acknowledgedCancellation && task.legacyDirect && !hasStableSubmissionBinding(task) &&
+      !Object.prototype.hasOwnProperty.call(task,'stopResult')) {
+    // Local cancellation is durable, but a missing native identity is not
+    // authority to stop whichever conversation happens to be visible.
+    task.stopResult={success:false,reason:'native_identity_unconfirmed'};
+    ctx._persistActiveQueue();
+  }
   const needsNativeStop =
     status === 'cancelled' &&
     task.cancelRequested === true &&

@@ -1,16 +1,21 @@
 'use strict';
 
 /**
- * Delegate-async handler — the heavyweight submit endpoint for
- * background-eligible tasks.
+ * One owner for the legacy delegate aliases and the path-scoped session
+ * adapter. Direct compatibility responses still support 200 and the original
+ * 180-second observation window, but native dispatch always starts from a
+ * durable task checkpoint and never leaves the shared desktop turn unowned.
  */
 
 const { parseBody } = require('../request-gate');
 const { legacyTaskBody, markIdempotencyEffect } = require('../response-idempotency');
 const { isGenericQueueProbeTask } = require('../../shared/utils');
 const discovery = require('../../cdp/discovery');
-const { notifyOpenClaw, formatResult } = require('../task-notify');
 const { TraeCNAutomationError } = require('../../cdp/errors');
+const { withOwnedUiTurn, ensureGatewayActive, ensureRequestActive, uiError } = require('../ui-turn-ownership');
+const { resolveLegacySession, verifyLegacySession } = require('../legacy-session-scope');
+const { safeErrorMessage } = require('../error-mapping');
+const { isInactiveBackgroundTask, hasStableSubmissionBinding } = require('../task-lifecycle-guards');
 
 const ROUTES = [
   { method: 'POST', path: '/api/tasks/delegate', handler: '_handleDelegateAsync', idempotency: 'legacy-task', requiresAuth: true, requiresRateLimit: true, requiresBody: true },
@@ -18,13 +23,13 @@ const ROUTES = [
   { method: 'POST', path: '/api/delegate-async', handler: '_handleDelegateAsync', idempotency: 'legacy-task', requiresAuth: true, requiresRateLimit: true, requiresBody: true },
 ];
 
-function buildFallbackQueuedTaskBody(
-  body,
-  { chatId, includeProcessText, followupTasks, fallbackModels, modelProbeIntervalMs }
-) {
+const SYNC_TIMEOUT_MS = 180000;
+const response = (data, status) => ({ data, status });
+
+function buildFallbackQueuedTaskBody(body, { chatId, includeProcessText, followupTasks, fallbackModels, modelProbeIntervalMs }) {
   return {
     task: body.task,
-    ...(body.idempotencyKey ? { idempotencyKey: body.idempotencyKey, idempotencyFingerprint: body.idempotencyFingerprint } : {}),
+    ...(body.idempotencyKey ? { idempotencyKey:body.idempotencyKey, idempotencyFingerprint:body.idempotencyFingerprint } : {}),
     sessionId: body.sessionId,
     projectPath: body.projectPath,
     reviewRequired: body.reviewRequired === true,
@@ -38,6 +43,8 @@ function buildFallbackQueuedTaskBody(
     soloChatIndex: body.soloChatIndex,
     soloChatTitleIncludes: body.soloChatTitleIncludes,
     soloChatTextIncludes: body.soloChatTextIncludes,
+    desiredMode:body.desiredMode,
+    desiredModel:body.desiredModel,
     newConversation: body.newChat !== false && body.newConversation !== false,
     includeProcessText,
     notifyUrl: body.notifyUrl,
@@ -49,356 +56,350 @@ function buildFallbackQueuedTaskBody(
   };
 }
 
-async function handleDelegateAsync(req, res, ctx) {
-  const ensureActive = () => {
-    if (ctx._shutdownInProgress) throw TraeCNAutomationError.cdpDisconnected('Gateway is shutting down');
-  };
-  const body = legacyTaskBody(req, await parseBody(req));
-  ensureActive();
-  if (isGenericQueueProbeTask(body && body.task)) {
-    return ctx._json(req, res, {
-      error: 'generic_queue_probe_task_rejected',
-      message: 'Do not send queue probe prompts to Trae. Use /api/queue-status, /api/preflight, or wait_task for local waiting.'
-    }, 400);
-  }
-  if (!body.task) {
-    return ctx._json(req, res, { error: 'task is required' }, 400);
-  }
-  if (typeof body.task !== 'string' || body.task.length > 100000) {
-    return ctx._json(req, res, { error: 'task must be a string with max 100000 characters' }, 400);
-  }
+function taskStoreError(ctx, task, message) {
+  const error = TraeCNAutomationError.taskStoreUnavailable(ctx.taskQueueService.getPersistenceHealth?.() || {});
+  error.message = message;
+  if (task) error.details = { ...error.details, taskId:task.taskId };
+  return error;
+}
 
-  const chatId = body.chatId || null;
-  const includeProcessText = body.includeProcessText === true;
-  const waitForQueue = body.waitForQueue !== false;
-  const fallbackModels = ctx._normalizeFallbackModels(body.fallbackModels, body.autoModelFallback === true);
-  const modelProbeIntervalMs = ctx._modelProbeIntervalMs(body.modelProbeIntervalMs);
-  await ctx._ensureConnection();
-  ensureActive();
-  await ctx._assertProjectWorkspace(body.projectPath);
-  ensureActive();
+function acceptTask(ctx, body, queueStatus, scope, { direct = false,initialModelProbe = null } = {}) {
+  verifyLegacySession(ctx, scope);
+  const task = ctx._createQueuedTask(body,queueStatus,{
+    legacySessionSubmission:Boolean(scope.sessionId),legacyDirect:direct,initialModelProbe,
+  });
+  if (scope.sessionId) ctx._appendSessionMessage(scope.sessionId,{
+    role:'user',content:body.task,taskId:task.taskId,
+  });
+  return task;
+}
+
+function queueDetails(queueStatus, state, queueMessage) {
+  return {
+    state,
+    currentModel:queueStatus.currentModel || '',
+    queuePosition:queueStatus.queuePosition,
+    queueEstimatedWait:queueStatus.queueEstimatedWait,
+    queueMessage:queueMessage || queueStatus.queueMessage ||
+      (queueStatus.running ? '模型正在执行其他任务' : '模型排队中'),
+  };
+}
+
+function managedResponse(task, queueStatus, message) {
+  return response({
+    taskId:task.taskId,status:task.status,
+    queueDetails:queueDetails(queueStatus,queueStatus.running?'running':'queued',task.queueMessage),
+    reviewRequired:task.reviewRequired,autoContinue:task.autoContinue===true,
+    followupCount:task.followupTasks.length,
+    modelProbeResults:task.modelProbeResults || [],
+    nextModelProbeAt:task.nextModelProbeAt || null,
+    message,model:queueStatus.currentModel,
+  },202);
+}
+
+function ownedResultResponse(task, result, body) {
+  if (task.statePersistencePending || task.cancelPersistencePending || task.acceptancePersistencePending) {
+    return response({taskId:task.taskId,status:'unconfirmed',code:'TASK_STORE_UNAVAILABLE',error:'Task state persistence could not be confirmed; retry using the same task identity.'},503);
+  }
+  result ||= task.result || {};
+  const reviewWorkflow = body.reviewRequired === true || task.followupTasks.length > 0;
+  if (task.status === 'done' && !reviewWorkflow) {
+    return response({
+      taskId:task.taskId,status:'done',text:result.text,
+      stable:result.stable,elapsedMs:result.elapsedMs,timedOut:result.timedOut || false,
+      needsApproval:result.needsApproval || false,question:result.question || '',
+      ...(body.includeProcessText === true && result.processText ? {processText:result.processText} : {}),
+    });
+  }
+  if (task.status === 'error' || task.status === 'queue_timeout') {
+    return response({
+      taskId:task.taskId,status:task.status,error:task.error || 'Trae returned an incomplete or failed result',
+      reviewRequired:task.reviewRequired,followupCount:task.followupTasks.length,
+      ...(result?.text ? {resultPreview:result.text.slice(0,500)} : {}),
+    },504);
+  }
+  if (task.status === 'cancelled') {
+    return response({taskId:task.taskId,status:'cancelled',error:'Task was cancelled.'},409);
+  }
+  return response({
+    taskId:task.taskId,status:task.status,submittedToTrae:task.submittedToTrae === true,
+    reviewRequired:task.reviewRequired,followupCount:task.followupTasks.length,
+    message: task.status === 'approval_required' ? 'Trae 结果需要先处理确认弹窗'
+      : task.status === 'awaiting_review' ? 'Trae 已完成，等待人工审查'
+        : 'Trae 请求由网关继续追踪。用 traecn_task_status 查询进度',
+    resultPreview:(result?.text || '').slice(0,500),
+  },202);
+}
+
+async function executeDirect(ctx, req, body, scope, owner, queueStatus, publish, publishError, initialModelProbe) {
+  const task = acceptTask(ctx,body,{...queueStatus,queued:false,running:false,queueMessage:'legacy synchronous execution'},scope,{direct:true,initialModelProbe});
+  if (!ctx.taskQueueService.tryAcquire(task.taskId)) {
+    throw taskStoreError(ctx,task,'The accepted task could not acquire its native execution owner.');
+  }
+  let timer;
+  let publishedTimeout = false;
+  try {
+    owner.check();
+    // The active snapshot is the dispatch authority. A crash between this
+    // checkpoint and the native acknowledgement must never resubmit an
+    // unconfirmed attempt. A rejected write must not reach the composer.
+    task.status='executing';
+    task.queueState='running';
+    task.submissionPending=true;
+    let checkpoint=false;
+    try { checkpoint=ctx._persistActiveQueue()===true; }
+    catch { /* preserve the accepted task identity, fail closed below */ }
+    if (!checkpoint) {
+      task.status='queued';
+      delete task.submissionPending;
+      task.acceptancePersistencePending=true;
+      throw taskStoreError(ctx,task,'The task was accepted, but its native dispatch checkpoint could not be confirmed. Retry with the same key.');
+    }
+    ctx._syncTaskHistoryMirror(task);
+    ctx.wsHandler?.notifyTaskStatusChange(task.taskId,task);
+    owner.check();
+    const shouldStop = () => !owner.isCurrent() || isInactiveBackgroundTask(ctx,task);
+    const check = () => {
+      owner.check();
+      if (isInactiveBackgroundTask(ctx,task)) throw uiError('TASK_INACTIVE','The task is no longer active.');
+    };
+
+    let acknowledged=false;
+    const onSubmitted=async()=>{
+      // Only an explicit acknowledgement from the owning native send
+      // advances submission state; an HTTP timeout is not evidence of send.
+      if (acknowledged) return task.soloChat?.sessionId || null;
+      owner.check();
+      acknowledged=true;
+      task.submittedToTrae=true;
+      task.submittedAt=Date.now();
+      if (isInactiveBackgroundTask(ctx,task)) {
+        if (!ctx._shutdownInProgress) ctx._persistActiveQueue();
+        return null;
+      }
+      if (ctx._persistActiveQueue()!==true) {
+        throw taskStoreError(ctx,task,'Native submission acknowledgement could not be durably confirmed.');
+      }
+      try {
+        await ctx._captureTaskSoloChat(task,{driver:owner.view,check:owner.check});
+      } catch (error) {
+        owner.check();
+        console.warn('[Delegate] Original conversation capture unavailable:', safeErrorMessage(error));
+      }
+      owner.check();
+      if (isInactiveBackgroundTask(ctx,task)) return null;
+      if (!hasStableSubmissionBinding(task) && !ctx.mockBridge && ctx.traeTarget?.workspaceKind==='agent') {
+        throw uiError('NATIVE_CONVERSATION_UNCONFIRMED','Trae acknowledged submission but its native conversation could not be bound. Inspect the original task before retrying.');
+      }
+      if (hasStableSubmissionBinding(task)) {
+        delete task.submissionPending;
+        if (ctx._persistActiveQueue()!==true) {
+          task.submissionPending=true;
+          throw taskStoreError(ctx,task,'Native conversation binding could not be durably confirmed.');
+        }
+      }
+      ctx._syncTaskHistoryMirror(task);
+      return task.soloChat?.sessionId || null;
+    };
+
+    check();
+    markIdempotencyEffect(req);
+    const native = Promise.resolve().then(()=>{
+      check();
+      return owner.view.delegate(task.task,{check,onSubmitted,shouldStop});
+    }).then(value=>({value}),error=>({error,failed:true}));
+    const deadline = new Promise((resolve,reject)=>{
+      timer=ctx._setTimeout(()=>resolve({timeout:true}),SYNC_TIMEOUT_MS,reject);
+    });
+    let settled;
+    try { settled=await Promise.race([native,deadline]); }
+    catch (error) {
+      // Shutdown may abort the observer while native work still owns the UI.
+      // Publish the error promptly but keep this exclusive turn until native
+      // work really settles. The background poll cannot overtake it either.
+      publishError(error);
+      settled=await native;
+    } finally {
+      if (timer) ctx._clearTimeout(timer);
+      timer=null;
+    }
+    if (settled.timeout) {
+      publishedTimeout=true;
+      publish(response({
+        taskId:task.taskId,status:task.status,submittedToTrae:task.submittedToTrae===true,
+        reviewRequired:task.reviewRequired,followupCount:task.followupTasks.length,
+        message:'同步观察时间已用尽，原任务继续由网关追踪。用 traecn_task_status 查询进度',
+      },202));
+      settled=await native;
+    }
+    if (ctx._shutdownInProgress) throw TraeCNAutomationError.cdpDisconnected('Gateway is shutting down');
+    if (isInactiveBackgroundTask(ctx,task)) return ownedResultResponse(task,null,body);
+
+    if (!owner.isCurrent()) {
+      await ctx._finalizeBackgroundTask(task.taskId,task,'error',{
+        error:'The original TraeCN connection changed during this task; inspect the original task before retrying.',
+      });
+      return response({taskId:task.taskId,status:'error',code:'UI_CONTEXT_CHANGED',error:task.error},409);
+    }
+
+    let result=settled.value;
+    if (settled.failed) {
+      // Recovery must belong to an acknowledged native turn, not an
+      // unrelated pre-existing review gate in the active window.
+      if (acknowledged && hasStableSubmissionBinding(task)) {
+        result=await ctx._recoverAwaitingReviewFromGate(task,{driver:owner.view,check:owner.check});
+        owner.check();
+      }
+      if (!result) {
+        await ctx._finalizeBackgroundTask(task.taskId,task,'error',{
+          error: task.submittedToTrae ? 'Native task result was not confirmed. Inspect the original task before retrying.'
+            : 'Native submission was not confirmed. Inspect the original task before retrying.',
+        });
+        return ownedResultResponse(task,null,body);
+      }
+    }
+    if (!acknowledged) {
+      await ctx._finalizeBackgroundTask(task.taskId,task,'error',{
+        error:'Native submission was not acknowledged; no result can be attributed to this task.',
+      });
+      return ownedResultResponse(task,null,body);
+    }
+    owner.check();
+    await ctx._finalizeCollectedBackgroundResult(task.taskId,task,result,{driver:owner.view,check:owner.check});
+    // A verified durable finalization does not depend on the transport still
+    // being connected afterwards; before finalization all native evidence
+    // was checked against the captured owner.
+    return ownedResultResponse(task,result,body);
+  } finally {
+    if (timer) ctx._clearTimeout(timer);
+    ctx.taskQueueService.release(task.taskId);
+    if (!ctx._shutdownInProgress && (!ctx._isTerminalTaskStatus(task.status) ||
+        task.statePersistencePending || task.cancelPersistencePending)) {
+      ctx._ensureBackgroundPolling();
+      if (publishedTimeout) ctx._wakeBackgroundPolling?.();
+    }
+  }
+}
+
+async function executeLegacyTurn(req,res,ctx,body,scope,owner,publish,publishError) {
+  const chatId=body.chatId || null;
+  const includeProcessText=body.includeProcessText===true;
+  const waitForQueue=body.waitForQueue!==false;
+  const fallbackModels=ctx._normalizeFallbackModels(body.fallbackModels,body.autoModelFallback===true);
+  const modelProbeIntervalMs=ctx._modelProbeIntervalMs(body.modelProbeIntervalMs);
+  const followupTasks=ctx._normalizeFollowupTasks(body.followupTasks);
+  verifyLegacySession(ctx,scope);
+  await ctx._assertProjectWorkspace(scope.projectPath);
+  owner.check();
+  ensureRequestActive(req,res);
 
   if (!ctx.mockBridge) {
     try {
-      await discovery.resolveCDPEndpoint();
-      ensureActive();
-    } catch (cdpErr) {
-      return ctx._json(req, res, {
-        ok: false,
-        error: 'CONNECTION_FAILED',
-        code: 'CDP_NOT_CONNECTED',
-        message: 'TraeCN CDP is not reachable: ' + (cdpErr && cdpErr.message ? cdpErr.message : String(cdpErr))
-      }, 503);
+      await discovery.resolveCDPEndpoint({signal:ctx._connectionAbortController?.signal});
+      owner.check();
+    } catch (error) {
+      owner.check();
+      return response({
+        ok:false,error:'CONNECTION_FAILED',code:'CDP_NOT_CONNECTED',
+        message:'TraeCN CDP is not reachable: '+safeErrorMessage(error)
+      },503);
     }
   }
 
-  let queueStatus = await ctx.driver.checkQueueStatus();
-  ensureActive();
-  let modelProbe;
-  let queueVisible = queueStatus.queued === true;
-  let queueBlocked = queueStatus.running || (queueVisible && queueStatus.canSubmit !== true);
-  let shouldBackgroundWait = queueStatus.running || (waitForQueue && queueVisible);
-
-  if ((shouldBackgroundWait || queueBlocked) && fallbackModels.length > 0) {
-    const probeTask = {
-      taskId: 'probe_' + Date.now(),
-      fallbackModels,
-      modelProbeIntervalMs,
-      nextModelProbeAt: Date.now(),
-      modelProbeResults: [],
-      currentModel: queueStatus.currentModel || null,
-      queueState: queueStatus.running ? 'running' : (queueStatus.queued ? 'queued' : null)
-    };
-    modelProbe = await ctx._probeFallbackModels(probeTask, { recordHistory: false });
-    ensureActive();
+  let queueStatus=typeof owner.view.checkQueueStatus==='function'
+    ? await owner.call('checkQueueStatus')
+    : {queued:false,running:false,canSubmit:true};
+  let queueVisible=queueStatus.queued===true;
+  let queueBlocked=queueStatus.running===true || (queueVisible && queueStatus.canSubmit!==true);
+  let shouldBackgroundWait=queueStatus.running===true || (waitForQueue && queueVisible);
+  let modelProbe, probeTask;
+  if ((shouldBackgroundWait || queueBlocked) && fallbackModels.length>0) {
+    probeTask={taskId:'probe_'+Date.now(),fallbackModels,modelProbeIntervalMs,nextModelProbeAt:Date.now(),
+      modelProbeResults:[],currentModel:queueStatus.currentModel || null,
+      queueState:queueStatus.running?'running':queueVisible?'queued':null};
+    modelProbe=await ctx._probeFallbackModels(probeTask,{recordHistory:false,driver:owner.view,check:()=>{
+      owner.check();ensureRequestActive(req,res);
+    }});
+    owner.check();
     if (modelProbe.queueStatus) {
-      queueStatus = modelProbe.queueStatus;
-      queueVisible = queueStatus.queued === true;
-      queueBlocked = queueStatus.running || (queueVisible && queueStatus.canSubmit !== true);
-      shouldBackgroundWait = queueStatus.running || (waitForQueue && queueVisible && queueStatus.canSubmit !== true);
+      queueStatus=modelProbe.queueStatus;
+      queueVisible=queueStatus.queued===true;
+      queueBlocked=queueStatus.running===true || (queueVisible && queueStatus.canSubmit!==true);
+      shouldBackgroundWait=queueStatus.running===true || (waitForQueue && queueVisible && queueStatus.canSubmit!==true);
     }
-    body.fallbackModels = fallbackModels;
-    body.modelProbeIntervalMs = modelProbeIntervalMs;
-    body.initialModelProbeResults = modelProbe.results || [];
-    body.initialLastModelProbeAt = probeTask.lastModelProbeAt || null;
-    body.initialNextModelProbeAt = probeTask.nextModelProbeAt || null;
+    if (modelProbe.attempted===true && !modelProbe.selectedModel) {
+      queueStatus={...queueStatus,canSubmit:false,queued:true,queueMessage:'Fallback model selection was not confirmed'};
+      queueVisible=true;queueBlocked=true;shouldBackgroundWait=true;
+    }
   }
-
-  let queueEtaMessage = '';
-  if (queueStatus.queueEstimatedWait) {
-    queueEtaMessage = `，预计等待 ${queueStatus.queueEstimatedWait}`;
-  } else if (queueStatus.queuePosition) {
-    queueEtaMessage = `，当前第 ${queueStatus.queuePosition} 位`;
-  }
+  owner.check();
+  ensureRequestActive(req,res);
+  verifyLegacySession(ctx,scope);
+  const taskBody=buildFallbackQueuedTaskBody(body,{
+    chatId,includeProcessText,followupTasks,fallbackModels,modelProbeIntervalMs,
+  });
+  const initialModelProbe=Array.isArray(modelProbe?.results)?{results:modelProbe.results,
+    lastModelProbeAt:probeTask.lastModelProbeAt || null,nextModelProbeAt:probeTask.nextModelProbeAt || null}:null;
+  const eta=queueStatus.queueEstimatedWait?`，预计等待 ${queueStatus.queueEstimatedWait}`:
+    queueStatus.queuePosition?`，当前第 ${queueStatus.queuePosition} 位`:'';
 
   if (shouldBackgroundWait || queueBlocked) {
-    if (!waitForQueue) {
-      if (queueVisible && queueStatus.canSubmit === true && !queueStatus.running) {
-        // Caller explicitly opted out of local waiting. Let Trae own the queue.
-      } else {
-        return ctx._json(req, res, {
-          status: queueStatus.queued ? 'queued' : 'running',
-          queueDetails: {
-            state: queueStatus.queued ? 'queued' : 'running',
-            currentModel: queueStatus.currentModel || '',
-            queuePosition: queueStatus.queuePosition,
-            queueEstimatedWait: queueStatus.queueEstimatedWait,
-            queueMessage: queueStatus.queueMessage || (queueStatus.running ? '模型正在执行其他任务' : '模型排队中')
-          },
-          message: `${queueStatus.running ? 'Trae 正在执行其他任务' : '模型排队中'}${queueEtaMessage}，请稍后重试或设置 waitForQueue=true 自动等待`,
-          model: queueStatus.currentModel
-        }, 202);
-      }
-    }
-
-    if (shouldBackgroundWait) {
-      body.chatId = chatId;
-      body.includeProcessText = includeProcessText;
-      const task = ctx._createQueuedTask(body, queueStatus);
-      if (Array.isArray(body.initialModelProbeResults)) {
-        task.modelProbeResults = body.initialModelProbeResults;
-        task.lastModelProbeAt = body.initialLastModelProbeAt;
-        task.nextModelProbeAt = body.initialNextModelProbeAt;
-      }
-      ctx._ensureBackgroundPolling();
-
-      return ctx._json(req, res, {
-        taskId: task.taskId,
-        status: 'queued',
-        queueDetails: {
-          state: queueStatus.queued ? 'queued' : 'running',
-          currentModel: queueStatus.currentModel || '',
-          queuePosition: queueStatus.queuePosition,
-          queueEstimatedWait: queueStatus.queueEstimatedWait,
-          queueMessage: queueStatus.queueMessage || (queueStatus.running ? '模型正在执行其他任务' : '模型排队中')
-        },
-        reviewRequired: task.reviewRequired,
-        autoContinue: task.autoContinue === true,
-        followupCount: task.followupTasks.length,
-        modelProbeResults: task.modelProbeResults || [],
-        nextModelProbeAt: task.nextModelProbeAt || null,
-        message: `${queueStatus.running ? 'Trae 正在执行其他任务' : '模型排队中'}${queueEtaMessage}，任务已加入后台。用 traecn_task_status 查询进度`,
-        model: queueStatus.currentModel
-      }, 202);
+    if (!waitForQueue && !(queueVisible && queueStatus.canSubmit===true && !queueStatus.running)) {
+      return response({
+        status:queueVisible?'queued':'running',queueDetails:queueDetails(queueStatus,queueVisible?'queued':'running'),
+        message:`${queueStatus.running?'Trae 正在执行其他任务':'模型排队中'}${eta}，请稍后重试或设置 waitForQueue=true 自动等待`,
+        model:queueStatus.currentModel,
+      },202);
     }
   }
-
-  if (body.background === true || body.forceBackground === true) {
-    body.chatId = chatId;
-    body.includeProcessText = includeProcessText;
-    const task = ctx._createQueuedTask(body, {
-      ...queueStatus,
-      queued: true,
-      queueMessage: queueStatus.queueMessage || 'background execution requested'
-    });
-    if (Array.isArray(body.initialModelProbeResults)) {
-      task.modelProbeResults = body.initialModelProbeResults;
-      task.lastModelProbeAt = body.initialLastModelProbeAt;
-      task.nextModelProbeAt = body.initialNextModelProbeAt;
-    }
+  // A named native conversation or explicit preparation request cannot be
+  // silently discarded by the compatibility driver.delegate() new-chat path.
+  const requiresManagedPreparation=taskBody.newConversation===false || Boolean(
+    body.soloChat || body.soloChatTarget || body.soloChatIndex!==undefined ||
+    body.soloChatTitleIncludes || body.soloChatTextIncludes || body.desiredMode || body.desiredModel
+  );
+  if ((shouldBackgroundWait && waitForQueue) || body.background===true || body.forceBackground===true || requiresManagedPreparation) {
+    const queuedStatus={...queueStatus,queued:true,queueMessage:queueStatus.queueMessage ||
+      (requiresManagedPreparation?'explicit native context preparation':'background execution requested')};
+    const task=acceptTask(ctx,taskBody,queuedStatus,scope,{initialModelProbe});
     ctx._ensureBackgroundPolling();
-    return ctx._json(req, res, {
-      taskId: task.taskId,
-      status: 'queued',
-      queueDetails: {
-        state: 'queued',
-        currentModel: queueStatus.currentModel || '',
-        queuePosition: queueStatus.queuePosition,
-        queueEstimatedWait: queueStatus.queueEstimatedWait,
-        queueMessage: task.queueMessage
-      },
-      reviewRequired: task.reviewRequired,
-      autoContinue: task.autoContinue === true,
-      followupCount: task.followupTasks.length,
-      modelProbeResults: task.modelProbeResults || [],
-      nextModelProbeAt: task.nextModelProbeAt || null,
-      message: '任务已加入后台执行队列。用 traecn_task_status 查询进度',
-      model: queueStatus.currentModel
-    }, 202);
+    return managedResponse(task,queuedStatus,`任务已加入后台执行队列${eta}。用 traecn_task_status 查询进度`);
   }
+  return executeDirect(ctx,req,taskBody,scope,owner,queueStatus,publish,publishError,initialModelProbe);
+}
 
-  if (!ctx.driver) {
-    return ctx._json(req, res, { error: 'CDP driver not available — connection may have failed' }, 503);
-  }
+async function handleDelegateAsync(req, res, ctx, { routeSessionId = null } = {}) {
+  const body=legacyTaskBody(req,await parseBody(req));
+  ensureGatewayActive(ctx);
+  if (isGenericQueueProbeTask(body.task)) return ctx._json(req,res,{
+    error:'generic_queue_probe_task_rejected',
+    message:'Do not send queue probe prompts to Trae. Use /api/queue-status, /api/preflight, or wait_task for local waiting.'
+  },400);
+  if (!body.task) return ctx._json(req,res,{error:'task is required'},400);
+  if (typeof body.task!=='string' || body.task.length>100000) return ctx._json(req,res,{error:'task must be a string with max 100000 characters'},400);
+  let scope;
+  try { scope=resolveLegacySession(ctx,body,routeSessionId); }
+  catch (error) { return ctx._json(req,res,{error:error.message,code:error.code},error.statusCode); }
+  body.sessionId=scope.sessionId;body.projectPath=scope.projectPath;
 
-  let result;
-  let timeoutId;
-  let delegatePromise;
-  try {
-    ensureActive();
-    const syncTimeout = 180000;
-    const timeoutPromise = new Promise((_, reject) => {
-      timeoutId = ctx._setTimeout(() => reject(new Error('delegate timeout (' + syncTimeout + 'ms)')), syncTimeout, reject);
-    });
-    markIdempotencyEffect(req);
-    delegatePromise = ctx.driver.delegate(body.task);
-    result = await Promise.race([delegatePromise, timeoutPromise]);
-  } catch (e) {
-    if (ctx._shutdownInProgress) throw e;
-    if (/delegate timeout/i.test(e.message || '') && delegatePromise) {
-      const normalizedFollowups = ctx._normalizeFollowupTasks(body.followupTasks);
-      const task = ctx._createQueuedTask(
-        buildFallbackQueuedTaskBody(body, {
-          chatId,
-          includeProcessText,
-          followupTasks: normalizedFollowups,
-          fallbackModels,
-          modelProbeIntervalMs,
-        }),
-        {
-          queued: true,
-          running: false,
-          queueMessage: 'sync delegate timed out; tracking submitted Trae request in background'
-        }
-      );
-      task.status = 'executing';
-      task.submittedToTrae = true;
-      task.submittedAt = Date.now();
-      task.error = null;
-      ctx.taskQueueService.tryAcquire(task.taskId);
-      let lockOwnedBySettlement = false;
-      try {
-        try {
-          await ctx._captureTaskSoloChat(task);
-        } catch (captureErr) {
-          console.warn('[Delegate] Solo chat capture skipped on sync timeout:', captureErr.message);
-        }
-        ensureActive();
-        ctx._syncTaskHistoryMirror(task);
-        ctx._persistActiveQueue();
-
-        delegatePromise
-          .then(async (resolvedResult) => {
-            const liveTask = ctx.taskQueue.get(task.taskId);
-            if (ctx._shutdownInProgress || !liveTask || ctx._isTerminalTaskStatus(liveTask.status)) return;
-            await ctx._finalizeCollectedBackgroundResult(task.taskId, liveTask, resolvedResult);
-            if (!ctx._isTerminalTaskStatus(liveTask.status) && !liveTask.statePersistencePending) {
-              ctx._ensureBackgroundPolling?.();
-            }
-          })
-          .catch(async (err) => {
-            const liveTask = ctx.taskQueue.get(task.taskId);
-            if (ctx._shutdownInProgress || !liveTask || liveTask.statePersistencePending || liveTask.interactionResolutionPending || ctx._isTerminalTaskStatus(liveTask.status)) return;
-            if (await ctx._retryBackgroundTaskAfterError(task.taskId, liveTask, err)) {
-              ctx._ensureBackgroundPolling?.();
-              return;
-            }
-            try {
-              await ctx._finalizeBackgroundTask(task.taskId, liveTask, 'error', {
-                error: err.message
-              });
-            } catch (finalizationError) {
-              if (finalizationError.code !== 'TASK_STORE_UNAVAILABLE') throw finalizationError;
-            }
-          })
-          .finally(() => {
-            ctx.taskQueueService.release(task.taskId);
-          })
-          .catch(error => console.error('[Delegate] background settlement failed:', error.message));
-        lockOwnedBySettlement = true;
-      } finally {
-        if (!lockOwnedBySettlement) {
-          ctx.taskQueueService.release(task.taskId);
-        }
-      }
-
-      return ctx._json(req, res, {
-        taskId: task.taskId,
-        status: task.status,
-        submittedToTrae: true,
-        reviewRequired: task.reviewRequired,
-        followupCount: task.followupTasks.length,
-        message: 'Trae 请求已提交但同步等待超时，已自动转入后台追踪。用 traecn_task_status 查询进度'
-      }, 202);
+  // The caller's wait and the native ownership promise are deliberately
+  // distinct. A 202 response cannot unlock an outstanding native mutation.
+  const publication=Promise.withResolvers();
+  let published=false;
+  const publish=value=>{if(!published){published=true;publication.resolve(value);}};
+  const publishError=error=>{
+    if(!published && error?.code==='DRIVER_NOT_READY') {
+      publish(response({ok:false,error:'CONNECTION_FAILED',code:'CDP_NOT_CONNECTED',
+        message:'TraeCN CDP is not reachable: the connected driver is unavailable.'},503));
+      return;
     }
-    const recoveredResult = await ctx._recoverAwaitingReviewFromGate({
-      createdAt: Date.now(),
-      followupTasks: ctx._normalizeFollowupTasks(body.followupTasks),
-      autoApproveDialog: body.autoApproveDialog,
-      reviewRequired: body.reviewRequired === true,
-      autoContinue: body.autoContinue === true
-    });
-    ensureActive();
-    if (recoveredResult) {
-      const normalizedFollowups = ctx._normalizeFollowupTasks(body.followupTasks);
-      const task = ctx._createQueuedTask(
-        buildFallbackQueuedTaskBody(body, {
-          chatId,
-          includeProcessText,
-          followupTasks: normalizedFollowups,
-          fallbackModels,
-          modelProbeIntervalMs,
-        }),
-        { queued: false, running: false, queueMessage: 'recovered from review gate' }
-      );
-      await ctx._finalizeCollectedBackgroundResult(task.taskId, task, recoveredResult);
-      return ctx._json(req, res, {
-        taskId: task.taskId,
-        status: task.status,
-        reviewRequired: task.reviewRequired,
-        followupCount: task.followupTasks.length,
-        message: 'Trae 已生成结果，但当前停在内部审查闸口；任务已恢复为等待审查',
-        resultPreview: (recoveredResult.text || '').slice(0, 500)
-      }, 202);
-    }
-    return ctx._json(req, res, { error: 'delegate failed: ' + e.message }, 504);
-  } finally {
-    if (timeoutId) ctx._clearTimeout(timeoutId);
-  }
-
-  ensureActive();
-  if (chatId) {
-    await notifyOpenClaw(chatId, formatResult(result));
-  }
-
-  const responseData = {
-    status: ctx._isSuccessfulResult(result) ? 'done' : 'error',
-    text: result.text,
-    stable: result.stable,
-    elapsedMs: result.elapsedMs,
-    timedOut: result.timedOut || false,
-    needsApproval: result.needsApproval || false,
-    question: result.question || '',
-    error: ctx._isSuccessfulResult(result) ? undefined : (result.error || 'Trae returned an incomplete, timed-out, or failed result')
+    if(!published){published=true;publication.reject(error);}
+    else console.error('[Delegate] Deferred native settlement failed:',safeErrorMessage(error));
   };
-
-  if (body.reviewRequired === true || ctx._normalizeFollowupTasks(body.followupTasks).length > 0) {
-    const normalizedFollowups = ctx._normalizeFollowupTasks(body.followupTasks);
-    const task = ctx._createQueuedTask(
-      buildFallbackQueuedTaskBody(body, {
-        chatId,
-        includeProcessText,
-        followupTasks: normalizedFollowups,
-        fallbackModels,
-        modelProbeIntervalMs,
-      }),
-      { queued: false, running: false, queueMessage: 'immediate execution' }
-    );
-    task.submittedToTrae = true;
-    task.submittedAt = Date.now();
-    task.queueState = 'running';
-    await ctx._finalizeCollectedBackgroundResult(task.taskId, task, result);
-    return ctx._json(req, res, {
-      taskId: task.taskId,
-      status: task.status,
-      reviewRequired: task.reviewRequired,
-      followupCount: task.followupTasks.length,
-      message: task.status === 'approval_required'
-        ? 'Trae 结果需要先处理确认弹窗'
-        : (task.status === 'awaiting_review'
-            ? 'Trae 已完成，等待人工审查'
-            : (task.status === 'executing'
-                ? 'Trae 已返回过程文本，任务已转入后台继续收集。用 traecn_task_status 查询进度'
-                : 'Trae 返回了不完整或超时结果，未进入审查')),
-      resultPreview: (result.text || '').slice(0, 500)
-    }, task.status === 'error' ? 504 : 202);
-  }
-
-  if (includeProcessText && result.processText) {
-    responseData.processText = result.processText;
-  }
-
-  ctx._json(req, res, responseData);
+  const work=withOwnedUiTurn(ctx,req,res,owner=>executeLegacyTurn(req,res,ctx,body,scope,owner,publish,publishError));
+  work.then(publish,publishError);
+  const outcome=await publication.promise;
+  return ctx._json(req,res,outcome.data,outcome.status);
 }
 
 module.exports = { ROUTES, buildFallbackQueuedTaskBody, handleDelegateAsync };

@@ -147,6 +147,25 @@ recovery command:
 - Keep the gateway bound to `127.0.0.1` and configure
   `TRAECN_GATEWAY_TOKEN` when OpenClaw or browsers can reach the gateway.
 
+### Legacy delegate and session ownership
+
+The three legacy delegate aliases and the session-scoped delegate route use the
+same gateway UI turn and durable task owner. A direct native send checkpoints
+its task before touching the composer. The compatible 200 result includes its
+task ID; after 180 seconds, a 202 receipt ends only the client's synchronous
+observation, not the original native execution. Retry the same key or observe
+that task ID, never send another prompt because an acknowledgement was lost.
+Queue advice without a task ID does not accept work.
+
+When a logical gateway session is specified, it must already exist. A path-bound session
+inherits its project even when the request omits it; an explicit different
+project or conflicting body session ID is rejected. Session transcripts keep
+one accepted user message and one evolving authoritative result per task.
+Logical sessions are gateway-local; accepted task identities and results remain
+durable independently of the session map. Advanced driver operations share
+the same UI turn, and a changed desktop connection cannot produce a confirmed
+result for the original operation.
+
 ### Confirmation plans (v2)
 
 `confirm_plan` and `preflight.commandPlan` return a versioned, deterministic

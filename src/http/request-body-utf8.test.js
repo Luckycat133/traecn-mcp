@@ -7,6 +7,7 @@ const { errorToHttpStatus, errorToBody } = require('./error-mapping');
 const assert = require('node:assert/strict');
 const { matchRoute, resolveHandler } = require('./route-table');
 const { DriverRouter } = require('./driver-router');
+const { Gateway } = require('./gateway');
 
 const routes = [
   { path: '/api/tasks/delegate', data: (text) => ({ task: text }), status: 202 },
@@ -23,13 +24,15 @@ async function submit(route, chunks) {
     driver,
     mockBridge: route.status === 202,
     _useRouteTableHandlers: true,
+    _withUiActionLock: Gateway.prototype._withUiActionLock,
     _ensureConnection() {},
     _assertProjectWorkspace() {},
     _normalizeFallbackModels: () => [],
+    _normalizeFollowupTasks: () => [],
     _modelProbeIntervalMs: () => 0,
     _createQueuedTask({ task }) {
       received.push(task);
-      return { taskId: 'offline', followupTasks: [] };
+      return { taskId: 'offline', status:'queued', followupTasks: [],reviewRequired:false,autoContinue:false };
     },
     _ensureBackgroundPolling() {},
     _getDriverRouter: () => new DriverRouter(driver),

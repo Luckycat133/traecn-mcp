@@ -375,6 +375,16 @@ class Gateway {
     const role = message.role === 'assistant' ? 'assistant' : 'user';
     const content = typeof message.content === 'string' ? message.content : '';
     if (!content && role === 'assistant') return false;
+    if (message.taskId) {
+      const existing = session.messages.find(entry => entry.taskId === message.taskId && entry.role === role);
+      if (existing) {
+        if (role === 'assistant') {
+          existing.content = content;
+          if (message.status) existing.status = message.status;
+        }
+        return true;
+      }
+    }
     session.messages.push({
       role,
       content,
@@ -388,7 +398,6 @@ class Gateway {
   _recordTaskSessionResult(taskId, task, status) {
     if (
       task.sessionId &&
-      !task.sessionResultRecorded &&
       [
         'done',
         'awaiting_review',
@@ -399,11 +408,21 @@ class Gateway {
         'cancelled',
       ].includes(status)
     ) {
+      if (task.legacySessionSubmission) {
+        this._appendSessionMessage(task.sessionId, { role:'user',content:task.task,taskId });
+      }
+      if (task.sessionResultRecorded && task.sessionResultStatus === status) {
+        const projected = this.sessions.get(task.sessionId)?.messages.find(entry => entry.taskId === taskId && entry.role === 'assistant');
+        const resultText = typeof task.result?.text === 'string' ? task.result.text.trim() : '';
+        const content = resultText || (task.error ? `Error: ${task.error}` : `Task ${status}`);
+        if (projected?.content === content) return;
+      }
       const resultText = typeof task.result?.text === 'string' ? task.result.text.trim() : '';
       const errorText = task.error ? `Error: ${task.error}` : '';
       const content = resultText || errorText || `Task ${status}`;
       if (this._appendSessionMessage(task.sessionId, { role: 'assistant', content, taskId, status })) {
         task.sessionResultRecorded = true;
+        task.sessionResultStatus = status;
       }
     }
   }
@@ -418,6 +437,18 @@ class Gateway {
 
   _html(req, res, html, statusCode = 200, headers = {}) {
     return htmlResponse(res, html, statusCode, { ...this._corsHeaders(req), ...headers });
+  }
+
+  _legacyTaskReplay(owned, body, cached = null) {
+    if (!owned || owned.statusCode !== 200) return owned;
+    if (cached?.data && cached.data.taskId === owned.data?.taskId && cached.data.status === owned.data.status &&
+        cached.statusCode !== 202) return cached;
+    if (owned.data?.status !== 'done' || typeof owned.data.result?.text !== 'string') return owned;
+    const result=owned.data.result;
+    return {statusCode:200,data:{...owned.data,text:result.text,stable:result.stable,
+      elapsedMs:result.elapsedMs,timedOut:result.timedOut || false,
+      needsApproval:result.needsApproval || false,question:result.question || '',
+      ...(body?.includeProcessText === true && result.processText ? {processText:result.processText} : {})}};
   }
 
   async handleRequest(req, res) {
@@ -532,7 +563,10 @@ class Gateway {
           if (claim.response) {
             if (claim.checkDurable && claim.durableKey) {
               const owned = this._resolveTaskIdempotency(claim.durableKey, claim.fingerprint);
-              if (owned) return this._json(req, res, owned.data, owned.statusCode);
+              if (owned) {
+                const replay = this._legacyTaskReplay(owned,body,claim.response);
+                return this._json(req,res,replay.data,replay.statusCode);
+              }
             }
             httpGuards.finishRequestLog(req, claim.response.statusCode);
             return this._json(req, res, claim.response.data, claim.response.statusCode,
@@ -540,7 +574,10 @@ class Gateway {
           }
           const replay = this._resolveTaskIdempotency(key, claim.fingerprint);
           if (replay) {
-            if (claim.durableKey) return this._json(req, res, replay.data, replay.statusCode);
+            if (claim.durableKey) {
+              const adapted = this._legacyTaskReplay(replay,body);
+              return this._json(req,res,adapted.data,adapted.statusCode);
+            }
             return this._json(req, res, {
               error: 'Idempotency-Key belongs to an existing operation',
               code: 'IDEMPOTENCY_KEY_CONFLICT',
@@ -573,7 +610,7 @@ class Gateway {
   }
 
   _getDriverRouter() {
-    if (!this._driverRouter) {
+    if (!this._driverRouter || this._driverRouter.domDriver !== this.driver) {
       this._driverRouter = new _DriverRouter(this.driver);
     }
     return this._driverRouter;
@@ -657,10 +694,10 @@ Object.assign(Gateway.prototype, {
   _refreshQueuedTaskSnapshot(task) { return backgroundTaskLifecycle.refreshQueuedTaskSnapshot(this, task); },
   _refreshExecutingTaskSnapshot(task) { return backgroundTaskLifecycle.refreshExecutingTaskSnapshot(this, task); },
   _emitTaskNotification(taskId, task, eventType, extra = {}) { return this.completionSignal.emit(taskId, task, eventType, extra); },
-  _recoverAwaitingReviewFromGate(task) { return backgroundTaskLifecycle.recoverAwaitingReviewFromGate(this, task); },
+  _recoverAwaitingReviewFromGate(task, options) { return backgroundTaskLifecycle.recoverAwaitingReviewFromGate(this, task, options); },
   _keepSubmittedTaskWaitingInQueue(taskId, task, result) { return backgroundTaskLifecycle.keepSubmittedTaskWaitingInQueue(this, taskId, task, result); },
-  _tryAutoApproveTaskDialog(taskId, task, result) { return backgroundTaskLifecycle.tryAutoApproveTaskDialog(this, taskId, task, result); },
-  _finalizeCollectedBackgroundResult(taskId, task, result) { return backgroundTaskLifecycle.finalizeCollectedBackgroundResult(this, taskId, task, result); },
+  _tryAutoApproveTaskDialog(taskId, task, result, options) { return backgroundTaskLifecycle.tryAutoApproveTaskDialog(this, taskId, task, result, options); },
+  _finalizeCollectedBackgroundResult(taskId, task, result, options) { return backgroundTaskLifecycle.finalizeCollectedBackgroundResult(this, taskId, task, result, options); },
   _finalizePersistedResultIfComplete(taskId, task) { return backgroundTaskLifecycle.finalizePersistedResultIfComplete(this, taskId, task); },
   _retryBackgroundTaskAfterError(taskId, task, err, options) { return backgroundTaskLifecycle.retryBackgroundTaskAfterError(this, taskId, task, err, options); },
   _finalizeBackgroundTask(taskId, task, status, payload) { return taskFinalizer.finalizeBackgroundTask(this, taskId, task, status, payload); },
@@ -677,7 +714,7 @@ Object.assign(Gateway.prototype, {
   _findSubmittedTaskForActiveSoloChat(active) { return soloOwnership.findSubmittedTaskForActiveSoloChat(this, active); },
   _keepSubmittedTaskWaitingForOwnedResult(taskId, task, result, reason) { return soloOwnership.keepSubmittedTaskWaitingForOwnedResult(this, taskId, task, result, reason); },
   _switchToTaskSoloChat(task, action) { return soloOwnership.switchToTaskSoloChat(this, task, action); },
-  _captureTaskSoloChat(task) { return soloOwnership.captureTaskSoloChat(this, task); },
+  _captureTaskSoloChat(task, options) { return soloOwnership.captureTaskSoloChat(this, task, options); },
   _collectSubmittedBackgroundTask(taskId, task) { return backgroundPoller.collectSubmittedBackgroundTask(this, taskId, task); },
   _ensureBackgroundPolling() { return backgroundPoller.ensureBackgroundPolling(this); },
   _wakeBackgroundPolling() { return backgroundPoller.wakeBackgroundPolling(this); },

@@ -11,6 +11,9 @@
  */
 
 const { parseBody, HttpError } = require('../request-gate');
+const { validateDriverAction } = require('../driver-router');
+const { withOwnedUiTurn, ensureRequestActive } = require('../ui-turn-ownership');
+const { errorToHttpStatus, safeErrorMessage } = require('../error-mapping');
 
 const ROUTES = [
   { method: 'POST', path: '/api/editor', handler: '_handleDriverAction:editor', requiresAuth: true, requiresRateLimit: true, requiresBody: true },
@@ -35,35 +38,34 @@ async function handleDriverAction(req, res, ctx, driverName) {
       : err.message || 'Invalid JSON body';
     return ctx._json(req, res, { error }, 400);
   }
-  if (!body || typeof body !== 'object') {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return ctx._json(req, res, { error: 'JSON object body required' }, 400);
   }
-  await ctx._ensureConnection();
-  if (!ctx.driver) {
-    return ctx._json(req, res, {
-      error: 'CDP driver not initialized; TraeCN may not be reachable',
-      code: 'DRIVER_NOT_READY'
-    }, 503);
-  }
-  if (ctx.mockBridge) {
-    return ctx._json(req, res, {
-      error: 'Driver commands require a live TraeCN connection; mock bridge is active (TRAECN_ENABLE_MOCK_BRIDGE=1)',
-      code: 'MOCK_BRIDGE_ACTIVE'
-    }, 503);
-  }
-  const router = ctx._getDriverRouter();
   try {
-    const result = await router.invoke(driverName, body);
-    return ctx._json(req, res, { ok: true, driver: driverName, action: body.action, result });
+    // Ordinary malformed action requests must not connect to or disturb
+    // the desktop. The existing whitelist and route authorization remain.
+    validateDriverAction(driverName, body);
+    if (ctx.mockBridge) {
+      return ctx._json(req, res, {
+        error: 'Driver commands require a live TraeCN connection; mock bridge is active (TRAECN_ENABLE_MOCK_BRIDGE=1)',
+        code: 'MOCK_BRIDGE_ACTIVE'
+      }, 503);
+    }
+    return await withOwnedUiTurn(ctx, req, res, async owner => {
+      if (ctx.mockBridge) throw Object.assign(new Error('Driver commands require a live TraeCN connection; mock bridge is active.'),{code:'MOCK_BRIDGE_ACTIVE',statusCode:503});
+      ensureRequestActive(req,res);
+      const router = ctx._getDriverRouter();
+      owner.check();
+      const result = await router.invoke(driverName,body,{wrapDriver:owner.wrapDriver});
+      owner.check();
+      return ctx._json(req,res,{ok:true,driver:driverName,action:body.action,result});
+    });
   } catch (err) {
-    const code = err.code || 'DRIVER_ERROR';
-    return ctx._json(req, res, {
-      ok: false,
-      driver: driverName,
-      action: body.action,
-      error: err.message,
-      code
-    }, code === 'UNKNOWN_DRIVER' || code === 'UNKNOWN_ACTION' || code === 'MISSING_ACTION' ? 400 : 500);
+    const code = err?.code || 'DRIVER_ERROR';
+    const invalid = ['UNKNOWN_DRIVER','UNKNOWN_ACTION','MISSING_ACTION'].includes(code);
+    return ctx._json(req,res,{
+      ok:false,driver:driverName,action:body.action,error:safeErrorMessage(err),code
+    },invalid?400:code==='DRIVER_NOT_READY'?503:errorToHttpStatus(err));
   }
 }
 

@@ -2,9 +2,10 @@
 
 const crypto = require('crypto');
 const { parseBody } = require('../request-gate');
-const { legacyTaskIdentity, markIdempotencyEffect } = require('../response-idempotency');
-const { isGenericQueueProbeTask } = require('../../shared/utils');
-const { rejectBadRequest, hasDriverCapability } = require('./helpers');
+const { markIdempotencyEffect } = require('../response-idempotency');
+const { withOwnedUiTurn, ensureRequestActive } = require('../ui-turn-ownership');
+const { normalizedProjectPath } = require('../legacy-session-scope');
+const { handleDelegateAsync } = require('./delegate');
 
 /**
  * sessions handlers.
@@ -63,23 +64,19 @@ const ROUTES = [
 
 async function handleCreateSession(req, res, ctx) {
   const body = await parseBody(req);
-  const sessionId = `session_${crypto.randomUUID()}`;
-
-  await ctx._ensureConnection();
-  await ctx._assertProjectWorkspace(body.projectPath);
-
-  const session = {
-    id: sessionId,
-    createdAt: new Date().toISOString(),
-    projectPath: body.projectPath || null,
-    messages: []
-  };
-
-  markIdempotencyEffect(req);
-  ctx.sessions.set(sessionId, session);
-
-  const responseData = { sessionId, createdAt: session.createdAt };
-  ctx._json(req, res, responseData, 201);
+  let projectPath;
+  try { projectPath = normalizedProjectPath(body.projectPath); }
+  catch (error) { return ctx._json(req,res,{error:error.message,code:error.code},error.statusCode); }
+  return withOwnedUiTurn(ctx, req, res, async owner => {
+    await ctx._assertProjectWorkspace(projectPath);
+    owner.check();
+    ensureRequestActive(req,res);
+    const sessionId = `session_${crypto.randomUUID()}`;
+    const session = { id:sessionId, createdAt:new Date().toISOString(), projectPath, messages:[] };
+    markIdempotencyEffect(req);
+    ctx.sessions.set(sessionId, session);
+    return ctx._json(req, res, { sessionId, createdAt:session.createdAt }, 201);
+  });
 }
 function handleListSessions(req, res, ctx) {
   const sessions = Array.from(ctx.sessions.values()).map(s => ({
@@ -97,97 +94,10 @@ function handleGetSession(req, res, ctx, sessionId) {
   ctx._json(req, res, session);
 }
 async function handleDelegate(req, res, ctx, sessionId) {
-  const body = await parseBody(req);
-  if (isGenericQueueProbeTask(body && body.task)) {
-    return ctx._json(req, res, {
-      error: 'generic_queue_probe_task_rejected',
-      message: 'Do not send queue probe prompts to Trae. Use /api/queue-status, /api/preflight, or wait_task for local waiting.'
-    }, 400);
-  }
-  if (!body.task) {
-    return rejectBadRequest(req, res, ctx, 'task is required');
-  }
-  if (typeof body.task !== 'string' || body.task.length > 100000) {
-    return ctx._json(req, res, { error: 'task must be a string with max 100000 characters' }, 400);
-  }
-
-  await ctx._ensureConnection();
-
-  const session = ctx.sessions.get(sessionId);
-  await ctx._assertProjectWorkspace(body.projectPath || session?.projectPath);
-  const queueStatus = hasDriverCapability(ctx, 'checkQueueStatus')
-    ? await ctx.driver.checkQueueStatus()
-    : { queued: false, running: false, canSubmit: true };
-  const waitForQueue = body.waitForQueue !== false;
-  const queueVisible = queueStatus.queued === true;
-  const queueBlocked = queueStatus.running === true || (queueVisible && queueStatus.canSubmit !== true);
-  if (queueBlocked || (waitForQueue && queueVisible)) {
-    if (!waitForQueue) {
-      return ctx._json(req, res, {
-        status: queueStatus.queued ? 'queued' : 'running',
-        queueDetails: ctx._queueDetailsFromStatus(queueStatus),
-        message: queueStatus.running ? 'Trae 正在执行其他任务' : '模型排队中'
-      }, 202);
-    }
-
-    const task = ctx._createQueuedTask({
-      task: body.task,
-      ...legacyTaskIdentity(req),
-      projectPath: body.projectPath,
-      reviewRequired: body.reviewRequired === true,
-      autoContinue: body.autoContinue === true,
-      followupTasks: body.followupTasks,
-      completionChecks: body.completionChecks,
-      autoApproveDialog: body.autoApproveDialog,
-      includeProcessText: body.includeProcessText === true,
-      notifyUrl: body.notifyUrl,
-      chatId: body.chatId,
-      sessionId,
-      fallbackModels: body.fallbackModels,
-      autoModelFallback: body.autoModelFallback === true,
-      modelProbeIntervalMs: body.modelProbeIntervalMs,
-      maxQueueWaitMs: body.maxQueueWaitMs,
-      queueMaxWaitMs: body.queueMaxWaitMs,
-      soloChat: body.soloChat || body.soloChatTarget || {
-        index: body.soloChatIndex,
-        titleIncludes: body.soloChatTitleIncludes,
-        textIncludes: body.soloChatTextIncludes
-      }
-    }, queueStatus);
-    if (session) ctx._appendSessionMessage(sessionId, { role: 'user', content: body.task });
-    ctx._ensureBackgroundPolling();
-    return ctx._json(req, res, {
-      taskId: task.taskId,
-      status: 'queued',
-      queueDetails: ctx._queueDetailsFromStatus(queueStatus, task.currentModel),
-      reviewRequired: task.reviewRequired,
-      autoContinue: task.autoContinue === true,
-      followupCount: task.followupTasks.length,
-      message: '模型排队中，任务已加入后台。用 traecn_task_status 查询进度',
-      model: queueStatus.currentModel || null
-    }, 202);
-  }
-
-  markIdempotencyEffect(req);
-  if (session) ctx._appendSessionMessage(sessionId, { role: 'user', content: body.task });
-  const result = await ctx.driver.delegate(body.task);
-
-  if (session) {
-    ctx._appendSessionMessage(sessionId, { role: 'assistant', content: result.text });
-  }
-
-  const responseData = {
-    text: result.text,
-    stable: result.stable,
-    elapsedMs: result.elapsedMs,
-    timedOut: result.timedOut || false
-  };
-
-  if (body.includeProcessText) {
-    responseData.processText = result.text;
-  }
-
-  ctx._json(req, res, responseData);
+  // The path-scoped compatibility API is only an adapter. Queue admission,
+  // timeout, durable task identity, review and native UI ownership are shared
+  // with the three legacy delegate aliases.
+  return handleDelegateAsync(req, res, ctx, { routeSessionId:sessionId });
 }
 
 module.exports = { ROUTES, handleCreateSession, handleListSessions, handleGetSession, handleDelegate };

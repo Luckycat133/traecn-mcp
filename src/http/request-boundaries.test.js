@@ -47,7 +47,7 @@ function fixture(root = fs.mkdtempSync(path.join(os.tmpdir(), 'request-boundarie
   gateway.driver = {
     config: {queueMaxWaitMs: 600000},
     checkQueueStatus: async () => ({queued:false,running:false,canSubmit:true}),
-    delegate: async text => ({text,stable:true})
+    delegate: async (task,options) => {await options.onSubmitted();return {text:'Completed '+task,stable:true};}
   };
   async function call(url, method, body, key, headers = {}) {
     const input = makeReqRes({...AUTH, ...(key === undefined ? {} : {'idempotency-key':key}), ...headers},url,method,body);
@@ -115,7 +115,7 @@ asyncTest('concurrent equivalent legacy requests cannot both enter the native op
   const f=fixture();
   const entered=defer(), release=defer();
   let calls=0;
-  f.gateway.driver.delegate=async text=>{calls++;entered.resolve();await release.promise;return {text,stable:true};};
+  f.gateway.driver.delegate=async (task,options)=>{calls++;await options.onSubmitted();entered.resolve();await release.promise;return {text:'Completed '+task,stable:true};};
   try {
     const a=f.call('/api/delegate','POST',{task:'one native attempt'},'concurrent');
     await entered.promise;
@@ -126,7 +126,8 @@ asyncTest('concurrent equivalent legacy requests cannot both enter the native op
     const [one,two]=await Promise.all([a,b]);
     assert.equal(calls,1);
     assert.equal(one.status,200);
-    assert.ok([200,409,425].includes(two.status));
+    assert.ok([200,202,409,425].includes(two.status));
+    if(two.status===202) assert.equal(two.data.taskId,one.data.taskId,'concurrent retry returns the original durable task');
     const retry=await f.call('/api/delegate-async','POST',{task:'one native attempt'},'concurrent');
     assert.equal(retry.status,200);
     assert.deepEqual(retry.data,one.data);
@@ -418,7 +419,7 @@ asyncTest('a real client disconnect after native start retains the retry respons
   const f=fixture();
   const entered=defer(),release=defer(),closed=defer();
   let nativeCalls=0;
-  f.gateway.driver.delegate=async text=>{nativeCalls++;entered.resolve();await release.promise;return {text,stable:true};};
+  f.gateway.driver.delegate=async (task,options)=>{nativeCalls++;await options.onSubmitted();entered.resolve();await release.promise;return {text:'Completed '+task,stable:true};};
   const server=http.createServer((req,res)=>{
     res.once('close',()=>closed.resolve());
     f.gateway.handleRequest(req,res).catch(e=>res.destroy(e));
@@ -433,7 +434,7 @@ asyncTest('a real client disconnect after native start retains the retry respons
     await new Promise(resolve=>setImmediate(resolve));
     const retry=await f.call('/api/delegate','POST',{task:'one lost response'},'lost-response');
     assert.equal(retry.status,200);
-    assert.equal(retry.data.text,'one lost response');
+    assert.equal(retry.data.text,'Completed one lost response');
     assert.equal(nativeCalls,1);
   }finally{release.resolve();await new Promise(resolve=>server.close(resolve));await f.close();}
 });

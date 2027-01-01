@@ -287,6 +287,7 @@ asyncTest('Gateway delegate-async keeps advisory queue in local background queue
   gateway._ensureBackgroundPolling = () => {};
   gateway._createQueuedTask = (body, queueStatus) => ({
     taskId: 'task_bg_1',
+    status: 'queued',
     reviewRequired: body.reviewRequired === true,
     followupTasks: gateway._normalizeFollowupTasks(body.followupTasks),
     queueState: queueStatus.queued ? 'queued' : 'running'
@@ -319,6 +320,7 @@ asyncTest('Gateway delegate returns 503 CDP_NOT_CONNECTED when CDP endpoint unre
   const gateway = new Gateway();
   gateway.mockBridge = false;
   gateway._ensureConnection = async () => {};
+  gateway.driver={checkQueueStatus:async()=>{throw Error('queue must not be probed after failed CDP discovery');}};
   gateway._json = (req, res, data, status = 200) => {
     gateway.__respData = data;
     gateway.__respStatus = status;

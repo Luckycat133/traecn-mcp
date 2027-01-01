@@ -71,6 +71,9 @@ function normalizeFallbackModels(items, autoModelFallback = false) {
 }
 
 async function probeFallbackModels(ctx, task, options = {}) {
+  const driver = options.driver || ctx.driver;
+  const check = options.check || (() => {});
+  check();
   const models = ctx._normalizeFallbackModels(task?.fallbackModels, false);
   const now = Date.now();
   const stopped = () => isInactiveBackgroundTask(ctx, task) || (task.status === 'queued' && hardQueueDeadlineExpired(task));
@@ -94,7 +97,8 @@ async function probeFallbackModels(ctx, task, options = {}) {
     if (stopped()) return interrupted();
     const startedAt = Date.now();
     try {
-      const switchResult = await ctx.driver.switchModel(model);
+      const switchResult = await driver.switchModel(model);
+      check();
       if (stopped()) return interrupted();
       const normalizedSwitch = ctx._normalizeModelSwitchResult(switchResult);
       if (!normalizedSwitch.success) {
@@ -111,7 +115,8 @@ async function probeFallbackModels(ctx, task, options = {}) {
         });
         continue;
       }
-      const status = await ctx.driver.checkQueueStatus();
+      const status = await driver.checkQueueStatus();
+      check();
       if (stopped()) return interrupted();
       const ready = status.running !== true && status.queued !== true;
       const probeResult = {
@@ -131,6 +136,7 @@ async function probeFallbackModels(ctx, task, options = {}) {
       selectedModel = probeResult.model;
       if (ready) break;
     } catch (err) {
+      check();
       if (stopped()) return interrupted();
       selectedModel = null;
       selectedQueueStatus = null;
@@ -214,16 +220,19 @@ function refreshExecutingTaskSnapshot(ctx, task) {
   return refreshTaskSnapshot(ctx, task, 'executing');
 }
 
-async function recoverAwaitingReviewFromGate(ctx, task) {
-  if (isInactiveBackgroundTask(ctx, task) || !ctx.driver || typeof ctx.driver.checkTaskReviewGate !== 'function') return null;
+async function recoverAwaitingReviewFromGate(ctx, task, {driver=ctx.driver,check}={}) {
+  check?.();
+  if (isInactiveBackgroundTask(ctx, task) || !driver || typeof driver.checkTaskReviewGate !== 'function') return null;
   try {
-    const gate = await ctx.driver.checkTaskReviewGate();
+    const gate = await driver.checkTaskReviewGate();
+    check?.();
     if (isInactiveBackgroundTask(ctx, task) || !gate.awaitingReview || !gate.taskCompleted) return null;
 
     let panelText = '';
-    if (typeof ctx.driver._captureIdePanelText === 'function') {
-      panelText = await ctx.driver._captureIdePanelText();
+    if (typeof driver._captureIdePanelText === 'function') {
+      panelText = await driver._captureIdePanelText();
     }
+    check?.();
     if (isInactiveBackgroundTask(ctx, task)) return null;
 
     const text = panelText || 'Trae 已生成结果，但当前停在内部审查闸口，等待审查决定。';
@@ -236,6 +245,7 @@ async function recoverAwaitingReviewFromGate(ctx, task) {
       reviewGatePending: true,
     };
   } catch (err) {
+    check?.();
     console.error('[Queue] review gate recovery failed:', err.message);
     return null;
   }
@@ -276,20 +286,22 @@ function keepSubmittedTaskWaitingInQueue(ctx, taskId, task, result = {}) {
   ctx._persistActiveQueue();
 }
 
-async function tryAutoApproveTaskDialog(ctx, taskId, task, result = {}) {
+async function tryAutoApproveTaskDialog(ctx, taskId, task, result = {}, {driver=ctx.driver,check}={}) {
+  check?.();
   if (isInactiveBackgroundTask(ctx, task)) return true;
   const action = ctx._normalizeAutoApproveDialog(task.autoApproveDialog);
-  if (!action || typeof ctx.driver?.checkForApprovalDialog !== 'function' || ctx.taskQueue.get(taskId) !== task) return false;
+  if (!action || typeof driver?.checkForApprovalDialog !== 'function' || ctx.taskQueue.get(taskId) !== task) return false;
   const originalStatus = task.status;
   const stillOwned = () => !isInactiveBackgroundTask(ctx, task) &&
     ctx.taskQueue.get(taskId) === task && task.status === originalStatus;
   let dialog, context;
   try {
-    dialog = await ctx.driver.checkForApprovalDialog();
+    dialog = await driver.checkForApprovalDialog();
     if (!stillOwned()) return true;
-    context = await checkpoints.currentInteractionContext(ctx);
+    context = await checkpoints.currentInteractionContext(ctx,{driver,check});
     if (!stillOwned()) return true;
   } catch {
+    check?.();
     return false;
   }
   // Unattended approval must never run command interactions, regardless of
@@ -298,7 +310,7 @@ async function tryAutoApproveTaskDialog(ctx, taskId, task, result = {}) {
       result.command || dialog.command || !checkpoints.contextMatches(task, context)) return false;
   const question = checkpoints.isQuestionDialog(dialog);
   if (question && (!checkpoints.visibleInteractionMatches({ result }, dialog) ||
-      typeof ctx.driver.answerQuestionDialog !== 'function')) return false;
+      typeof driver.answerQuestionDialog !== 'function')) return false;
   if (!question && (result.dialogType !== dialog.dialogType ||
       checkpoints.displayText(result.question) !== checkpoints.displayText(dialog.question))) return false;
   const selectedAction = question ? 'answer' : action === 'auto' ? (dialog.canAutoApprove ? 'trust' : 'allow') : action;
@@ -318,23 +330,25 @@ async function tryAutoApproveTaskDialog(ctx, taskId, task, result = {}) {
     Object.assign(task, previous);
     return false;
   }
+  check?.();
   if (!checkpoints.currentTask(ctx, owner, marker)) return true;
   const expectedSessionId = task.soloChat?.sessionId || context.activeSessionId || undefined;
   let approvalResult;
   try {
     approvalResult = question
-      ? await ctx.driver.answerQuestionDialog(answer, {
-          expectedSessionId, shouldProceed: () => checkpoints.currentTask(ctx, owner, marker), expectedQuestion: checkpoints.displayText(dialog.question),
+      ? await driver.answerQuestionDialog(answer, {
+          expectedSessionId, shouldProceed: () => { try { check?.(); return checkpoints.currentTask(ctx,owner,marker); } catch { return false; } }, expectedQuestion: checkpoints.displayText(dialog.question),
           expectedQuestionIdentity: dialog.questionIdentity, expectedDialogType: dialog.dialogType,
           expectedOptions: checkpoints.questionLabels(dialog)
         })
-      : await ctx.driver.approveDialog(selectedAction, {
-          expectedSessionId, shouldProceed: () => checkpoints.currentTask(ctx, owner, marker), expectedNonCommand: { dialogType: dialog.dialogType, question: dialog.question }
+      : await driver.approveDialog(selectedAction, {
+          expectedSessionId, shouldProceed: () => { try { check?.(); return checkpoints.currentTask(ctx,owner,marker); } catch { return false; } }, expectedNonCommand: { dialogType: dialog.dialogType, question: dialog.question }
         });
   } catch {
     approvalResult = { success: false, actionDispatched: true, error: 'Native automatic interaction outcome unavailable' };
   }
   try {
+    check?.();
     const settled = await checkpoints.settleInteraction(ctx, owner, marker, approvalResult);
     if (settled.success) return true;
     if (task.interactionResolutionPending) return true;
@@ -392,7 +406,7 @@ async function retryBackgroundTaskAfterCompletionCheckFailure(
   validation,
   options = {}
 ) {
-  if (isInactiveBackgroundTask(ctx, task)) {
+  if (isInactiveBackgroundTask(ctx, task) || task.legacyDirect) {
     return false;
   }
   const maxAttempts = Number.isFinite(Number(options.maxAttempts))
@@ -426,7 +440,8 @@ async function retryBackgroundTaskAfterCompletionCheckFailure(
   return true;
 }
 
-async function finalizeCollectedBackgroundResult(ctx, taskId, task, result) {
+async function finalizeCollectedBackgroundResult(ctx, taskId, task, result, {driver=ctx.driver,check}={}) {
+  check?.();
   if (isInactiveBackgroundTask(ctx, task)) {
     return;
   }
@@ -448,9 +463,10 @@ async function finalizeCollectedBackgroundResult(ctx, taskId, task, result) {
     });
   } else if (result.needsApproval) {
     const currentDialog =
-      typeof ctx.driver?.checkForApprovalDialog === 'function'
-        ? await ctx.driver.checkForApprovalDialog()
+      typeof driver?.checkForApprovalDialog === 'function'
+        ? await driver.checkForApprovalDialog()
         : { needsApproval: true };
+    check?.();
     if (isInactiveBackgroundTask(ctx, task)) {
       return;
     }
@@ -463,7 +479,8 @@ async function finalizeCollectedBackgroundResult(ctx, taskId, task, result) {
       );
       return;
     }
-    if (await ctx._tryAutoApproveTaskDialog(taskId, task, result)) return;
+    if (await ctx._tryAutoApproveTaskDialog(taskId,task,result,{driver,check})) return;
+    check?.();
     if (isInactiveBackgroundTask(ctx, task)) return;
     await ctx._finalizeBackgroundTask(taskId, task, 'approval_required', {
       result,
@@ -566,7 +583,7 @@ async function retryBackgroundTaskAfterResult(ctx, taskId, task, result, options
     return false;
   }
   const retryMode = ctx._backgroundResultRetryMode(result, task);
-  if (!retryMode) return false;
+  if (!retryMode || (task.legacyDirect && retryMode === 'resubmit')) return false;
 
   const maxAttempts = Number.isFinite(Number(options.maxAttempts))
     ? Number(options.maxAttempts)

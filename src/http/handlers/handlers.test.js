@@ -203,54 +203,47 @@ asyncTest('handleDelegateAsync rejects "wait for Trae queue" with 400', async ()
   assert.strictEqual(res.body.error, 'generic_queue_probe_task_rejected');
 });
 
-asyncTest('handleDelegateAsync with chatId sends OpenClaw notification', async () => {
-  const originalFetch = global.fetch;
-  let capturedNotification = null;
-  global.fetch = async (url, options) => {
-    capturedNotification = { url, body: JSON.parse(options.body) };
-    return { ok: true, text: async () => '' };
+asyncTest('handleDelegateAsync with chatId sends one notification through durable completion', async () => {
+  const originalFetch=global.fetch;
+  const notifications=[];
+  global.fetch=async (url,options)=>{
+    notifications.push({url,body:JSON.parse(options.body)});
+    return {ok:true,text:async()=>''};
   };
-
-  const req = jsonReq({ task: 'say hello', chatId: 'chat-123' });
-  const res = {};
-  const timeoutIds = new Set();
-  const ctx = {
-    ...fakeCtx(),
-    mockBridge: true,
-    _normalizeFallbackModels: () => [],
-    _modelProbeIntervalMs: () => 60000,
-    _ensureConnection: async () => {},
-    _setTimeout: (cb, delay) => {
-      const id = setTimeout(cb, delay);
-      timeoutIds.add(id);
-      return id;
-    },
-    _clearTimeout: id => {
-      clearTimeout(id);
-      timeoutIds.delete(id);
-    },
-    _isSuccessfulResult: result => result && result.stable === true,
-    _normalizeFollowupTasks: () => [],
-    _storeIdempotency: () => {},
-    driver: {
-      checkQueueStatus: async () => ({ queued: false, running: false, canSubmit: true }),
-      delegate: async () => ({ text: 'hello from Trae', stable: true, elapsedMs: 12 })
-    }
+  const os=require('node:os');
+  const {Gateway}=require('../gateway');
+  const {ConfigManager}=require('../../shared/config-manager');
+  const {TaskHistoryStore}=require('../../shared/task-history');
+  const {TaskEventStore}=require('../../shared/task-event-store');
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'legacy-notify-fixture-'));
+  const configManager=new ConfigManager({env:{TRAECN_ACTIVE_QUEUE_PERSISTENCE_PATH:path.join(dir,'queue.json')},watchEnabled:false});
+  const ctx=new Gateway({configManager,
+    taskHistoryStore:new TaskHistoryStore({persistencePath:path.join(dir,'history.json')}),
+    taskEventStore:new TaskEventStore({persistencePath:path.join(dir,'events.json')}),
+    auditLogger:{log(){}}
+  });
+  ctx.mockBridge=true;ctx._ensureConnection=async()=>{};ctx._assertProjectWorkspace=async()=>{};
+  ctx._captureTaskSoloChat=async task=>{task.soloChat={sessionId:'notification-fixture'};};
+  ctx.driver={
+    checkQueueStatus:async()=>({queued:false,running:false,canSubmit:true}),
+    delegate:async(_task,opts)=>{await opts.onSubmitted();return {text:'hello from Trae',stable:true,elapsedMs:12};},
   };
-
+  const req=jsonReq({task:'say hello',chatId:'chat-123'});
+  req.headers={};
+  const res={};
+  ctx._json=(_req,response,body,status)=>{response.status=status;response.body=body;return response;};
   try {
-    req.headers = {};
-    await handleDelegateAsync(req, res, ctx);
+    await handleDelegateAsync(req,res,ctx);
+    assert.strictEqual(res.status,undefined);
+    assert.strictEqual(res.body.status,'done');
+    assert.strictEqual(notifications.length,1);
+    assert.strictEqual(notifications[0].body.chatId,'chat-123');
+    assert.ok(notifications[0].body.text.includes('hello from Trae'));
   } finally {
-    global.fetch = originalFetch;
-    for (const id of timeoutIds) clearTimeout(id);
+    global.fetch=originalFetch;
+    ctx._stopBackgroundPolling();ctx._clearAllTimers();ctx.taskQueueService.close();ctx.taskHistoryStore.shutdown();
+    configManager.stopWatching();fs.rmSync(dir,{recursive:true,force:true});
   }
-
-  assert.strictEqual(res.status, undefined);
-  assert.strictEqual(res.body.status, 'done');
-  assert.ok(capturedNotification, 'expected OpenClaw notification');
-  assert.strictEqual(capturedNotification.body.chatId, 'chat-123');
-  assert.ok(capturedNotification.body.text.includes('hello from Trae'));
 });
 
 asyncTest('handleSubmitSoloChatTask rejects "Wait for Trae Queue 进行中 17:34" with 400', async () => {

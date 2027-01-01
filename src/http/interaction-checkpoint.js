@@ -117,12 +117,15 @@ function currentTask(ctx, owner, marker = null) {
     (marker ? task.interactionResolutionPending === marker && validMarker(owner, marker) : !task.interactionResolutionPending));
 }
 
-async function currentInteractionContext(ctx) {
-  if (typeof ctx.driver?.getActiveSoloChat !== 'function') return {};
+async function currentInteractionContext(ctx, {driver=ctx.driver,check}={}) {
+  check?.();
+  if (typeof driver?.getActiveSoloChat !== 'function') return {};
   const bound = Array.from(ctx.taskQueue?.values() || []).some(task => exactText(task.soloChat?.sessionId));
-  const mode = typeof ctx.driver.detectMode === 'function' ? await ctx.driver.detectMode() : null;
+  const mode = typeof driver.detectMode === 'function' ? await driver.detectMode() : null;
+  check?.();
   if ((mode?.mode && mode.mode !== 'solo') || (mode?.mode !== 'solo' && !bound)) return {};
-  const active = await ctx.driver.getActiveSoloChat();
+  const active = await driver.getActiveSoloChat();
+  check?.();
   return { activeSessionId: exactText(active?.active?.sessionId) || null };
 }
 
