@@ -318,39 +318,33 @@ async function handleOpenProject(req, res, ctx) {
       cdpReady: startResult.cdpReady
     };
 
-    // Poll for CDP target readiness (replaces hardcoded sleep)
-    const { fetchCDPTargets } = require('../../cdp/discovery');
-    const maxWaitMs = 15000;
-    const pollIntervalMs = 1000;
-    const startTime = Date.now();
-
+    // Post-launch diagnostics may inspect only the configured endpoint of
+    // this launch, not an arbitrary first page or a different CDP port.
+    const { discoverTarget, connectToTarget } = require('../../cdp/discovery');
+    const deadline = performance.now() + 15000;
     let pageTarget = null;
-    while (Date.now() - startTime < maxWaitMs) {
+    while (!ctx._shutdownInProgress && performance.now() < deadline) {
       try {
-        const targets = await fetchCDPTargets(cdpHost, cdpPort);
-        pageTarget = targets.find(t => t.type === 'page');
-        if (pageTarget && pageTarget.webSocketDebuggerUrl) break;
-      } catch {
-        // CDP not ready yet — retry
-      }
-      await waitForGatewayDelay(ctx, pollIntervalMs);
+        const target = await discoverTarget({
+          host: cdpHost, port: cdpPort, strictPort: true,
+          timeoutMs: Math.max(1, Math.min(5000, Math.ceil(deadline - performance.now())))
+        });
+        if (target.surface === 'workspace') { pageTarget = target; break; }
+      } catch { /* CDP not ready yet — retry the same endpoint */ }
+      const remaining = Math.ceil(deadline - performance.now());
+      if (remaining > 0 && !ctx._shutdownInProgress) await waitForGatewayDelay(ctx, Math.min(1000, remaining));
     }
 
-    // Try to check for restricted mode dialog via CDP
+    let cdpClient;
     try {
-      const { CDPClient } = require('../../cdp/client');
-
-      if (pageTarget && pageTarget.webSocketDebuggerUrl) {
-        const cdpClient = new CDPClient(pageTarget.webSocketDebuggerUrl);
-        await cdpClient.connect();
-        await cdpClient.send('DOM.enable');
-        await cdpClient.send('Runtime.enable');
+      if (pageTarget && !ctx._shutdownInProgress) {
+        cdpClient = await connectToTarget(pageTarget, { timeoutMs: 5000 });
+        if (ctx._shutdownInProgress) throw new Error('Gateway is shutting down');
         const { DomDriver } = require('../../cdp/dom-driver');
         const tempDriver = new DomDriver(cdpClient);
         const restrictedCheck = await tempDriver.checkRestrictedMode();
-        await cdpClient.close();
 
-        if (restrictedCheck && restrictedCheck.restricted) {
+        if (!ctx._shutdownInProgress && restrictedCheck?.restricted) {
           result.restrictedMode = true;
           result.restrictedInfo = restrictedCheck;
           result.message = '受限模式已启用，请在Trae CN窗口手动点击「信任」以继续';
@@ -359,12 +353,16 @@ async function handleOpenProject(req, res, ctx) {
     } catch (cdpErr) {
       // CDP not available yet (gateway just started, browser not ready) — non-fatal
       result._cdpCheckNote = 'CDP check skipped: ' + cdpErr.message;
+    } finally {
+      if (cdpClient) {
+        try { await cdpClient.close({ force: true, waitForClose: true }); } catch { /* preserve launch result */ }
+      }
     }
   } catch (err) {
     result = { success: false, projectPath, error: err.message };
   }
 
-  if (result && result.success === true) ctx._selectedWorkspacePath = projectPath;
+  if (!ctx._shutdownInProgress && result && result.success === true) ctx._selectedWorkspacePath = projectPath;
   ctx._json(req, res, result);
 }
 async function handleUpdateSelf(req, res, ctx) {

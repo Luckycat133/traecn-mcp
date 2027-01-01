@@ -2,21 +2,32 @@
 
 /* global document */
 
-const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const WebSocket = require('ws');
 const { TraeCNAutomationError } = require('./errors');
 const { CDPClient } = require('./client');
-const { getEnvWithFallback, safeClose } = require('../shared/utils');
+const { getEnvWithFallback } = require('../shared/utils');
 const { runtimeDefault } = require('../config/runtime-schema');
-const { readStreamWithLimit } = require('../shared/http-body');
+const {
+  CDP_REQUEST_TIMEOUT_MS, MAX_CDP_RESPONSE_BYTES, positiveBound, normalizePort,
+  normalizeDebuggerURL, validTargetId, remainingMs, metadataHTTP, metadataWS,
+  versionObject, normalizeWSVersion, normalizeTargetList
+} = require('./discovery-transport');
 
 const DEFAULT_DISCOVERY_PORTS = ['9222', '9223', '9224', '9225', '9226', '9230', '9333', '9334'];
 
-const CDP_REQUEST_TIMEOUT_MS = 5000;
-const MAX_CDP_RESPONSE_BYTES = 4 * 1024 * 1024;
+const DEFAULT_DISCOVERY_TIMEOUT_MS = 30000;
+const DEFAULT_PAGE_PROBE_TIMEOUT_MS = 5000;
+const DEFAULT_ATTACHMENT_TIMEOUT_MS = 15000;
+const DEFAULT_PROBE_CONCURRENCY = 4;
+const MAX_DISCOVERY_CANDIDATES = 128;
+const MAX_EXTRA_PORTS = 16;
+
+function discoveryDeadline(options = {}, fallback = DEFAULT_DISCOVERY_TIMEOUT_MS) {
+  const own = performance.now() + positiveBound(options.timeoutMs, fallback, 120000);
+  return Number.isFinite(options.deadlineAt) ? Math.min(own, options.deadlineAt) : own;
+}
 
 function classifyWorkspaceTarget(target = {}) {
   const url = String(target.url || '').split(/[?#]/, 1)[0].toLowerCase();
@@ -95,151 +106,35 @@ function describeCDPSurface(targets = []) {
 }
 
 /**
- * WebSocket fallback for listing CDP targets via Target.getTargets.
- * `wsPath` comes from App Support/<App>/DevToolsActivePort.
+ * HTTP discovery and browser-level WebSocket fallback share the same
+ * bounded transport and return the HTTP metadata shape to their consumers.
  */
-function fetchCDPTargetsWS(host, port, wsPath) {
-  return new Promise((resolve, reject) => {
-    const wsUrl = `ws://${host}:${port}${wsPath}`;
-    let ws;
-    try { ws = new WebSocket(wsUrl); } catch (e) { return reject(e); }
-    const to = setTimeout(() => {
-      try { ws.close(); } catch { /* best-effort close */ }
-      reject(new Error('CDP WS /list timed out'));
-    }, 5000);
-    ws.on('open', () => {
-      ws.send(JSON.stringify({ id: 1, method: 'Target.getTargets' }));
-    });
-    ws.on('message', (data) => {
-      let msg;
-      try { msg = JSON.parse(data.toString()); } catch { return; }
-      if (msg.id === 1) {
-        clearTimeout(to);
-        try { ws.close(); } catch { /* best-effort close */ }
-        if (msg.error) return reject(new Error('CDP WS error: ' + (msg.error.message || JSON.stringify(msg.error))));
-        resolve((msg.result && msg.result.targetInfos) || []);
-      }
-    });
-    ws.on('error', (e) => { clearTimeout(to); reject(e); });
-  });
-}
-
-async function fetchCDPTargets(host, port, wsPath) {
+async function fetchCDPTargets(host, port, wsPath, options = {}) {
   try {
-    return await fetchCDPTargetsHTTP(host, port);
-  } catch (httpErr) {
-    if (wsPath) {
-      try { return await fetchCDPTargetsWS(host, port, wsPath); }
-      catch { /* fall through */ }
+    return normalizeTargetList(await metadataHTTP(host, port, '/json/list', options), host, port);
+  } catch (httpError) {
+    if (wsPath && remainingMs(options.deadlineAt) > 0) {
+      try {
+        const value = await metadataWS(host, port, wsPath, 'Target.getTargets', options);
+        return normalizeTargetList(value?.targetInfos, host, port, true);
+      } catch { /* retain the original HTTP diagnostic */ }
     }
-    throw httpErr;
+    throw httpError;
   }
 }
 
-async function fetchCDPTargetsHTTP(host, port) {
-  return new Promise((resolve, reject) => {
-    const url = `http://${host}:${port}/json/list`;
-    const req = http.get(url, async (res) => {
-      if (res.statusCode !== 200) {
-        res.resume(); // drain to free the socket
-        reject(new Error(`CDP /json/list returned HTTP ${res.statusCode}`));
-        return;
-      }
-      try {
-        const result = await readStreamWithLimit(res, {
-          maxBytes: MAX_CDP_RESPONSE_BYTES,
-          overflowMessage: 'CDP /json/list response exceeds maximum size',
-          onOverflow: () => {
-            req.destroy(new Error('CDP /json/list response exceeds maximum size'));
-          },
-          onReject: reject,
-          onError: reject
-        });
-        resolve(JSON.parse(result.text));
-      } catch (err) {
-        reject(new Error(`Failed to parse CDP targets: ${err.message}`));
-      }
-    });
-    req.on('error', reject);
-    req.setTimeout(CDP_REQUEST_TIMEOUT_MS, () => {
-      req.destroy(new Error('CDP /json/list request timed out'));
-    });
-  });
-}
-
-/**
- * WebSocket fallback for fetching CDP version. Used when the HTTP
- * /json/version endpoint is unreachable (e.g. sandboxed runtimes
- * where localhost HTTP is proxied but the raw CDP WebSocket is not).
- * `wsPath` comes from the App Support/<App>/DevToolsActivePort file.
- */
-function fetchCDPVersionWS(host, port, wsPath) {
-  return new Promise((resolve, reject) => {
-    const wsUrl = `ws://${host}:${port}${wsPath}`;
-    let ws;
-    try { ws = new WebSocket(wsUrl); } catch (e) { return reject(e); }
-    const to = setTimeout(() => {
-      try { ws.close(); } catch { /* best-effort close */ }
-      reject(new Error('CDP WS /version timed out'));
-    }, 5000);
-    ws.on('open', () => {
-      ws.send(JSON.stringify({ id: 1, method: 'Browser.getVersion' }));
-    });
-    ws.on('message', (data) => {
-      let msg;
-      try { msg = JSON.parse(data.toString()); } catch { return; }
-      if (msg.id === 1) {
-        clearTimeout(to);
-        try { ws.close(); } catch { /* best-effort close */ }
-        if (msg.error) return reject(new Error('CDP WS error: ' + (msg.error.message || JSON.stringify(msg.error))));
-        resolve(msg.result || {});
-      }
-    });
-    ws.on('error', (e) => { clearTimeout(to); reject(e); });
-  });
-}
-
-async function fetchCDPVersion(host, port, wsPath) {
+async function fetchCDPVersion(host, port, wsPath, options = {}) {
   try {
-    return await fetchCDPVersionHTTP(host, port);
-  } catch (httpErr) {
-    if (wsPath) {
-      try { return await fetchCDPVersionWS(host, port, wsPath); }
-      catch { /* fall through to original error */ }
-    }
-    throw httpErr;
-  }
-}
-
-async function fetchCDPVersionHTTP(host, port) {
-  return new Promise((resolve, reject) => {
-    const url = `http://${host}:${port}/json/version`;
-    const req = http.get(url, async (res) => {
-      if (res.statusCode !== 200) {
-        res.resume();
-        reject(new Error(`CDP /json/version returned HTTP ${res.statusCode}`));
-        return;
-      }
+    return versionObject(await metadataHTTP(host, port, '/json/version', options));
+  } catch (httpError) {
+    if (wsPath && remainingMs(options.deadlineAt) > 0) {
       try {
-        const result = await readStreamWithLimit(res, {
-          maxBytes: MAX_CDP_RESPONSE_BYTES,
-          overflowMessage: 'CDP /json/version response exceeds maximum size',
-          onOverflow: () => {
-            req.destroy(new Error('CDP /json/version response exceeds maximum size'));
-          },
-          onReject: reject,
-          onError: reject
-        });
-        resolve(JSON.parse(result.text));
-      } catch (err) {
-        reject(new Error(`Failed to parse CDP version: ${err.message}`));
-      }
-    });
-    req.on('error', reject);
-    req.setTimeout(CDP_REQUEST_TIMEOUT_MS, () => {
-      req.destroy(new Error('CDP /json/version request timed out'));
-    });
-  });
+        const result = await metadataWS(host, port, wsPath, 'Browser.getVersion', options);
+        return normalizeWSVersion(result, host, port, wsPath);
+      } catch { /* retain the original HTTP diagnostic */ }
+    }
+    throw httpError;
+  }
 }
 
 function isTraeCNVersion(version) {
@@ -254,17 +149,21 @@ function isTraeCNVersion(version) {
  * ~/Library/Application Support/Trae CN/DevToolsActivePort.
  */
 function readDevToolsActivePort(appName) {
+  let fd;
   try {
     const file = path.join(os.homedir(), 'Library', 'Application Support', appName, 'DevToolsActivePort');
-    const lines = fs.readFileSync(file, 'utf8').split('\n').map(l => l.trim()).filter(Boolean);
-    const port = Number(lines[0]);
-    const wsPath = lines[1] || '';
-    if (Number.isInteger(port) && port > 0 && port < 65536) {
-      return { port: String(port), wsPath };
-    }
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size > 1024) return null;
+    const bytes = Buffer.alloc(1025);
+    const count = fs.readSync(fd, bytes, 0, bytes.length, null);
+    if (count > 1024) return null;
+    const [rawPort, wsPath = ''] = bytes.subarray(0, count).toString('utf8').split(/\r?\n/);
+    const port = normalizePort(rawPort);
+    if (port) return { port, wsPath: wsPath.trim() };
   } catch {
-    // File absent for this app — not fatal.
-  }
+    // Missing/unreadable/nonregular discovery hints are not authoritative.
+  } finally { if (fd !== undefined) { try { fs.closeSync(fd); } catch { /* already closed */ } } }
   return null;
 }
 
@@ -272,7 +171,7 @@ function uniquePorts(...groups) {
   const ports = [];
   for (const group of groups) {
     for (const raw of group || []) {
-      const port = String(raw || '').trim();
+      const port = normalizePort(raw);
       if (port && !ports.includes(port)) ports.push(port);
     }
   }
@@ -280,6 +179,8 @@ function uniquePorts(...groups) {
 }
 
 async function resolveCDPEndpoint(options = {}) {
+  const deadlineAt = discoveryDeadline(options);
+  const timeoutMs = positiveBound(options.requestTimeoutMs, CDP_REQUEST_TIMEOUT_MS, 60000);
   const host = options.host || getEnvWithFallback(
     'TRAECN_CDP_HOST',
     'TRAE_CDP_HOST',
@@ -294,13 +195,13 @@ async function resolveCDPEndpoint(options = {}) {
   const extraPorts = String(getEnvWithFallback('TRAECN_DISCOVERY_PORTS', 'TRAE_DISCOVERY_PORTS', '') || '')
     .split(',')
     .map(p => p.trim())
-    .filter(Boolean);
+    .filter(Boolean).slice(0, MAX_EXTRA_PORTS);
 
   const devtools = readDevToolsActivePort('Trae CN');
-  const wsPathByPort = {};
+  const wsPathByPort = Object.create(null);
   if (devtools?.wsPath) wsPathByPort[devtools.port] = devtools.wsPath;
 
-  const ports = uniquePorts(
+  const ports = options.strictPort === true ? uniquePorts([configuredPort]) : uniquePorts(
     [configuredPort],
     [quickstartPort],
     extraPorts,
@@ -312,10 +213,23 @@ async function resolveCDPEndpoint(options = {}) {
   let firstReachable = null;
 
   for (const port of ports) {
+    if (remainingMs(deadlineAt) <= 0) break;
     const wsPath = wsPathByPort[String(port)] || '';
     try {
-      const version = await fetchCDPVersion(host, port, wsPath);
+      const version = await fetchCDPVersion(host, port, wsPath, { timeoutMs, deadlineAt });
       const endpoint = { host, port, version, isTraeCN: isTraeCNVersion(version), wsPathByPort };
+      if (endpoint.isTraeCN) {
+        const browserUrl = normalizeDebuggerURL(version.webSocketDebuggerUrl, host, port);
+        if (browserUrl) {
+          const address = new URL(browserUrl);
+          if (/^\/devtools\/browser\/[^/]+$/.test(address.pathname)) {
+            // A verified HTTP version can supply the browser socket hint
+            // even when /json/list itself is unavailable. Never follow an
+            // advertised browser socket on a different authority.
+            wsPathByPort[port] = address.pathname + address.search;
+          }
+        }
+      }
       if (!firstReachable) firstReachable = endpoint;
       if (endpoint.isTraeCN) return endpoint;
     } catch (err) {
@@ -334,8 +248,8 @@ async function resolveCDPEndpoint(options = {}) {
 
 function scoreTarget(target, titleKeywords) {
   let score = 0;
-  const title = (target.title || '').toLowerCase();
-  const url = (target.url || '').toLowerCase();
+  const title = String(target.title || '').toLowerCase();
+  const url = String(target.url || '').toLowerCase();
 
   if (target.type === 'page') {
     score += 10;
@@ -377,7 +291,71 @@ function scoreTarget(target, titleKeywords) {
   return score;
 }
 
+async function probeTarget(candidate, deadlineAt, configuredTimeout) {
+  const timeoutMs = Math.min(configuredTimeout, remainingMs(deadlineAt));
+  if (!(timeoutMs > 0)) throw new Error('CDP readiness probe timed out');
+  const client = new CDPClient(candidate.webSocketDebuggerUrl, {
+    handshakeTimeoutMs: timeoutMs,
+    commandTimeoutMs: timeoutMs,
+    maxPayloadBytes: MAX_CDP_RESPONSE_BYTES,
+    closeGraceMs: 250
+  });
+  let timer;
+  try {
+    const readiness = await Promise.race([
+      (async () => {
+        await client.connect();
+        const check = await client.send('Runtime.evaluate', {
+          expression: `
+            ({
+              mode: (${readWorkspaceMode.toString()})(${JSON.stringify(candidate.workspaceKind)}),
+              focused: document.hasFocus(),
+              visible: document.visibilityState === 'visible',
+              composer: !!document.querySelector('.chat-input-v2-input-box-editable')?.getClientRects().length
+            })
+          `,
+          returnByValue: true
+        });
+        const value = check?.result?.value;
+        if (check?.exceptionDetails || !value || typeof value !== 'object' ||
+            !['solo', 'ide', null].includes(value.mode) ||
+            !['focused', 'visible', 'composer'].every(key => typeof value[key] === 'boolean')) {
+          throw new Error('CDP readiness evaluation did not identify a usable target');
+        }
+        return value;
+      })(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('CDP readiness probe timed out')), timeoutMs);
+      })
+    ]);
+    return { candidate, readiness };
+  } finally {
+    clearTimeout(timer);
+    try { await client.close({ force: true, waitForClose: true }); } catch { /* preserve probe outcome */ }
+  }
+}
+
+async function probeCandidates(candidates, options, deadlineAt) {
+  const concurrency = positiveBound(options.maxConcurrentProbes, DEFAULT_PROBE_CONCURRENCY, 16);
+  const timeoutMs = positiveBound(options.probeTimeoutMs, DEFAULT_PAGE_PROBE_TIMEOUT_MS, 60000);
+  const results = [];
+  let next = 0;
+  const worker = async () => {
+    while (next < candidates.length && remainingMs(deadlineAt) > 0) {
+      const index = next++;
+      const candidate = candidates[index];
+      try { results[index] = await probeTarget(candidate, deadlineAt, timeoutMs); }
+      catch { /* An unavailable page is not a successful readiness observation. */ }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, candidates.length) }, worker));
+  // A truncated scan is not equivalent to ranking all available candidates.
+  return { results: results.filter(Boolean), complete: next === candidates.length };
+}
+
 async function discoverTarget(options = {}) {
+  const deadlineAt = discoveryDeadline(options);
+  const requestTimeoutMs = positiveBound(options.requestTimeoutMs, CDP_REQUEST_TIMEOUT_MS, 60000);
   const host = getEnvWithFallback('TRAECN_CDP_HOST', 'TRAE_CDP_HOST', runtimeDefault('TRAECN_CDP_HOST'));
   const port = getEnvWithFallback(
     'TRAECN_REMOTE_DEBUGGING_PORT',
@@ -387,7 +365,10 @@ async function discoverTarget(options = {}) {
   const titleContains = getEnvWithFallback('TRAECN_CDP_TARGET_TITLE_CONTAINS', 'TRAE_CDP_TARGET_TITLE_CONTAINS', 'Trae');
   const urlContains = getEnvWithFallback('TRAECN_CDP_TARGET_URL_CONTAINS', 'TRAE_CDP_TARGET_URL_CONTAINS', '');
 
-  const endpoint = await resolveCDPEndpoint({ host: options.host || host, port: options.port || port });
+  const endpoint = await resolveCDPEndpoint({
+    host: options.host || host, port: options.port || port,
+    strictPort: options.strictPort, requestTimeoutMs, deadlineAt
+  });
   const effectiveHost = endpoint.host;
   const effectivePort = endpoint.port;
   if (!endpoint.isTraeCN) {
@@ -398,7 +379,9 @@ async function discoverTarget(options = {}) {
 
   let targets;
   try {
-    targets = await fetchCDPTargets(effectiveHost, effectivePort, (endpoint.wsPathByPort && endpoint.wsPathByPort[String(effectivePort)]) || '');
+    targets = await fetchCDPTargets(effectiveHost, effectivePort,
+      (endpoint.wsPathByPort && endpoint.wsPathByPort[String(effectivePort)]) || '',
+      { timeoutMs: requestTimeoutMs, deadlineAt });
   } catch (err) {
     throw TraeCNAutomationError.connectionFailed(effectiveHost, effectivePort, err.message);
   }
@@ -416,7 +399,7 @@ async function discoverTarget(options = {}) {
     .filter(Boolean);
 
   const pages = targets
-    .filter(t => t.type === 'page' && t.webSocketDebuggerUrl)
+    .filter(t => t.type === 'page' && validTargetId(t.id) && t.webSocketDebuggerUrl)
     .map(t => ({
       ...t,
       surface: classifyTargetSurface(t),
@@ -434,36 +417,16 @@ async function discoverTarget(options = {}) {
     : workspaces.length || !allowSetup ? workspaces
       : pages.filter(t => t.surface === 'setup');
 
-  const probeResults = await Promise.allSettled(
-    candidates.map(async (candidate) => {
-      const client = new CDPClient(candidate.webSocketDebuggerUrl);
-      try {
-        await client.connect();
-        const checkResult = await client.send('Runtime.evaluate', {
-          expression: `
-            ({
-              mode: (${readWorkspaceMode.toString()})(${JSON.stringify(candidate.workspaceKind)}),
-              focused: document.hasFocus(),
-              visible: document.visibilityState === 'visible',
-              composer: !!document.querySelector('.chat-input-v2-input-box-editable')?.getClientRects().length
-            })
-          `,
-          returnByValue: true
-        });
-        return { candidate, readiness: checkResult.result?.value || {} };
-      } finally {
-        await safeClose(client);
-      }
-    })
-  );
+  if (candidates.length > MAX_DISCOVERY_CANDIDATES) {
+    throw TraeCNAutomationError.connectionFailed(effectiveHost, effectivePort, 'Too many CDP workspace candidates');
+  }
+  const probes = await probeCandidates(candidates, options, deadlineAt);
 
   // The standalone Agent is the current chat surface. A restored, focused
   // workbench must not take precedence over a visible Agent window.
   const visibleAgent = ({ candidate, readiness }) =>
     Number(candidate.workspaceKind === 'agent' && readiness.visible === true);
-  const selected = probeResults
-    .filter(result => result.status === 'fulfilled')
-    .map(result => result.value)
+  const selected = (probes.complete ? probes.results : [])
     .filter(item => !options.mode || item.readiness.mode === options.mode)
     .sort((left, right) => visibleAgent(right) - visibleAgent(left)
       || Number(Boolean(right.readiness.focused)) - Number(Boolean(left.readiness.focused))
@@ -483,27 +446,34 @@ async function discoverTarget(options = {}) {
 
   throw TraeCNAutomationError.connectionFailed(
     effectiveHost, effectivePort,
-    `No matching Trae CN ${options.surface || options.mode || 'workspace or setup'} target found (${candidates.length} candidates probed)`
+    `No matching Trae CN ${options.surface || options.mode || 'workspace or setup'} target found (${probes.complete ? candidates.length + ' candidates probed' : 'discovery deadline elapsed'})`
   );
 }
 
-async function connectToTarget(targetInfo) {
-  const wsUrl = targetInfo.webSocketDebuggerUrl;
-  if (!wsUrl) {
-    throw new Error('Target has no WebSocket debugger URL');
+async function connectToTarget(targetInfo, options = {}) {
+  let wsUrl = targetInfo?.webSocketDebuggerUrl;
+  if (!wsUrl) throw new Error('Target has no WebSocket debugger URL');
+  if (targetInfo.cdpHost !== undefined || targetInfo.cdpPort !== undefined) {
+    wsUrl = normalizeDebuggerURL(wsUrl, targetInfo.cdpHost, targetInfo.cdpPort, targetInfo.id);
+    if (!wsUrl) throw new Error('CDP target debugger URL does not belong to the discovered endpoint');
   }
-
-  const client = new CDPClient(wsUrl);
+  const deadlineAt = discoveryDeadline(options || {}, DEFAULT_ATTACHMENT_TIMEOUT_MS);
+  const handshakeTimeoutMs = Math.min(10000, remainingMs(deadlineAt));
+  if (!(handshakeTimeoutMs > 0)) throw TraeCNAutomationError.cdpTimeout('target attachment', 0);
+  const client = new CDPClient(wsUrl, { handshakeTimeoutMs });
   try {
     await client.connect();
-    await client.send('DOM.enable');
-    await client.send('Runtime.enable');
-  } catch (err) {
-    await client.close();
-    throw err;
+    for (const method of ['DOM.enable', 'Runtime.enable']) {
+      const timeoutMs = remainingMs(deadlineAt);
+      if (!(timeoutMs > 0)) throw TraeCNAutomationError.cdpTimeout(method, 0);
+      await client.send(method, {}, timeoutMs);
+    }
+    if (!client.isConnected) throw TraeCNAutomationError.cdpDisconnected('target attachment lost');
+    return client;
+  } catch (error) {
+    try { await client.close({ force: true, waitForClose: true }); } catch { /* preserve attachment error */ }
+    throw error;
   }
-
-  return client;
 }
 
 module.exports = {

@@ -1,10 +1,11 @@
 'use strict';
 
-const http = require('http');
 const fs = require('fs');
 const path = require('path');
-const { CDPClient } = require('../src/cdp/client');
-const { classifyTargetSurface, discoverTarget, isTraeCNVersion, resolveCDPEndpoint } = require('../src/cdp/discovery');
+const {
+  classifyTargetSurface, discoverTarget, connectToTarget, isTraeCNVersion,
+  resolveCDPEndpoint, fetchCDPVersion, fetchCDPTargets
+} = require('../src/cdp/discovery');
 const dom = require('../src/cdp/browser-dom');
 const { loadEnv } = require('../src/config/env');
 const { getEnvWithFallback } = require('../src/shared/utils');
@@ -35,19 +36,6 @@ function argValue(name, fallback) {
 
 let CDP_HOST = argValue('--host', getEnvWithFallback('TRAECN_CDP_HOST', 'TRAE_CDP_HOST', runtimeDefault('TRAECN_CDP_HOST')));
 let CDP_PORT = argValue('--port', getEnvWithFallback('TRAECN_REMOTE_DEBUGGING_PORT', 'TRAE_REMOTE_DEBUGGING_PORT', runtimeDefault('TRAECN_REMOTE_DEBUGGING_PORT')));
-
-async function fetchJSON(url) {
-  return new Promise((resolve, reject) => {
-    http.get(url, (res) => {
-      let data = '';
-      res.on('data', chunk => data += chunk);
-      res.on('end', () => {
-        try { resolve(JSON.parse(data)); }
-        catch (err) { reject(new Error(`Failed to parse: ${err.message}`)); }
-      });
-    }).on('error', reject);
-  });
-}
 
 function verifyResults(target, version, results, adapterInfo, workspaceKind) {
   const agentWindow = workspaceKind === 'agent';
@@ -204,8 +192,9 @@ async function scanDOM(client, scanConfig = getScanConfig()) {
 async function main() {
   console.log('[inspect-traecn] TraeCN CDP + DOM Inspector');
 
+  let endpoint;
   try {
-    const endpoint = await resolveCDPEndpoint({ host: CDP_HOST, port: CDP_PORT });
+    endpoint = await resolveCDPEndpoint({ host: CDP_HOST, port: CDP_PORT });
     if (endpoint.port !== CDP_PORT || endpoint.host !== CDP_HOST) {
       console.log(`[inspect-traecn] Auto-selected TraeCN CDP endpoint: ${endpoint.host}:${endpoint.port}`);
     }
@@ -218,16 +207,17 @@ async function main() {
   console.log(`[inspect-traecn] CDP target: ${CDP_HOST}:${CDP_PORT}`);
   console.log('');
 
+  const wsPath = endpoint?.wsPathByPort?.[String(CDP_PORT)] || '';
   let version;
   try {
-    version = await fetchJSON(`http://${CDP_HOST}:${CDP_PORT}/json/version`);
+    version = endpoint?.version || await fetchCDPVersion(CDP_HOST, CDP_PORT, wsPath);
     console.log('[inspect-traecn] CDP Version:');
     console.log(`  Browser: ${version.Browser || 'Unknown'}`);
     console.log(`  Protocol: ${version['Protocol-Version'] || 'Unknown'}`);
     console.log(`  TraeCN version: ${parseTraeVersion(version) || 'not present in CDP metadata'}`);
     console.log(`  Owner: ${isTraeCNVersion(version) ? 'TraeCN' : 'not TraeCN'}`);
     console.log('');
-    if (VERIFY_MODE && !isTraeCNVersion(version)) {
+    if (!isTraeCNVersion(version)) {
       console.error('[inspect-traecn] Verify failed: CDP endpoint is reachable, but it does not look like TraeCN.');
       console.error(`  User-Agent: ${version['User-Agent'] || 'Unknown'}`);
       console.error('  Check TRAECN_REMOTE_DEBUGGING_PORT; another browser may be using this port.');
@@ -246,7 +236,7 @@ async function main() {
 
   let targets;
   try {
-    targets = await fetchJSON(`http://${CDP_HOST}:${CDP_PORT}/json/list`);
+    targets = await fetchCDPTargets(CDP_HOST, CDP_PORT, wsPath);
   } catch (err) {
     console.error(`[inspect-traecn] Failed to list targets: ${err.message}`);
     process.exit(1);
@@ -264,7 +254,7 @@ async function main() {
   if (requestedSurface && !['agent', 'workbench'].includes(requestedSurface)) {
     throw new Error('--surface must be agent or workbench');
   }
-  const selected = await discoverTarget({ host: CDP_HOST, port: CDP_PORT, surface: requestedSurface });
+  const selected = await discoverTarget({ host: CDP_HOST, port: CDP_PORT, surface: requestedSurface, strictPort: true });
   const pageTargets = [selected].filter(target => classifyTargetSurface(target) === 'workspace');
 
   if (pageTargets.length === 0) {
@@ -282,9 +272,7 @@ async function main() {
 
     let client;
     try {
-      client = new CDPClient(target.webSocketDebuggerUrl);
-      await client.connect();
-      await client.send('DOM.enable');
+      client = await connectToTarget(target);
 
       const environment = await detectTraeEnvironment({
         client,
@@ -421,7 +409,7 @@ async function main() {
       }
     } finally {
       if (client) {
-        await client.close();
+        try { await client.close({ force: true, waitForClose: true }); } catch { /* preserve scan outcome */ }
       }
     }
   }

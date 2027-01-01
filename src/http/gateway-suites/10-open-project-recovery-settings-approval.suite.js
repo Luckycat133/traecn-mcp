@@ -242,8 +242,11 @@ asyncTest('Gateway open-project can opt into a separate window via newInstance=t
   // CDP probe inside the handler should still run; return nothing so the polling
   // loop times out gracefully and we don't have to mock the rest of the flow.
   const discovery = require('../../cdp/discovery');
-  const origFetch = discovery.fetchCDPTargets;
-  discovery.fetchCDPTargets = async () => [];
+  const origDiscover = discovery.discoverTarget;
+  discovery.discoverTarget = async options => {
+    assert.strictEqual(options.strictPort, true);
+    throw new Error('fixture launched endpoint is not ready');
+  };
 
   let responseData = null;
   let responseStatus = null;
@@ -271,7 +274,7 @@ asyncTest('Gateway open-project can opt into a separate window via newInstance=t
     quickstart.isTraeCNRunning = origIsRunning;
     quickstart.findTraeCNBinary = origFind;
     quickstart.startTraeCN = origStart;
-    discovery.fetchCDPTargets = origFetch;
+    discovery.discoverTarget = origDiscover;
   }
 });
 

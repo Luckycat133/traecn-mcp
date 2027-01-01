@@ -1,5 +1,7 @@
 'use strict';
 
+const { TraeCNAutomationError } = require('./errors');
+
 const DOM_DOC_CACHE_TTL = 2000;
 const COMPILED_REGEX_CACHE_MAX = 512;
 const _compiledRegexCache = new Map();
@@ -27,40 +29,78 @@ function compileCachedRegExp(pattern, flags = '') {
   }
 }
 
+function documentOwner(client) {
+  return client && 'connectionIdentity' in client ? client.connectionIdentity : client;
+}
+
 class DomCache {
   constructor() {
-    this._doc = null;
-    this._docTs = 0;
+    // CDP node IDs are renderer/transport-local. Neither a stale document
+    // from another client nor a delayed old-generation response may be reused.
+    this._entries = new WeakMap();
+    this._bound = new WeakSet();
+  }
+
+  _bind(client) {
+    if (typeof client.on !== 'function' || this._bound.has(client)) return;
+    this._bound.add(client);
+    client.on('DOM.documentUpdated', () => this.invalidate(client));
   }
 
   async getDocument(client) {
-    const now = Date.now();
-    if (this._doc && now - this._docTs < DOM_DOC_CACHE_TTL) {
-      return this._doc;
+    const owner = documentOwner(client);
+    this._bind(client);
+    let entry = this._entries.get(client);
+    if (!entry || entry.owner !== owner) {
+      entry = { owner, document: null, timestamp: 0, pending: null };
+      this._entries.set(client, entry);
     }
-    const { root } = await client.send('DOM.getDocument', { depth: -1 });
-    this._doc = root;
-    this._docTs = now;
-    return root;
+    if (entry.document && performance.now() - entry.timestamp < DOM_DOC_CACHE_TTL) return entry.document;
+    if (entry.pending) return entry.pending;
+
+    const pending = Promise.resolve().then(async () => {
+      const { root } = await client.send('DOM.getDocument', { depth: -1 });
+      if (this._entries.get(client) !== entry || documentOwner(client) !== owner) {
+        throw TraeCNAutomationError.cdpDisconnected('DOM document owner changed');
+      }
+      if (!root || !Number.isSafeInteger(root.nodeId) || root.nodeId <= 0) {
+        throw TraeCNAutomationError.sendFailed('CDP returned an invalid DOM document root');
+      }
+      entry.document = root;
+      entry.timestamp = performance.now();
+      return root;
+    });
+    entry.pending = pending;
+    try { return await pending; }
+    finally { if (entry.pending === pending) entry.pending = null; }
   }
 
-  invalidate() {
-    this._doc = null;
-    this._docTs = 0;
+  isCurrent(client, root) {
+    const entry = this._entries.get(client);
+    return entry?.owner === documentOwner(client) && entry.document === root;
+  }
+
+  invalidate(client) {
+    if (client) this._entries.delete(client);
+    else this._entries = new WeakMap();
   }
 }
 
 const _globalCache = new DomCache();
 
-async function querySelector(client, selector) {
+async function queryDocument(client, method, selector) {
   const root = await _globalCache.getDocument(client);
-  const { nodeId } = await client.send('DOM.querySelector', { nodeId: root.nodeId, selector });
+  if (!_globalCache.isCurrent(client, root)) throw TraeCNAutomationError.cdpDisconnected('DOM document changed before query');
+  return client.send(method, { nodeId: root.nodeId, selector });
+}
+
+async function querySelector(client, selector) {
+  const { nodeId } = await queryDocument(client, 'DOM.querySelector', selector);
   return nodeId || null;
 }
 
 async function querySelectorAll(client, selector) {
-  const root = await _globalCache.getDocument(client);
-  const { nodeIds } = await client.send('DOM.querySelectorAll', { nodeId: root.nodeId, selector });
+  const { nodeIds } = await queryDocument(client, 'DOM.querySelectorAll', selector);
   return nodeIds || [];
 }
 
@@ -107,7 +147,7 @@ async function getInnerText(client, nodeId) {
     });
     return result.value || '';
   } catch {
-    _globalCache.invalidate();
+    _globalCache.invalidate(client);
     return '';
   }
 }
@@ -192,7 +232,7 @@ async function setContentEditableText(client, nodeId, text) {
     windowsVirtualKeyCode: 8
   });
   await client.send('Input.insertText', { text });
-  _globalCache.invalidate();
+  _globalCache.invalidate(client);
 }
 
 async function pressEnter(client) {
@@ -237,7 +277,7 @@ async function isVisible(client, nodeId) {
     });
     return !!result.value;
   } catch {
-    _globalCache.invalidate();
+    _globalCache.invalidate(client);
     return false;
   }
 }

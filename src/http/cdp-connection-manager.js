@@ -34,15 +34,25 @@ const {
 // fault-injection tests can evaluate `Gateway.prototype._ensureConnection` and
 // `Gateway.prototype._connectTraeTarget` in an isolated VM context.
 const CONNECTION_PROTOTYPE_METHODS = {
-  async _connectTraeTarget(target, prepare) {
+  async _connectTraeTarget(target, prepare, ownership = {}) {
+    if (this._shutdownInProgress) throw TraeCNAutomationError.cdpDisconnected('Gateway is shutting down');
+    if (ownership.isCurrent && !ownership.isCurrent()) {
+      throw TraeCNAutomationError.cdpDisconnected('CDP attachment superseded');
+    }
+    const previous = this.client;
+    const leaseSignal = Promise.withResolvers();
+    const lease = { done: leaseSignal.promise, published: false };
+    this._cdpAttachmentLease = lease;
     const assertActive = () => {
-      if (this._shutdownInProgress) {
-        throw TraeCNAutomationError.cdpDisconnected('Gateway is shutting down');
+      if (this._shutdownInProgress) throw TraeCNAutomationError.cdpDisconnected('Gateway is shutting down');
+      if (this._cdpAttachmentLease !== lease || this.client !== previous ||
+          (ownership.isCurrent && !ownership.isCurrent())) {
+        throw TraeCNAutomationError.cdpDisconnected('CDP attachment superseded');
       }
     };
-    assertActive();
-    const client = await connectToTarget(target, target.client);
+    let client;
     try {
+      client = await connectToTarget(target, target.client);
       assertActive();
       const environment = await this.detectTraeEnvironment({
         client,
@@ -61,113 +71,190 @@ const CONNECTION_PROTOTYPE_METHODS = {
       const result = await (prepare ? prepare(driver) : undefined);
       assertActive();
       if (result?.success === false) {
-        await client.close();
+        if (client !== previous) {
+          try { await client.close({ force: true, waitForClose: true }); } catch { /* preserve preparation result */ }
+        }
         return result;
       }
-      const previous = this.client;
-      if (previous && previous !== client) this.healthWatcher?.stop();
+      if (!client.isConnected) throw TraeCNAutomationError.cdpDisconnected('CDP target disconnected during attachment');
+      if (previous && previous !== client) {
+        try { this.healthWatcher?.stop(); } catch { /* diagnostics cannot invalidate the candidate */ }
+      }
+      // Publish the full verified attachment as one synchronous ownership
+      // transition. A late probe must never pair an old adapter with a new socket.
       this.client = client;
       this.traeEnvironment = environment;
       this.traeAdapter = adapter;
       this.traeTarget = target;
+      if (target.workspaceKind) this._lastOwnedTraeWorkspaceKind = target.workspaceKind;
       this.driver = driver;
       this._driverRouter = null;
-      this.healthWatcher?.start(client);
+      lease.published = true;
+      try { this.healthWatcher?.start(client); } catch (error) {
+        console.warn('[Gateway] Health watcher could not attach:', error?.message);
+      }
       if (previous && previous !== client) {
-        try {
-          await previous.close();
-        } catch {
-          /* The verified replacement is already connected. */
-        }
+        try { await previous.close(); } catch { /* verified replacement already owns the gateway */ }
       }
       return result;
     } catch (error) {
-      try {
-        await client.close();
-      } catch {
-        /* Preserve the connection error. */
+      // A candidate owns only its own provisional connection. Never close a
+      // client that has meanwhile been adopted by another successful attach.
+      if (client && this.client !== client) {
+        try { await client.close({ force: true, waitForClose: true }); } catch { /* preserve the primary error */ }
       }
       throw error;
+    } finally {
+      if (this._cdpAttachmentLease === lease) this._cdpAttachmentLease = null;
+      leaseSignal.resolve();
     }
+  },
+
+  async _discoverOwnedTraeTarget(workspaceKind, isCurrent) {
+    const assertActive = () => {
+      if (this._shutdownInProgress) throw TraeCNAutomationError.cdpDisconnected('Gateway is shutting down');
+      if (isCurrent && !isCurrent()) throw TraeCNAutomationError.cdpDisconnected('CDP attachment superseded');
+    };
+    assertActive();
+    try {
+      const target = await discoverTarget(workspaceKind ? { surface: workspaceKind } : {});
+      assertActive();
+      return target;
+    } catch (error) {
+      assertActive();
+      // An active task may reconcile only against its owned native surface.
+      // An idle operator can still fall back to a different available window.
+      if (!workspaceKind || [...this.taskQueue.values()].some(task => !this._isTerminalTaskStatus(task.status))) throw error;
+      const target = await discoverTarget();
+      assertActive();
+      return target;
+    }
+  },
+
+  async _recoverCdpAttachment(reason, { expectedClient = this.client, isCurrent } = {}) {
+    const active = () => !this._shutdownInProgress && this.client === expectedClient &&
+      (!isCurrent || isCurrent());
+    const attached = () => this.client?.isConnected && this.driver && this.client !== expectedClient
+      ? { ok: true, attached: true, client: this.client } : false;
+    if (!active()) return false;
+    // A foreground connection already owns any necessary process recovery.
+    // Its result, not a second independently prepared driver, is authoritative.
+    if (this._ensureConnectionPromise) {
+      try { await this._ensureConnectionPromise; } catch { /* foreground owns the outcome */ }
+      return false;
+    }
+    if (this._recoveryConnectionPromise) return this._recoveryConnectionPromise;
+    const lastOwnedKind = this.traeTarget?.workspaceKind || this._lastOwnedTraeWorkspaceKind || null;
+    const hasActiveTasks = lastOwnedKind && [...this.taskQueue.values()].some(task => !this._isTerminalTaskStatus(task.status));
+    const workspaceKind = hasActiveTasks ? lastOwnedKind : this.preferredTraeWorkspaceKind || lastOwnedKind;
+    const pending = Promise.resolve().then(async () => {
+      const tryAttach = async () => {
+        if (!active()) return false;
+        const target = await this._discoverOwnedTraeTarget(workspaceKind, active);
+        if (!active()) return false;
+        await this._connectTraeTarget(target, undefined, { isCurrent: active });
+        return this.traeTarget === target ? attached() : false;
+      };
+      // Transport loss does not prove the desktop process needs to be
+      // relaunched. Try the owned endpoint before the existing opt-in process
+      // recovery policy, and never launch twice through competing callers.
+      try { return await tryAttach(); }
+      catch (error) {
+        if (!active()) return false;
+        const recovered = await this._attemptTraeRecovery(reason || error);
+        if (!recovered || !active()) return false;
+        return tryAttach();
+      }
+    });
+    this._recoveryConnectionPromise = pending;
+    try { return await pending; }
+    finally { if (this._recoveryConnectionPromise === pending) this._recoveryConnectionPromise = null; }
   },
 
   async _ensureConnection() {
     const ensureActive = () => {
-      if (this._shutdownInProgress) {
-        throw TraeCNAutomationError.cdpDisconnected('Gateway is shutting down');
-      }
+      if (this._shutdownInProgress) throw TraeCNAutomationError.cdpDisconnected('Gateway is shutting down');
     };
-    const hasConnection = () => Boolean(this.client?.isConnected && this.driver);
     ensureActive();
+    if (this._ensureConnectionPromise) return this._ensureConnectionPromise;
 
-    const closeCurrentConnection = async (client = this.client) => {
-      if (!client) return;
-      try {
-        await client.close();
-      } catch (e) {
-        console.error('[Gateway] Error closing stale CDP client:', e.message);
-      }
-      if (this.client !== client) return;
-      this.client = null;
-      this.driver = null;
-      this._driverRouter = null;
-      this.traeEnvironment = null;
-      this.traeAdapter = null;
-      this.traeTarget = null;
-      if (this.healthWatcher) this.healthWatcher.stop();
-    };
-
-    const connectFresh = async () => {
-      for (let attempt = 0; attempt < 2; attempt++) {
-        try {
+    const work = Promise.resolve().then(async () => {
+      const hasConnection = () => Boolean(this.client?.isConnected && this.driver);
+      let lastOwnedKind = this.traeTarget?.workspaceKind || this._lastOwnedTraeWorkspaceKind || null;
+      const activeTasks = () => [...this.taskQueue.values()].some(task => !this._isTerminalTaskStatus(task.status));
+      const waitForAttachment = async () => {
+        const lease = this._cdpAttachmentLease;
+        if (lease && !lease.published) {
+          await lease.done;
           ensureActive();
-          let discovered;
+        }
+      };
+      ensureActive();
+
+      if (this._recoveryConnectionPromise) {
+        try { await this._recoveryConnectionPromise; } catch { /* foreground discovery may retry */ }
+        ensureActive();
+      }
+      await waitForAttachment();
+
+      const closeCurrentConnection = async (client = this.client) => {
+        if (!client) return;
+        if (this.client === client && this.traeTarget?.workspaceKind) {
+          lastOwnedKind = this.traeTarget.workspaceKind;
+          // Keep the last verified surface even when discovery itself fails
+          // and the live attachment fields have to be cleared for another retry.
+          this._lastOwnedTraeWorkspaceKind = lastOwnedKind;
+        }
+        // Retiring our own stale client must not trigger a competing watcher
+        // recovery. Do not stop a watcher already attached to a newer client.
+        const watcherStopped = this.healthWatcher?._client === client;
+        if (watcherStopped) this.healthWatcher.stop();
+        try { await client.close(); }
+        catch (error) { console.error('[Gateway] Error closing stale CDP client:', error.message); }
+        if (this.client !== client) return;
+        this.client = null;
+        this.driver = null;
+        this._driverRouter = null;
+        this.traeEnvironment = null;
+        this.traeAdapter = null;
+        this.traeTarget = null;
+        if (!watcherStopped && this.healthWatcher) this.healthWatcher.stop();
+      };
+
+      const connectFresh = async () => {
+        for (let attempt = 0; attempt < 2; attempt++) {
           try {
-            discovered = await discoverTarget(
-              this.preferredTraeWorkspaceKind ? { surface: this.preferredTraeWorkspaceKind } : {}
-            );
+            ensureActive();
+            await waitForAttachment();
+            if (hasConnection()) return this.traeTarget;
+            const preferred = lastOwnedKind && activeTasks() ? lastOwnedKind : this.preferredTraeWorkspaceKind || null;
+            const discovered = await this._discoverOwnedTraeTarget(preferred);
+            ensureActive();
+            await waitForAttachment();
+            if (hasConnection()) return this.traeTarget;
+            await this._connectTraeTarget(discovered);
+            ensureActive();
+            if (discovered.workspaceKind) lastOwnedKind = discovered.workspaceKind;
+            if (discovered.workspaceKind !== this.preferredTraeWorkspaceKind) this.preferredTraeWorkspaceKind = null;
+            return discovered;
           } catch (error) {
             ensureActive();
-            if (
-              !this.preferredTraeWorkspaceKind ||
-              [...this.taskQueue.values()].some((task) => !this._isTerminalTaskStatus(task.status))
-            ) {
-              throw error;
-            }
-            discovered = await discoverTarget();
+            await waitForAttachment();
+            if (hasConnection()) return this.traeTarget;
+            if (attempt > 0) throw error;
+            if (error?.code === 'CDP_DISCONNECTED' && /superseded/.test(error.message)) continue;
+            const recovered = await this._attemptTraeRecovery(error);
+            ensureActive();
+            if (!recovered) throw error;
           }
-          ensureActive();
-          await this._connectTraeTarget(discovered);
-          if (discovered.workspaceKind !== this.preferredTraeWorkspaceKind) {
-            this.preferredTraeWorkspaceKind = null;
-          }
-          return discovered;
-        } catch (err) {
-          ensureActive();
-          if (attempt > 0) throw err;
-          const recovered = await this._attemptTraeRecovery(err);
-          ensureActive();
-          if (!recovered) throw err;
         }
+      };
+
+      if (this.mockBridge) {
+        if (!this.driver) this.driver = new MockDriver();
+        return;
       }
-    };
 
-    if (this.mockBridge) {
-      if (!this.driver) {
-        this.driver = new MockDriver();
-      }
-      return;
-    }
-
-    if (!hasConnection()) {
-      await closeCurrentConnection();
-      ensureActive();
-      if (!hasConnection()) await connectFresh();
-      ensureActive();
-    }
-
-    for (let attempt = 0; attempt < 4; attempt++) {
-      ensureActive();
       if (!hasConnection()) {
         await closeCurrentConnection();
         ensureActive();
@@ -175,45 +262,49 @@ const CONNECTION_PROTOTYPE_METHODS = {
         ensureActive();
       }
 
-      let snapshot = null;
-      try {
-        snapshot =
-          typeof this.driver.inspectSetupWizard === 'function'
-            ? await this.driver.inspectSetupWizard()
-            : null;
-      } catch (e) {
-        console.warn('[Gateway] Setup state probe failed:', e.message);
-      }
-      ensureActive();
-
-      if (!snapshot?.isSetup) {
-        return;
-      }
-
-      if (typeof this.driver.completeSetupIfPresent !== 'function') {
-        return;
-      }
-
-      let setupResult;
-      try {
-        setupResult = await this.driver.completeSetupIfPresent();
-      } catch (e) {
+      for (let attempt = 0; attempt < 4; attempt++) {
         ensureActive();
-        console.warn('[Gateway] Setup auto-advance failed:', e.message);
-        return;
-      }
-      ensureActive();
+        await waitForAttachment();
+        if (!hasConnection()) {
+          await closeCurrentConnection();
+          ensureActive();
+          if (!hasConnection()) await connectFresh();
+          ensureActive();
+        }
 
-      if (!this.client || !this.client.isConnected) {
-        await closeCurrentConnection();
+        // Setup observations belong to the exact client/driver pair used
+        // for the probe, not whichever renderer happens to be current later.
+        const observedClient = this.client, observedDriver = this.driver;
+        let snapshot = null;
+        try {
+          snapshot = typeof observedDriver?.inspectSetupWizard === 'function'
+            ? await observedDriver.inspectSetupWizard() : null;
+        } catch (error) { console.warn('[Gateway] Setup state probe failed:', error.message); }
         ensureActive();
-        continue;
-      }
+        if (this.client !== observedClient || this.driver !== observedDriver) continue;
+        if (!snapshot?.isSetup || typeof observedDriver.completeSetupIfPresent !== 'function') return;
 
-      if (!setupResult || (setupResult.completed !== true && (setupResult.steps || 0) === 0)) {
-        return;
+        let setupResult;
+        try { setupResult = await observedDriver.completeSetupIfPresent(); }
+        catch (error) {
+          ensureActive();
+          if (this.client !== observedClient || this.driver !== observedDriver) continue;
+          console.warn('[Gateway] Setup auto-advance failed:', error.message);
+          return;
+        }
+        ensureActive();
+        if (this.client !== observedClient || this.driver !== observedDriver) continue;
+        if (!observedClient?.isConnected) {
+          await closeCurrentConnection(observedClient);
+          ensureActive();
+          continue;
+        }
+        if (!setupResult || (setupResult.completed !== true && (setupResult.steps || 0) === 0)) return;
       }
-    }
+    });
+    this._ensureConnectionPromise = work;
+    try { return await work; }
+    finally { if (this._ensureConnectionPromise === work) this._ensureConnectionPromise = null; }
   },
 };
 
@@ -491,7 +582,8 @@ async function buildStatusSnapshot(ctx) {
     cdpVersion = endpoint.version;
     cdpReachable = true;
     try {
-      const targets = await fetchCDPTargets(endpoint.host, endpoint.port);
+      const targets = await fetchCDPTargets(endpoint.host, endpoint.port,
+        endpoint.wsPathByPort?.[String(endpoint.port)] || '');
       surface = describeCDPSurface(targets);
       target = targets.find((item) => item.id === surface.targetId) || null;
     } catch (e) {

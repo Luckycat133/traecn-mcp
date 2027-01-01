@@ -5,6 +5,11 @@ const { TraeCNAutomationError } = require('./errors');
 
 // 共享常量
 const DEFAULT_TIMEOUT = 30000;
+const DEFAULT_HANDSHAKE_TIMEOUT = 10000;
+const DEFAULT_CLOSE_GRACE_MS = 1000;
+const DEFAULT_MAX_PAYLOAD_BYTES = 100 * 1024 * 1024;
+const positiveBound = (value, fallback, ceiling) =>
+  Number.isSafeInteger(value) && value > 0 ? Math.min(value, ceiling) : fallback;
 const WS_OPEN_STATE = ws.WebSocket ? ws.WebSocket.OPEN : 1;
 // Reconnection defaults — overridable per-instance.
 const DEFAULT_RECONNECT = {
@@ -131,6 +136,7 @@ class BaseCDPClient {
     if (handlers) {
       const idx = handlers.indexOf(handler);
       if (idx !== -1) handlers.splice(idx, 1);
+      if (!handlers.length) this._eventHandlers.delete(event);
     }
   }
 }
@@ -150,6 +156,10 @@ class WebSocketCDPClient extends BaseCDPClient {
     this._reconnectAttempts = 0;
     this._reconnectTimer = null;
     this._generation = 0;
+    this._handshakeTimeoutMs = positiveBound(options.handshakeTimeoutMs, DEFAULT_HANDSHAKE_TIMEOUT, 60000);
+    this._commandTimeoutMs = positiveBound(options.commandTimeoutMs, DEFAULT_TIMEOUT, 300000);
+    this._closeGraceMs = positiveBound(options.closeGraceMs, DEFAULT_CLOSE_GRACE_MS, 5000);
+    this._maxPayloadBytes = positiveBound(options.maxPayloadBytes, DEFAULT_MAX_PAYLOAD_BYTES, DEFAULT_MAX_PAYLOAD_BYTES);
     this._reconnect = {
       ...DEFAULT_RECONNECT,
       ...(options.reconnect || {})
@@ -170,22 +180,25 @@ class WebSocketCDPClient extends BaseCDPClient {
     if (previous) {
       previous.settle(TraeCNAutomationError.cdpDisconnected('connection replaced'));
       this._clearPending('connection replaced');
-      try { previous.socket.close(); } catch { /* best-effort cleanup */ }
+      this._retireSocket(previous.socket, true);
     }
     this._closing = false;
     return this._openSocket();
   }
 
   _openSocket() {
-    const socket = new (getWebSocket())(this.wsUrl);
+    const socket = new (getWebSocket())(this.wsUrl, { maxPayload: this._maxPayloadBytes });
     const { promise, resolve, reject } = Promise.withResolvers();
     const connection = {
       socket,
       promise,
       connecting: true,
+      handshakeTimer: null,
       settle: (error) => {
         if (!connection.connecting) return;
         connection.connecting = false;
+        clearTimeout(connection.handshakeTimer);
+        connection.handshakeTimer = null;
         if (error) reject(error);
         else resolve();
       }
@@ -204,7 +217,23 @@ class WebSocketCDPClient extends BaseCDPClient {
     });
     socket.on('message', (data) => {
       if (!current() || this._closing) return;
-      this._handleMessage(JSON.parse(data.toString()));
+      try {
+        const message = JSON.parse(data.toString());
+        if (!message || typeof message !== 'object' || Array.isArray(message)) throw new Error('Invalid CDP message shape');
+        this._handleMessage(message);
+      } catch {
+        // Malformed peer data is a transport failure, not an uncaught
+        // EventEmitter callback or an RPC on a different generation.
+        const error = TraeCNAutomationError.cdpDisconnected('invalid CDP message');
+        connection.settle(error);
+        this._connection = null;
+        this._ws = null;
+        this._clearPending('invalid CDP message');
+        this._retireSocket(socket, true);
+        this._emit('error', error);
+        this._emit('disconnect', { code: 1002, reason: 'invalid CDP message' });
+        this._scheduleReconnect();
+      }
     });
     socket.once('close', (code, reason) => {
       const event = { code, reason: reason && reason.toString() };
@@ -234,11 +263,48 @@ class WebSocketCDPClient extends BaseCDPClient {
       this._ws = null;
       // Some transports emit error before close (or never emit close).
       // Retire the failed handshake before opening another connection.
-      try { socket.close(); } catch { /* best-effort cleanup */ }
+      this._retireSocket(socket, true);
       this._emit('error', error);
       this._scheduleReconnect();
     });
+    connection.handshakeTimer = setTimeout(() => {
+      if (!current() || !connection.connecting) return;
+      const error = TraeCNAutomationError.cdpTimeout('WebSocket handshake', this._handshakeTimeoutMs);
+      connection.settle(error);
+      this._connection = null;
+      this._ws = null;
+      this._retireSocket(socket, true);
+      this._emit('error', error);
+      this._scheduleReconnect();
+    }, this._handshakeTimeoutMs);
     return promise;
+  }
+
+  _retireSocket(socket, force = false) {
+    try {
+      if (force && typeof socket.terminate === 'function') socket.terminate();
+      else socket.close();
+    } catch { /* best-effort cleanup */ }
+    if (socket.readyState !== 3 && typeof socket.terminate === 'function') {
+      const timer = setTimeout(() => {
+        try { socket.terminate(); } catch { /* already closed */ }
+      }, this._closeGraceMs);
+      timer.unref?.();
+      socket.once('close', () => clearTimeout(timer));
+    }
+  }
+
+  _waitForSocketClose(socket) {
+    if (socket.readyState === 3) return Promise.resolve();
+    return new Promise(resolve => {
+      const finish = () => {
+        clearTimeout(timer);
+        socket.removeListener('close', finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, this._closeGraceMs);
+      socket.once('close', finish);
+    });
   }
 
   _socketCloseReason(code) {
@@ -296,15 +362,16 @@ class WebSocketCDPClient extends BaseCDPClient {
     this._emit('reconnect-attempt', { attempt, delayMs: delay });
   }
 
-  send(method, params = {}) {
+  send(method, params = {}, timeoutMs = this._commandTimeoutMs) {
     if (!this.isConnected) {
       throw TraeCNAutomationError.cdpNotConnected();
     }
     const socket = this._ws;
-    return this._sendCommand((msg, onSent) => socket.send(msg, onSent), method, params);
+    return this._sendCommand((msg, onSent) => socket.send(msg, onSent), method, params,
+      positiveBound(timeoutMs, this._commandTimeoutMs, 300000));
   }
 
-  async close() {
+  async close({ force = false, waitForClose = false } = {}) {
     if (this._closing) return;
     this._closing = true;
     this._invalidateReconnect();
@@ -315,9 +382,15 @@ class WebSocketCDPClient extends BaseCDPClient {
     if (connection) {
       connection.closedGeneration = this._generation;
       connection.settle(TraeCNAutomationError.cdpDisconnected('client closed'));
-      try { connection.socket.close(); } catch { /* best-effort cleanup */ }
+      const closed = waitForClose ? this._waitForSocketClose(connection.socket) : null;
+      this._retireSocket(connection.socket, force);
+      if (closed) await closed;
     }
   }
+
+  // DOM node identity and other snapshot consumers must bind observations
+  // to the actual socket, including automatic reconnects of this same object.
+  get connectionIdentity() { return this.isConnected ? this._connection?.socket || null : null; }
 
   get isConnected() {
     return !!(!this._closing && this._ws && this._ws.readyState === WS_OPEN_STATE);
@@ -349,7 +422,11 @@ class CDPSession extends BaseCDPClient {
     this._targetId = targetId;
   }
 
-  send(method, params = {}) {
+  get connectionIdentity() {
+    return this._parent?._sessions?.get(this._sessionId) === this ? this._parent.connectionIdentity : null;
+  }
+
+  send(method, params = {}, timeoutMs) {
     const parent = this._parent;
     if (!parent?.isConnected || (parent._sessions && parent._sessions.get(this._sessionId) !== this)) {
       return Promise.reject(TraeCNAutomationError.cdpNotConnected());
@@ -362,7 +439,8 @@ class CDPSession extends BaseCDPClient {
         socket.send(JSON.stringify(fullMsg), onSent);
       },
       method,
-      params
+      params,
+      positiveBound(timeoutMs, parent._commandTimeoutMs || DEFAULT_TIMEOUT, 300000)
     );
   }
 }
@@ -377,12 +455,26 @@ class BrowserCDPClient extends WebSocketCDPClient {
   }
 
   _handleMessage(msg) {
+    if (msg.method === 'Target.detachedFromTarget' && typeof msg.params?.sessionId === 'string') {
+      this._detachSession(msg.params.sessionId, 'CDP target session detached');
+    } else if (msg.method === 'Target.targetDestroyed' && typeof msg.params?.targetId === 'string') {
+      for (const session of this._sessions.values()) {
+        if (session._targetId === msg.params.targetId) this._detachSession(session._sessionId, 'CDP target destroyed');
+      }
+    }
     if (msg.sessionId) {
       // Session-local RPC IDs can overlap with browser-level IDs.
       this._sessions.get(msg.sessionId)?._handleMessage(msg);
       return;
     }
     super._handleMessage(msg);
+  }
+
+  _detachSession(sessionId, reason) {
+    const session = this._sessions.get(sessionId);
+    if (!session) return;
+    this._sessions.delete(sessionId);
+    session._clearPending(reason);
   }
 
   _socketCloseReason(code) {
@@ -401,22 +493,25 @@ class BrowserCDPClient extends WebSocketCDPClient {
     if (!this.isConnected || this._ws !== socket) {
       throw TraeCNAutomationError.cdpDisconnected('client closed during target attachment');
     }
+    if (typeof result?.sessionId !== 'string' || !result.sessionId || this._sessions.has(result.sessionId)) {
+      throw TraeCNAutomationError.sendFailed('Invalid or duplicate CDP target session identity');
+    }
     const session = new CDPSession(this, result.sessionId, targetId);
     this._sessions.set(result.sessionId, session);
     return session;
   }
 
-  async close() {
+  async close(options) {
     if (this.isConnected) {
       for (const session of this._sessions.values()) {
-        // Retain best-effort target cleanup, without holding shutdown open
-        // until the target acknowledges (it may have already disappeared).
+        // Attachment owns only a session, never the existing native page.
+        // Detach on the browser connection; do not send Target.closeTarget.
         try {
-          session.send('Target.closeTarget', { targetId: session._targetId }).catch(() => {});
-        } catch { /* best-effort target cleanup */ }
+          this.send('Target.detachFromTarget', { sessionId: session._sessionId }).catch(() => {});
+        } catch { /* best-effort session cleanup */ }
       }
     }
-    return super.close();
+    return super.close(options);
   }
 }
 

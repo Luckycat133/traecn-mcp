@@ -474,7 +474,7 @@ class MockWebSocket extends EventEmitter {
     assert.strictEqual(client._sessions.size, 0);
   });
 
-  await asyncTest('BrowserCDPClient close attempts target cleanup but cannot wait on missing session acknowledgements', async () => {
+  await asyncTest('BrowserCDPClient close detaches its session without closing the target or waiting for an acknowledgement', async () => {
     MockWebSocket.instances = [];
     const client = new BrowserCDPClient('ws://test/sessions');
     const socket = await openMock(client);
@@ -488,7 +488,11 @@ class MockWebSocket extends EventEmitter {
       assert.strictEqual(settled?.error?.code, 'CDP_DISCONNECTED');
       assert.strictEqual(client._sessions.size, 0);
       assert.strictEqual(session._pending.size, 0);
-      assert.strictEqual(socket.sent.filter(message => message.method === 'Target.closeTarget').length, 1);
+      const detach = socket.sent.filter(message => message.method === 'Target.detachFromTarget');
+      assert.strictEqual(detach.length, 1);
+      assert.deepStrictEqual(detach[0].params, { sessionId: 'session-old' });
+      assert.strictEqual(detach[0].sessionId, undefined);
+      assert.strictEqual(socket.sent.filter(message => message.method === 'Target.closeTarget').length, 0);
       assert.strictEqual(client.isConnected, false);
       await closing;
       const reopened = await openMock(client);
@@ -619,7 +623,7 @@ class MockWebSocket extends EventEmitter {
           const message = JSON.parse(data.toString());
           seen.push(message);
           if (message.method === 'Pending') return;
-          if (message.method === 'Target.closeTarget') return; // No target remains to acknowledge.
+          if (message.method === 'Target.detachFromTarget') return; // Missing detach acknowledgement must not delay shutdown.
           const payload = {
             id: message.id,
             ...(message.sessionId ? { sessionId: message.sessionId } : {})
@@ -647,7 +651,9 @@ class MockWebSocket extends EventEmitter {
           await waitFor(() => peer.readyState === 3, 2500);
           if (owner !== client) {
             assert.strictEqual(client._sessions.size, 0);
-            assert.ok(seen.some(message => message.method === 'Target.closeTarget'));
+            assert.ok(seen.some(message => message.method === 'Target.detachFromTarget' &&
+              message.params?.sessionId === 'loopback-session' && !message.sessionId));
+            assert.ok(!seen.some(message => message.method === 'Target.closeTarget'));
           }
         } finally {
           await client.close();

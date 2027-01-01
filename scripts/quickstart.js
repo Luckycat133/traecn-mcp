@@ -2,7 +2,7 @@
 
 const path = require('path');
 const { findTraeCNBinary, isTraeCNRunning, startTraeCN } = require('../src/config/quickstart');
-const { fetchCDPVersion, isTraeCNVersion } = require('../src/cdp/discovery');
+const { resolveCDPEndpoint, isTraeCNVersion } = require('../src/cdp/discovery');
 const { loadEnv } = require('../src/config/env');
 const { readRuntimeEnv } = require('../src/config/runtime-schema');
 
@@ -13,21 +13,33 @@ loadEnv(path.resolve(__dirname, '..', '.env'));
 async function probeTraeCNCDP(options = {}) {
   const host = options.host;
   const port = options.port;
-  const fetchVersion = options.fetchVersion || fetchCDPVersion;
   const timeoutMs = Number.isFinite(Number(options.timeoutMs)) && Number(options.timeoutMs) > 0
-    ? Number(options.timeoutMs)
+    ? Math.min(60000, Math.ceil(Number(options.timeoutMs)))
     : DEFAULT_CDP_PROBE_TIMEOUT_MS;
   let timeout;
 
   try {
-    const version = await Promise.race([
-      Promise.resolve().then(() => fetchVersion(host, port)),
-      new Promise((resolve, reject) => {
-        timeout = setTimeout(() => {
-          reject(new Error(`CDP /json/version request timed out after ${timeoutMs}ms`));
-        }, timeoutMs);
-      })
-    ]);
+    let version;
+    if (options.fetchVersion) {
+      // Preserve the injected two-argument diagnostic seam; only the actual
+      // discovery transport can cancel its underlying socket.
+      version = await Promise.race([
+        Promise.resolve().then(() => options.fetchVersion(host, port)),
+        new Promise((_, reject) => {
+          timeout = setTimeout(() => reject(new Error(`CDP /json/version request timed out after ${timeoutMs}ms`)), timeoutMs);
+        })
+      ]);
+    } else {
+      try {
+        const endpoint = await resolveCDPEndpoint({
+          host, port, strictPort: true, timeoutMs, requestTimeoutMs: timeoutMs
+        });
+        version = endpoint.version;
+      } catch (error) {
+        if (/timed out/i.test(error.message)) throw new Error(`CDP /json/version request timed out after ${timeoutMs}ms`, { cause: error });
+        throw error;
+      }
+    }
     if (!isTraeCNVersion(version)) {
       throw new Error(`CDP endpoint does not identify TraeCN (${version?.Browser || 'unknown product'})`);
     }

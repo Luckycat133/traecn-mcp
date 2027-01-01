@@ -131,6 +131,33 @@ The LaunchAgent path is also the recommended production path for async queue wor
 - lets external TraeCN model queues wait indefinitely by default; set
   `TRAECN_QUEUE_MAX_WAIT_MS` only when you want a local queue timeout
 
+### CDP discovery and attachment ownership
+
+The gateway verifies the TraeCN product before probing page targets. It uses
+the configured host/port and a bounded set of discovery ports; a debugger URL
+advertised by a different endpoint is not dialled. Standard Chromium page
+paths must match the native target ID, and loopback aliases are normalized
+to the verified endpoint. HTTP metadata and the browser WebSocket
+fallback share a 4 MiB response limit and five-second request deadlines; the
+fallback translates browser-level CDP version and target identities into the
+same page metadata used for ordinary HTTP discovery. The overall scan has a
+30-second default budget and probes at most four pages concurrently.
+
+Readiness, foreground operations and automatic CDP recovery share the
+gateway's attachment owner, including its target, adapter, driver and UI
+configuration. A lost transport is first reconciled against the existing
+endpoint; process recovery is still subject to the existing opt-in and
+cooldown policy. While tasks are active, reconnecting retains the last owned
+workspace kind even across a failed connection retry, rather than switching to whichever window happens to be
+visible. Native conversation and task ownership must still be verified by
+the task lifecycle before any action.
+
+Disconnecting a CDP browser client detaches its own sessions, not the user's
+existing pages. DOM document IDs are scoped to the physical connection and
+invalidated on native document updates. These safeguards are covered by
+disposable loopback fixtures; they do not establish a new live TraeCN version
+or host compatibility claim.
+
 ## Verification
 
 Before release or local rollout, run:

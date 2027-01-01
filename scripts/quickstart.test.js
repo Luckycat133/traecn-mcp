@@ -120,8 +120,9 @@ asyncTest('probeTraeCNCDP rejects a non-success HTTP response', async () => {
   }
 });
 
-asyncTest('probeTraeCNCDP times out a stalled endpoint', async () => {
-  const server = await listen(() => {});
+asyncTest('probeTraeCNCDP times out a stalled endpoint and releases its actual response socket', async () => {
+  let accepted = false, released = false;
+  const server = await listen((_req, res) => { accepted = true; res.on('close', () => { released = true; }); });
 
   try {
     const { probeTraeCNCDP } = require('./quickstart');
@@ -129,6 +130,15 @@ asyncTest('probeTraeCNCDP times out a stalled endpoint', async () => {
       probeTraeCNCDP({ host: '127.0.0.1', port: server.address().port, timeoutMs: 25 }),
       /timed out after 25ms/i
     );
+    const deadline = Date.now() + 1000;
+    let connections;
+    do {
+      connections = await new Promise((resolve, reject) => server.getConnections((error, count) => error ? reject(error) : resolve(count)));
+      if (!connections) break;
+      await new Promise(resolve => setTimeout(resolve, 5));
+    } while (Date.now() < deadline);
+    assert.strictEqual(connections, 0, 'the caller deadline must cancel the network operation');
+    if (accepted) assert.strictEqual(released, true);
   } finally {
     await close(server);
   }

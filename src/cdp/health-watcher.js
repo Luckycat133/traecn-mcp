@@ -170,7 +170,7 @@ class CDPHealthWatcher extends EventEmitter {
       if (timer.unref) timer.unref();
     });
     try {
-      await Promise.race([client.send(PROBE_METHOD, {}), timeout]);
+      await Promise.race([client.send(PROBE_METHOD, {}, timeoutMs), timeout]);
       if (!this._isCurrent(watch)) return { ok: false, reason: 'stopped' };
       this._consecutiveFailures = 0;
       return { ok: true };
@@ -195,7 +195,14 @@ class CDPHealthWatcher extends EventEmitter {
   async _requestRecovery(source, watch) {
     const reason = new Error(`auto-recovery:${source}`);
     if (this._recoverFn) return this._recoverFn({ gateway: this.gateway, reason, source });
+    if (typeof this.gateway._recoverCdpAttachment === 'function') {
+      return this.gateway._recoverCdpAttachment(reason, {
+        expectedClient: this._client, isCurrent: () => this._isCurrent(watch)
+      });
+    }
 
+    // Compatibility path for standalone watcher doubles. The Gateway itself
+    // owns the full adapter/target/driver transaction above.
     const attempted = await this.gateway._attemptTraeRecovery(reason);
     if (!attempted || !this._isCurrent(watch)) return false;
     const { discoverTarget, connectToTarget } = require('./discovery');
@@ -248,6 +255,16 @@ class CDPHealthWatcher extends EventEmitter {
     try {
       if (!this._isCurrent(watch)) return { ok: false, reason: 'stopped' };
       const result = await this._requestRecovery(source, watch);
+      if (result?.ok && result.attached === true) {
+        // The gateway owner atomically installed and watched the replacement.
+        // Its start() deliberately retired our original watch generation.
+        if (this.gateway._shutdownInProgress || this.gateway.client !== result.client ||
+            this._client !== result.client || !result.client?.isConnected) return { ok: false, reason: 'stopped' };
+        this._consecutiveFailures = 0;
+        this._emitHealthEvent('recovery-success', { source });
+        this.logger.log?.(`[${this._label}] auto-recovery succeeded`);
+        return { ok: true };
+      }
       if (result?.ok) candidate = result.client;
       if (!this._isCurrent(watch)) return { ok: false, reason: 'stopped' };
       if (!result) {

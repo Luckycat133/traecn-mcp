@@ -21,6 +21,7 @@ const previous = Object.fromEntries(Object.keys(overrides).map(key => [key, proc
 Object.assign(process.env, overrides);
 
 const { Gateway, startGateway } = require('./gateway');
+const { CONNECTION_PROTOTYPE_METHODS } = require('./cdp-connection-manager');
 const { TaskEventStore } = require('../shared/task-event-store');
 const { TraeCNAutomationError } = require('../cdp/errors');
 const r = createRunner('gateway-shutdown.test.js');
@@ -103,6 +104,7 @@ function connectionFixture(hooks = {}) {
   const gateway = {
     mockBridge: false, client: null, driver: null, traeEnvironment: null, traeAdapter: null,
     taskQueue: new Map([[task.taskId, task]]),
+    _isTerminalTaskStatus: status => ['done', 'error', 'cancelled'].includes(status),
     healthWatcher: {
       start(client) { calls.healthStarts.push(client); },
       stop() { calls.healthStops++; }
@@ -121,7 +123,8 @@ function connectionFixture(hooks = {}) {
   };
   // Evaluate the actual production method with scoped offline dependencies.
   // Discovery/connection never reaches a WebSocket or native application.
-  const methods = vm.runInNewContext(`({${Gateway.prototype._ensureConnection}, ${Gateway.prototype._connectTraeTarget}})`, {
+  const source = Object.keys(CONNECTION_PROTOTYPE_METHODS).map(name => Gateway.prototype[name].toString()).join(',');
+  const methods = vm.runInNewContext(`({${source}})`, {
     async discoverTarget() {
       calls.discovers++;
       return hooks.discover ? hooks.discover() : { id: 'owned-page', cdpVersion: {} };

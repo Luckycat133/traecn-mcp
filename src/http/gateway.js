@@ -130,6 +130,12 @@ class Gateway {
     this.driver = null;
     this.traeEnvironment = null;
     this.traeAdapter = null;
+    this.traeTarget = null;
+    this.preferredTraeWorkspaceKind = null;
+    this._lastOwnedTraeWorkspaceKind = null;
+    this._cdpAttachmentLease = null;
+    this._ensureConnectionPromise = null;
+    this._recoveryConnectionPromise = null;
     this.detectTraeEnvironment = options.detectTraeEnvironment || detectTraeEnvironment;
     this.selectTraeAdapter = options.selectTraeAdapter || selectTraeAdapter;
     this.server = null;
