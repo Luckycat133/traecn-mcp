@@ -17,9 +17,9 @@ const http = require('http');
 const { URL } = require('url');
 const { sanitizeLog, isLoopbackHost } = require('../shared/utils');
 const { errorToHttpStatus, errorToBody } = require('./error-mapping');
-const { ConfigManager } = require('../shared/config-manager');
-const { getGlobalStore } = require('../shared/task-history');
-const { TaskEventStore } = require('../shared/task-event-store');
+const { ConfigManager, ConfigTransactionError } = require('../shared/config-manager');
+const { getGlobalStore, getGlobalStorePersistencePath } = require('../shared/task-history');
+const { TaskEventStore, defaultPersistencePath: defaultEventPath } = require('../shared/task-event-store');
 const requestContext = require('../shared/request-context');
 const { WebSocketHandler } = require('./websocket-handler');
 const { CDPHealthWatcher } = require('../cdp/health-watcher');
@@ -77,24 +77,44 @@ class Gateway {
         watchEnabled: process.env.TRAECN_CONFIG_WATCH === '1',
       });
 
+    if (this.configManager.getStatus?.().ready === false) {
+      if (this._ownsConfigManager) this.configManager.stopWatching?.();
+      throw new ConfigTransactionError('CONFIG_LOAD_BLOCKED', 'Cannot start the gateway with an invalid or unreadable configuration.');
+    }
     const config = this.configManager.getConfig();
     this.host = options.host || config.server.host;
     this.port = options.port !== undefined ? options.port : config.server.port;
     this.token = config.server.token;
     this.authHeader = config.server.authHeader;
     if (!this.token && !isLoopbackHost(this.host)) {
+      if (this._ownsConfigManager) this.configManager.stopWatching?.();
       throw new Error(
         `Refusing non-loopback gateway bind '${this.host}' without authentication. ` +
           'Set TRAECN_GATEWAY_TOKEN or bind to a loopback address.'
       );
     }
     this.allowedOrigins = config.cors.allowedOrigins;
+    this.corsEnabled = config.cors.enabled;
+    this.logLevel = config.logLevel;
+    this.requestTimeout = config.timeout.request;
+    this.responseTimeoutMs = config.timeout.response;
     this.debugEndpoints = config.features.debugEndpoints;
     this.mockBridge = config.features.mockBridge;
     this.enforceOperationConfirmation = config.features.enforceOperationConfirmation;
 
     this.rateLimiter = new RateLimiter(config.rateLimit.windowMs, config.rateLimit.maxRequests);
 
+    this.activeQueuePersistencePath = this._resolveActiveQueuePersistencePath(config.queue.persistencePath);
+    try {
+      gatewayLifecycle.assertDistinctConfigStorage(this.configManager.configFile, [
+        this.activeQueuePersistencePath,
+        options.taskHistoryStore ? options.taskHistoryStore.persistencePath : getGlobalStorePersistencePath(),
+        options.taskEventStore ? options.taskEventStore.persistencePath : defaultEventPath()
+      ]);
+    } catch (error) {
+      if (this._ownsConfigManager) this.configManager.stopWatching?.();
+      throw error;
+    }
     this.taskHistoryStore = options.taskHistoryStore || getGlobalStore();
     this.taskEventStore = options.taskEventStore || new TaskEventStore();
     this.auditLogger = options.auditLogger || new AuditLogger();
@@ -155,9 +175,6 @@ class Gateway {
       waitForDelay: (delay) => this._waitForDelay(delay),
       isShuttingDown: () => Boolean(this._shutdownInProgress),
     });
-    this.activeQueuePersistencePath = this._resolveActiveQueuePersistencePath(
-      config.queue.persistencePath
-    );
     this.taskQueueService = new TaskQueueService({
       logger: console,
       persistencePath: this.activeQueuePersistencePath,
@@ -193,11 +210,15 @@ class Gateway {
         isTerminalStatus: (status) => this._isTerminalTaskStatus(status),
       });
 
-    this._configChangedListener = (data) => this._applyConfigChanges(data.changes);
+    this._removeConfigGuard = this.configManager.addConfigGuard?.(
+      (next, previous) => gatewayLifecycle.validateGatewayConfigCandidate(this, next, previous),
+      { restartOnlyPaths: ['server.host', 'server.port', 'queue.persistencePath'] }
+    );
+    this._configChangedListener = (data) => this._applyConfigChanges(data.changes, data.config);
     this.configManager.on('configChanged', this._configChangedListener);
   }
 
-  _applyConfigChanges(changes) { return gatewayLifecycle.applyGatewayConfigChanges(this, changes); }
+  _applyConfigChanges(changes, config) { return gatewayLifecycle.applyGatewayConfigChanges(this, changes, config); }
 
   _setTimeout(callback, delay, onShutdown) {
     if (this._shutdownInProgress) {
@@ -415,6 +436,12 @@ class Gateway {
 
     if (method === 'OPTIONS') {
       req._metricsRoute = '/preflight';
+      if (this.corsEnabled === false) {
+        res.writeHead(204);
+        res.end();
+        httpGuards.finishRequestLog(req, 204);
+        return;
+      }
       const allowedHeaders = ['Content-Type', 'Authorization', 'X-TraeCN-Token',
         'Idempotency-Key', 'X-Request-ID', 'X-TraeCN-Confirmation-ID'];
       if (typeof this.authHeader === 'string' && /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(this.authHeader) &&
@@ -699,8 +726,8 @@ async function startGateway(options = {}) {
       gateway._json(req, res, { error: 'Internal server error' }, 500);
     });
   });
-  server.requestTimeout = 120000;
-  server.headersTimeout = 125000;
+  server.requestTimeout = gateway.requestTimeout;
+  server.headersTimeout = gateway.requestTimeout + 5000;
 
   server.on('close', () => {
     gateway._stopBackgroundPolling();
@@ -713,15 +740,32 @@ async function startGateway(options = {}) {
   });
 
   return new Promise((resolve, reject) => {
-    server.listen(gateway.port, gateway.host, () => {
-      gateway.server = server;
-      gateway.wsHandler = new WebSocketHandler(gateway);
-      gateway.wsHandler.initialize(server);
-      gateway._ensureBackgroundPolling();
-      gateway._startAutoCheckIn();
-      resolve({ server, gateway, close: () => gateway.gracefulShutdown() });
+    let settled = false;
+    const failStartup = error => {
+      if (settled) return;
+      settled = true;
+      // The gateway has already loaded durable stores and its configuration
+      // watcher even if HTTP bind/setup fails. Release them before surfacing
+      // the original startup error.
+      Promise.resolve(gateway.gracefulShutdown()).catch(() => {}).then(() => reject(error));
+    };
+    server.on('error', error => {
+      if (!settled) failStartup(error);
+      else console.error('[Gateway] HTTP server error:', error.code || 'SERVER_ERROR');
     });
-    server.on('error', reject);
+    try {
+      server.listen(gateway.port, gateway.host, () => {
+        try {
+          gateway.server = server;
+          gateway.wsHandler = new WebSocketHandler(gateway);
+          gateway.wsHandler.initialize(server);
+          gateway._ensureBackgroundPolling();
+          gateway._startAutoCheckIn();
+          settled = true;
+          resolve({ server, gateway, close: () => gateway.gracefulShutdown() });
+        } catch (error) { failStartup(error); }
+      });
+    } catch (error) { failStartup(error); }
   });
 }
 

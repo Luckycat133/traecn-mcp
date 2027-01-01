@@ -1,6 +1,10 @@
 'use strict';
 
 const { runtimeDefault } = require('../config/runtime-schema');
+const net = require('node:net');
+const { types, isDeepStrictEqual } = require('node:util');
+const { FORBIDDEN_KEYS } = require('./safe-object');
+const { isLoopbackHost } = require('./utils');
 
 const LOG_LEVELS = ['error', 'warn', 'info', 'debug', 'trace'];
 
@@ -171,7 +175,7 @@ const CONFIG_SCHEMA = {
     type: 'object',
     default: {},
     description: 'Sensitive values (API keys, tokens). Always encrypted at rest when a passphrase is configured.',
-    additionalProperties: { type: 'string' }
+    additionalProperties: { type: 'string', maxLength: 4096 }
   }
 };
 
@@ -190,212 +194,129 @@ function buildDefaultConfig(schema) {
   return config;
 }
 
-const DEFAULT_CONFIG = buildDefaultConfig(CONFIG_SCHEMA);
+function freezeTree(value) {
+  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+    for (const child of Object.values(value)) freezeTree(child);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+const DEFAULT_CONFIG = freezeTree(buildDefaultConfig(CONFIG_SCHEMA));
+freezeTree(CONFIG_SCHEMA);
+Object.freeze(LOG_LEVELS);
 
 class ConfigValidationError extends Error {
   constructor(message, errors = []) {
     super(message);
     this.name = 'ConfigValidationError';
+    this.code = 'CONFIG_VALIDATION_FAILED';
+    this.statusCode = 400;
     this.errors = errors;
   }
 }
 
-function validateConfigObject(config) {
+function isPlainRecord(value) {
+  if (!value || typeof value !== 'object' || types.isProxy(value) || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+const HEADER_NAME = /^[!#$%&'*+.^_\x60|~0-9A-Za-z-]+$/;
+const SAFE_TOKEN = /^[!-~]*$/;
+const HOST_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+
+function normalizeConfigInput(input, { crossFields = true } = {}) {
   const errors = [];
-
-  if (config.logLevel !== undefined) {
-    if (typeof config.logLevel !== 'string' || !LOG_LEVELS.includes(config.logLevel)) {
-      errors.push({
-        path: 'logLevel',
-        message: `Value must be one of: ${LOG_LEVELS.join(', ')}`,
-        current: config.logLevel
-      });
-    }
+  function add(path, message, extra = {}) {
+    errors.push({ path: path || 'config', message, ...extra });
   }
-
-  if (config.rateLimit !== undefined && typeof config.rateLimit === 'object') {
-    if (config.rateLimit.windowMs !== undefined) {
-      if (typeof config.rateLimit.windowMs !== 'number') {
-        errors.push({ path: 'rateLimit.windowMs', message: 'Value must be a number', current: typeof config.rateLimit.windowMs });
-      } else if (config.rateLimit.windowMs < 1000) {
-        errors.push({ path: 'rateLimit.windowMs', message: 'Value must be >= 1000', current: config.rateLimit.windowMs, min: 1000 });
-      } else if (config.rateLimit.windowMs > 600000) {
-        errors.push({ path: 'rateLimit.windowMs', message: 'Value must be <= 600000', current: config.rateLimit.windowMs, max: 600000 });
+  function record(value, schema, path, mapNode) {
+    if (!isPlainRecord(value)) {
+      add(path, 'Value must be an object');
+      return {};
+    }
+    const output = {};
+    for (const key of Object.keys(value)) {
+      if (FORBIDDEN_KEYS.has(key)) continue;
+      const childPath = path ? path + '.' + key : key;
+      const descriptor = Object.getOwnPropertyDescriptor(value, key);
+      if (!descriptor || !Object.hasOwn(descriptor, 'value')) {
+        add(childPath, 'Accessor properties are not configuration values');
+        continue;
       }
-    }
-    if (config.rateLimit.maxRequests !== undefined) {
-      if (typeof config.rateLimit.maxRequests !== 'number') {
-        errors.push({ path: 'rateLimit.maxRequests', message: 'Value must be a number', current: typeof config.rateLimit.maxRequests });
-      } else if (config.rateLimit.maxRequests < 1) {
-        errors.push({ path: 'rateLimit.maxRequests', message: 'Value must be >= 1', current: config.rateLimit.maxRequests, min: 1 });
-      } else if (config.rateLimit.maxRequests > 10000) {
-        errors.push({ path: 'rateLimit.maxRequests', message: 'Value must be <= 10000', current: config.rateLimit.maxRequests, max: 10000 });
+      const node = mapNode || (Object.hasOwn(schema, key) ? schema[key] : null);
+      if (!node) {
+        add(childPath, 'Unknown configuration field');
+        continue;
       }
-    }
-  }
-
-  if (config.timeout !== undefined && typeof config.timeout === 'object') {
-    if (config.timeout.request !== undefined) {
-      if (typeof config.timeout.request !== 'number') {
-        errors.push({ path: 'timeout.request', message: 'Value must be a number', current: typeof config.timeout.request });
-      } else if (config.timeout.request < 5000) {
-        errors.push({ path: 'timeout.request', message: 'Value must be >= 5000', current: config.timeout.request, min: 5000 });
-      } else if (config.timeout.request > 600000) {
-        errors.push({ path: 'timeout.request', message: 'Value must be <= 600000', current: config.timeout.request, max: 600000 });
-      }
-    }
-    if (config.timeout.response !== undefined) {
-      if (typeof config.timeout.response !== 'number') {
-        errors.push({ path: 'timeout.response', message: 'Value must be a number', current: typeof config.timeout.response });
-      } else if (config.timeout.response < 1000) {
-        errors.push({ path: 'timeout.response', message: 'Value must be >= 1000', current: config.timeout.response, min: 1000 });
-      } else if (config.timeout.response > CONFIG_SCHEMA.timeout.response.max) {
-        errors.push({
-          path: 'timeout.response',
-          message: `Value must be <= ${CONFIG_SCHEMA.timeout.response.max}`,
-          current: config.timeout.response,
-          max: CONFIG_SCHEMA.timeout.response.max
-        });
-      }
-    }
-  }
-
-  if (config.cors !== undefined && typeof config.cors === 'object') {
-    if (config.cors.enabled !== undefined && typeof config.cors.enabled !== 'boolean') {
-      errors.push({ path: 'cors.enabled', message: 'Value must be a boolean', current: typeof config.cors.enabled });
-    }
-  }
-
-  if (config.plugins !== undefined && typeof config.plugins === 'object') {
-    for (const [pluginKey, pluginValue] of Object.entries(config.plugins)) {
-      if (typeof pluginValue !== 'boolean') {
-        errors.push({
-          path: `plugins.${pluginKey}`,
-          message: 'Plugin value must be a boolean',
-          current: typeof pluginValue
-        });
-      }
-    }
-  }
-
-  if (config.secrets !== undefined) {
-    if (config.secrets === null || typeof config.secrets !== 'object' || Array.isArray(config.secrets)) {
-      errors.push({
-        path: 'secrets',
-        message: 'secrets must be an object',
-        current: typeof config.secrets
-      });
-    } else {
-      for (const [secretKey, secretValue] of Object.entries(config.secrets)) {
-        if (typeof secretValue !== 'string') {
-          errors.push({
-            path: `secrets.${secretKey}`,
-            message: 'Secret value must be a string',
-            current: typeof secretValue
-          });
-        } else if (secretValue.length > 4096) {
-          errors.push({
-            path: `secrets.${secretKey}`,
-            message: 'Secret value exceeds 4096 characters',
-            current: secretValue.length
-          });
+      const item = descriptor.value;
+      if (!node.type) {
+        output[key] = record(item, node, childPath);
+      } else if (node.type === 'object') {
+        output[key] = record(item, {}, childPath, node.additionalProperties);
+      } else if (typeof item !== node.type) {
+        add(childPath, 'Value must be a ' + node.type, { current: typeof item });
+      } else if (node.type === 'number') {
+        if (!Number.isSafeInteger(item)) add(childPath, 'Value must be a finite integer');
+        else if (node.min !== undefined && item < node.min || node.max !== undefined && item > node.max) {
+          add(childPath, 'Value must be between ' + node.min + ' and ' + node.max, { min: node.min, max: node.max });
+        } else output[key] = item;
+      } else if (node.type === 'string') {
+        if (node.enum && !node.enum.includes(item)) add(childPath, 'Value must be one of: ' + node.enum.join(', '));
+        else if (node.maxLength && item.length > node.maxLength) add(childPath, 'Value exceeds ' + node.maxLength + ' characters');
+        else if (childPath === 'server.host' && !net.isIP(item) && !HOST_NAME.test(item)) add(childPath, 'Value must be a valid bind host');
+        else if (childPath === 'server.authHeader' && !HEADER_NAME.test(item)) add(childPath, 'Value must be a valid HTTP header name');
+        else if (childPath === 'server.token' && (!SAFE_TOKEN.test(item) || item.length > 4096)) add(childPath, 'Value must be an HTTP-safe credential (at most 4096 characters)');
+        else if ((childPath === 'server.token' || childPath.startsWith('secrets.')) && item === '[REDACTED]') {
+          add(childPath, 'A redacted diagnostic placeholder cannot be used as a credential');
         }
-      }
+        else if (childPath === 'queue.persistencePath' && item.includes('\0')) add(childPath, 'Value must be a valid file path');
+        else output[key] = item;
+      } else output[key] = item;
+    }
+    return output;
+  }
+  const output = record(input, CONFIG_SCHEMA, '');
+  if (crossFields) {
+    const rate = output.rateLimit;
+    if (rate?.maxRequests !== undefined && rate?.windowMs !== undefined &&
+        rate.maxRequests / (rate.windowMs / 1000) > 100) {
+      add('rateLimit', 'Rate limit exceeds recommended 100 requests/second');
+    }
+    const server = output.server;
+    if (server?.host !== undefined && server?.token !== undefined && !server.token && !isLoopbackHost(server.host)) {
+      add('server.token', 'Authentication is required for non-loopback gateway binds');
     }
   }
+  if (errors.length) throw new ConfigValidationError('Configuration validation failed', errors);
+  return output;
+}
 
-  if (config.server !== undefined && typeof config.server === 'object') {
-    if (config.server.port !== undefined) {
-      if (typeof config.server.port !== 'number') {
-        errors.push({ path: 'server.port', message: 'Value must be a number', current: typeof config.server.port });
-      } else if (config.server.port < 1024) {
-        errors.push({ path: 'server.port', message: 'Value must be >= 1024', current: config.server.port, min: 1024 });
-      } else if (config.server.port > 65535) {
-        errors.push({ path: 'server.port', message: 'Value must be <= 65535', current: config.server.port, max: 65535 });
-      }
-    }
-  }
-
-  if (config.traeControl !== undefined && typeof config.traeControl === 'object') {
-    if (config.traeControl.autoStart !== undefined && typeof config.traeControl.autoStart !== 'boolean') {
-      errors.push({ path: 'traeControl.autoStart', message: 'Value must be a boolean', current: typeof config.traeControl.autoStart });
-    }
-    if (config.traeControl.recoveryCooldownMs !== undefined) {
-      if (typeof config.traeControl.recoveryCooldownMs !== 'number') {
-        errors.push({ path: 'traeControl.recoveryCooldownMs', message: 'Value must be a number' });
-      } else if (config.traeControl.recoveryCooldownMs < 5000 || config.traeControl.recoveryCooldownMs > 300000) {
-        errors.push({ path: 'traeControl.recoveryCooldownMs', message: 'Value must be between 5000 and 300000', current: config.traeControl.recoveryCooldownMs });
-      }
-    }
-    if (config.traeControl.recoveryWaitMs !== undefined) {
-      if (typeof config.traeControl.recoveryWaitMs !== 'number') {
-        errors.push({ path: 'traeControl.recoveryWaitMs', message: 'Value must be a number' });
-      } else if (config.traeControl.recoveryWaitMs < 10000 || config.traeControl.recoveryWaitMs > 600000) {
-        errors.push({ path: 'traeControl.recoveryWaitMs', message: 'Value must be between 10000 and 600000', current: config.traeControl.recoveryWaitMs });
-      }
-    }
-  }
-
-  if (config.autoRecover !== undefined && typeof config.autoRecover === 'object') {
-    if (config.autoRecover.enabled !== undefined && typeof config.autoRecover.enabled !== 'boolean') {
-      errors.push({ path: 'autoRecover.enabled', message: 'Value must be a boolean' });
-    }
-    if (config.autoRecover.probeIntervalMs !== undefined) {
-      if (typeof config.autoRecover.probeIntervalMs !== 'number' || config.autoRecover.probeIntervalMs < 5000 || config.autoRecover.probeIntervalMs > 300000) {
-        errors.push({ path: 'autoRecover.probeIntervalMs', message: 'Value must be a number between 5000 and 300000' });
-      }
-    }
-    if (config.autoRecover.maxRecoveries !== undefined) {
-      if (typeof config.autoRecover.maxRecoveries !== 'number' || config.autoRecover.maxRecoveries < 1 || config.autoRecover.maxRecoveries > 20) {
-        errors.push({ path: 'autoRecover.maxRecoveries', message: 'Value must be a number between 1 and 20' });
-      }
-    }
-    if (config.autoRecover.probeTimeoutMs !== undefined) {
-      if (typeof config.autoRecover.probeTimeoutMs !== 'number' || config.autoRecover.probeTimeoutMs < 1000 || config.autoRecover.probeTimeoutMs > 30000) {
-        errors.push({ path: 'autoRecover.probeTimeoutMs', message: 'Value must be a number between 1000 and 30000' });
-      }
-    }
-  }
-
-  if (config.queue !== undefined && typeof config.queue === 'object') {
-    if (config.queue.flickerGraceMs !== undefined) {
-      if (typeof config.queue.flickerGraceMs !== 'number' || config.queue.flickerGraceMs < 10000 || config.queue.flickerGraceMs > 300000) {
-        errors.push({ path: 'queue.flickerGraceMs', message: 'Value must be a number between 10000 and 300000' });
-      }
-    }
-  }
-
-  if (config.features !== undefined && typeof config.features === 'object') {
-    for (const [featKey, featValue] of Object.entries(config.features)) {
-      if (typeof featValue !== 'boolean') {
-        errors.push({ path: `features.${featKey}`, message: 'Feature flag must be a boolean' });
-      }
-    }
-  }
-
-  if (config.rateLimit?.maxRequests && config.rateLimit?.windowMs) {
-    const requestsPerSecond = config.rateLimit.maxRequests / (config.rateLimit.windowMs / 1000);
-    if (requestsPerSecond > 100) {
-      errors.push({
-        path: 'rateLimit',
-        message: 'Rate limit exceeds recommended 100 requests/second',
-        current: requestsPerSecond
-      });
-    }
-  }
-
-  if (errors.length > 0) {
-    throw new ConfigValidationError('Configuration validation failed', errors);
-  }
-
+function validateConfigObject(input) {
+  normalizeConfigInput(input);
   return true;
 }
 
+function mergeConfig(base, patch) {
+  const output = structuredClone(base);
+  for (const [key, value] of Object.entries(patch)) {
+    output[key] = isPlainRecord(value) ? { ...output[key], ...structuredClone(value) } : value;
+  }
+  return output;
+}
+
+function configChanges(previous, next) {
+  const changes = {};
+  for (const key of Object.keys(CONFIG_SCHEMA)) {
+    if (!isDeepStrictEqual(previous[key], next[key])) {
+      changes[key] = { previous: structuredClone(previous[key]), next: structuredClone(next[key]) };
+    }
+  }
+  return changes;
+}
+
 module.exports = {
-  LOG_LEVELS,
-  CONFIG_SCHEMA,
-  DEFAULT_CONFIG,
-  ConfigValidationError,
-  buildDefaultConfig,
-  validateConfigObject
+  LOG_LEVELS, CONFIG_SCHEMA, DEFAULT_CONFIG, ConfigValidationError,
+  buildDefaultConfig, validateConfigObject, normalizeConfigInput, mergeConfig, configChanges, isPlainRecord
 };

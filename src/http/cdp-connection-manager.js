@@ -52,7 +52,9 @@ const CONNECTION_PROTOTYPE_METHODS = {
       });
       assertActive();
       const adapter = this.selectTraeAdapter(environment);
-      const driver = new DomDriver(client, mergeAdapterConfig(getConfig(), adapter), {
+      const config = mergeAdapterConfig(getConfig(), adapter);
+      if (Number.isSafeInteger(this.responseTimeoutMs)) config.timeoutMs = this.responseTimeoutMs;
+      const driver = new DomDriver(client, config, {
         traeAdapter: adapter,
         activateWindow: () => this.traeControl.activateWindow(),
       });

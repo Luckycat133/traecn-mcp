@@ -169,6 +169,46 @@ Then verify with live TraeCN:
 - Keep `TRAECN_ENABLE_DEBUG_ENDPOINTS=0` outside local diagnostics.
 - Store `.env` outside version control and rotate tokens after sharing logs or screenshots.
 
+## Runtime Configuration Transactions
+
+`TRAECN_CONFIG_FILE` optionally selects an ordinary local JSON file.
+A missing file on first startup is allowed; an existing invalid, unsafe,
+unreadable, or undecryptable file is not silently replaced by defaults.
+The gateway refuses that startup. During an external reload it retains the
+last valid running configuration and blocks writes until a valid file is
+loaded. Recovery status is available in the authenticated `/api/config`
+response. Repair the file (and passphrase if required), then reload with
+`TRAECN_CONFIG_WATCH=1`, use the programmatic manager's `reload()`, or restart.
+
+Defaults plus the file form the persisted configuration. Nonempty canonical
+environment settings (or their legacy aliases) override it on startup,
+external reload, and reset; empty `.env` placeholders do not erase existing
+file values. An explicit API update can change a runtime setting until the
+next external reload/reset/restart. Unrelated updates do not copy environment
+credentials or environment-only settings into the configuration file.
+With `TRAECN_CONFIG_ENCRYPTION_KEY`, the gateway token and every named entry
+in `secrets` are encrypted in the existing v1 format, regardless of the entry's
+name. Keep that passphrase separate from the file.
+
+Updates, resets and rollbacks validate the complete proposed snapshot before
+writing. They publish in-memory state, audit records and notifications only
+after the private atomic file replacement succeeds. A failed write returns
+an explicit error; stale editors or concurrent writers receive a conflict
+instead of overwriting a newer file. The short-lived `.write.lock` beside
+the file protects cooperating writers; a malformed or unverified abandoned
+lock requires operator inspection. Reload history and rollback history are
+process-local; the committed file, not that history, survives restart.
+
+Server bind host/port and the active queue persistence path cannot be changed
+while a gateway owns them. Stop the gateway and edit its startup
+configuration to change these settings. Reset preserves active restart-only
+paths, and changing mock/native mode after the gateway is running also
+requires a restart. Configuration cannot remove authentication from a
+non-loopback gateway, and a config file must not collide with a task store
+or its snapshot/lock sidecars. Committed authentication or origin-policy
+changes disconnect existing WebSocket subscribers so they must authenticate
+again. The HTTP authorization and MCP tool contracts remain unchanged.
+
 ## Logging and Operations
 
 Gateway errors are returned as JSON. Request and security-audit diagnostics

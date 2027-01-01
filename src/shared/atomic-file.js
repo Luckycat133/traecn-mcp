@@ -76,6 +76,12 @@ function writeFileAtomic0600(filePath, content, options = {}) {
     fs.closeSync(fd);
     fd = null;
 
+    // Optional optimistic guard for owners that track the previous primary
+    // revision. Run after preparing the durable temp, immediately before
+    // publish; rejection is still a precommit failure and removes the temp.
+    if (typeof options.beforeRename === 'function' && options.beforeRename() === false) {
+      throw new Error('Atomic file commit rejected by owner');
+    }
     fs.renameSync(tmpPath, filePath);
     tmpPath = null;
     return true;

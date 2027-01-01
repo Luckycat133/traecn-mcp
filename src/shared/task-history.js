@@ -717,6 +717,12 @@ function getGlobalStore(options = {}) {
   return _globalStore;
 }
 
+// Read-only storage identity for startup collision checks before construction
+// or recovery could alter an operator's configuration file.
+function getGlobalStorePersistencePath() {
+  return _globalStore?.persistencePath ?? DEFAULT_PERSISTENCE_PATH;
+}
+
 function resetGlobalStore() {
   if (_globalStore) {
     _globalStore.shutdown();
@@ -724,4 +730,4 @@ function resetGlobalStore() {
   }
 }
 
-module.exports = { TaskHistoryStore, getGlobalStore, resetGlobalStore };
+module.exports = { TaskHistoryStore, getGlobalStore, resetGlobalStore, getGlobalStorePersistencePath };

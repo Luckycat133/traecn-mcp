@@ -1,23 +1,78 @@
 'use strict';
 
 const { RateLimiter } = require('./request-gate');
+const { ConfigTransactionError } = require('../shared/config-manager');
+const { isLoopbackHost } = require('../shared/utils');
+const fs = require('node:fs');
+const path = require('node:path');
 
-function applyGatewayConfigChanges(gateway, changes) {
+function canonicalPath(file) {
+  const absolute = path.resolve(file);
+  try { return fs.realpathSync(absolute); } catch {
+    try { return path.join(fs.realpathSync(path.dirname(absolute)), path.basename(absolute)); }
+    catch { return absolute; }
+  }
+}
+
+function assertDistinctConfigStorage(configFile, storeFiles) {
+  if (!configFile) return;
+  const configNames = new Set([configFile, configFile + '.write.lock'].map(canonicalPath));
+  for (const file of storeFiles) {
+    if (typeof file !== 'string' || !file) continue;
+    const names = ['', '.tmp', '.bak', '.bak.tmp', '.lock', '.write.lock'].map(suffix => canonicalPath(file + suffix));
+    if (names.some(name => configNames.has(name))) {
+      throw new ConfigTransactionError('CONFIG_STORAGE_CONFLICT',
+        'Configuration and task persistence must use distinct files.', 409);
+    }
+  }
+}
+
+function validateGatewayConfigCandidate(gateway, next, previous) {
+  if (!next.server.token && !isLoopbackHost(gateway.host)) {
+    throw new ConfigTransactionError('CONFIG_AUTH_REQUIRED', 'A gateway bound to a non-loopback host must retain authentication.', 409);
+  }
+  if (next.features.mockBridge !== previous.features.mockBridge &&
+      (gateway.server?.listening || gateway.client || gateway.driver ||
+       gateway.taskQueue?.size || gateway.batchTasks?.size || gateway.uiActionInFlight > 0)) {
+    throw new ConfigTransactionError('CONFIG_RESTART_REQUIRED', 'Changing mock/native mode requires stopping and restarting the gateway.', 409);
+  }
+}
+
+function applyGatewayConfigChanges(gateway, changes, snapshot) {
   if (gateway._shutdownInProgress) return;
-  const config = gateway.configManager.getConfig();
+  const config = snapshot || gateway.configManager.getConfig();
   const fullRefresh = Boolean(changes && (changes['*'] || (changes.previous && changes.next)));
   const changed = (section) => fullRefresh || Boolean(changes && changes[section]);
+  const invalidateAccess = (changed('server') && (gateway.token !== config.server.token ||
+    gateway.authHeader !== config.server.authHeader)) ||
+    (changed('cors') && gateway.allowedOrigins !== config.cors.allowedOrigins);
 
-  if (changed('rateLimit')) {
+  if (changed('rateLimit') && (gateway.rateLimiter?.windowMs !== config.rateLimit.windowMs ||
+    gateway.rateLimiter?.maxRequests !== config.rateLimit.maxRequests)) {
     gateway.rateLimiter = new RateLimiter(config.rateLimit.windowMs, config.rateLimit.maxRequests);
   }
   if (changed('cors')) {
     gateway.allowedOrigins = config.cors.allowedOrigins;
+    gateway.corsEnabled = config.cors.enabled;
   }
   if (changed('server')) {
+    if (!config.server.token && !isLoopbackHost(gateway.host)) {
+      throw new ConfigTransactionError('CONFIG_AUTH_REQUIRED', 'Non-loopback gateway authentication cannot be removed.', 409);
+    }
     gateway.token = config.server.token;
     gateway.authHeader = config.server.authHeader;
   }
+  if (invalidateAccess) gateway.wsHandler?.invalidateAuthorization?.();
+  if (changed('timeout')) {
+    gateway.requestTimeout = config.timeout.request;
+    gateway.responseTimeoutMs = config.timeout.response;
+    if (gateway.server) {
+      gateway.server.requestTimeout = config.timeout.request;
+      gateway.server.headersTimeout = config.timeout.request + 5000;
+    }
+    if (gateway.driver?.config) gateway.driver.config = { ...gateway.driver.config, timeoutMs: config.timeout.response };
+  }
+  if (changed('logLevel')) gateway.logLevel = config.logLevel;
   if (changed('traeControl')) {
     gateway.autoStartTrae = config.traeControl.autoStart;
     gateway.traeRecoveryCooldownMs = config.traeControl.recoveryCooldownMs;
@@ -34,10 +89,16 @@ function applyGatewayConfigChanges(gateway, changes) {
     gateway.autoRecoverMax = config.autoRecover.maxRecoveries;
     gateway.autoRecoverProbeTimeoutMs = config.autoRecover.probeTimeoutMs;
     if (gateway.healthWatcher) {
-      gateway.healthWatcher.enabled = config.autoRecover.enabled;
-      gateway.healthWatcher.probeIntervalMs = config.autoRecover.probeIntervalMs;
-      gateway.healthWatcher.maxRecoveries = config.autoRecover.maxRecoveries;
-      gateway.healthWatcher.probeTimeoutMs = config.autoRecover.probeTimeoutMs;
+      const watcher = gateway.healthWatcher;
+      const reschedule = watcher.enabled !== config.autoRecover.enabled ||
+        watcher.probeIntervalMs !== config.autoRecover.probeIntervalMs ||
+        watcher.probeTimeoutMs !== config.autoRecover.probeTimeoutMs;
+      if (reschedule || !config.autoRecover.enabled) watcher.stop();
+      watcher.enabled = config.autoRecover.enabled;
+      watcher.probeIntervalMs = config.autoRecover.probeIntervalMs;
+      watcher.maxRecoveries = config.autoRecover.maxRecoveries;
+      watcher.probeTimeoutMs = config.autoRecover.probeTimeoutMs;
+      if (reschedule && watcher.enabled && gateway.client) watcher.start(gateway.client);
     }
   }
   if (changed('features')) {
@@ -45,14 +106,8 @@ function applyGatewayConfigChanges(gateway, changes) {
     gateway.mockBridge = config.features.mockBridge;
     gateway.enforceOperationConfirmation = config.features.enforceOperationConfirmation;
   }
-  if (changed('queue')) {
-    const nextPath = gateway._resolveActiveQueuePersistencePath(config.queue.persistencePath);
-    if (nextPath !== gateway.activeQueuePersistencePath) {
-      gateway._persistActiveQueue();
-      gateway.activeQueuePersistencePath = nextPath;
-      gateway.taskQueueService.setPersistencePath(nextPath);
-    }
-  }
+  // Queue persistence identity is restart-only. A config notification must
+  // never release the live task-store lease or switch to an unverified file.
 }
 
 async function gracefulShutdownGateway(gateway, httpShutdownGraceMs) {
@@ -81,6 +136,8 @@ async function gracefulShutdownGateway(gateway, httpShutdownGraceMs) {
       if (gateway._configChangedListener) {
         gateway.configManager?.off?.('configChanged', gateway._configChangedListener);
       }
+      gateway._removeConfigGuard?.();
+      gateway._removeConfigGuard = null;
       if (gateway._ownsConfigManager) gateway.configManager?.stopWatching?.();
     } catch (e) {
       console.error('[Gateway] Error stopping action/config waiters:', e?.message || e);
@@ -186,6 +243,8 @@ async function gracefulShutdownGateway(gateway, httpShutdownGraceMs) {
 }
 
 module.exports = {
+  assertDistinctConfigStorage,
+  validateGatewayConfigCandidate,
   applyGatewayConfigChanges,
   gracefulShutdownGateway,
 };

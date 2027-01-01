@@ -2,6 +2,8 @@
 
 const { WebSocketServer } = require('ws');
 const { secureCompare } = require('../shared/utils');
+const { isSensitiveLogKey } = require('../shared/log-sanitizer');
+const { readHeaderCredentials } = require('./gateway-http-guards');
 const { PERSISTENCE_FLAGS, taskStatusProjection } = require('./task-state-projection');
 
 const WS_HEARTBEAT_INTERVAL = 30000;
@@ -36,6 +38,7 @@ class WebSocketHandler {
     this.globalEventListeners = new Set();
     this.clients = new Set();
     this.upgradeAttempts = new Map();
+    this._authorizationGeneration = 0;
   }
 
   initialize(server) {
@@ -79,7 +82,7 @@ class WebSocketHandler {
         return;
       }
 
-      const context = { authenticated: false };
+      const context = { authenticated: false, generation: this._authorizationGeneration };
 
       if (!this._handleUpgradeAuth(request, context)) {
         socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
@@ -94,7 +97,7 @@ class WebSocketHandler {
       }
 
       wss.handleUpgrade(request, socket, head, (ws) => {
-        if (this.wss !== wss) { ws.terminate(); return; }
+        if (this.wss !== wss || context.generation !== this._authorizationGeneration) { ws.terminate(); return; }
         ws._context = context;
         wss.emit('connection', ws, request);
       });
@@ -125,23 +128,11 @@ class WebSocketHandler {
       return true;
     }
 
-    const credentials = [];
-    const authHeaderName = String(this.gateway.authHeader || 'Authorization').toLowerCase();
-    const authHeader = request.headers[authHeaderName] || '';
-    if (authHeader.startsWith('Bearer ')) {
-      credentials.push({ method: 'authorization', value: authHeader.slice(7) });
-    }
-
-    const customToken = request.headers['x-traecn-token'];
-    if (customToken) {
-      credentials.push({ method: 'x-traecn-token', value: customToken });
-    }
-
+    const credentials = readHeaderCredentials(this.gateway, request);
+    if (!credentials) return false;
     if (browserToken !== null) credentials.push({ method: 'subprotocol', value: browserToken });
     if (credentials.length === 0) return false;
-    if (credentials.some(credential => credential.value !== credentials[0].value)) return false;
-
-    context.authenticated = secureCompare(credentials[0].value, token);
+    context.authenticated = credentials.every(credential => secureCompare(credential.value, token));
     context.authMethod = context.authenticated ? credentials[0].method : null;
     return context.authenticated;
   }
@@ -174,7 +165,7 @@ class WebSocketHandler {
       return true;
     }
     for (const key of parsed.searchParams.keys()) {
-      if (/token|authorization|api[_-]?key|secret|password|credential|cookie/i.test(key)) return true;
+      if (isSensitiveLogKey(key, [this.gateway.authHeader])) return true;
     }
     return false;
   }
@@ -658,6 +649,18 @@ class WebSocketHandler {
 
     for (const clientInfo of this.globalEventListeners) {
       this._sendJson(clientInfo.ws, message);
+    }
+  }
+
+  invalidateAuthorization() {
+    this._authorizationGeneration++;
+    for (const clientInfo of [...this.clients]) {
+      // Remove subscriptions synchronously, before waiting for a peer's
+      // close handshake. Queued callbacks can no longer read task state.
+      this._cleanupClient(clientInfo);
+      if (clientInfo.ws._context) clientInfo.ws._context.authenticated = false;
+      try { clientInfo.ws.close(1008, 'Gateway access configuration changed'); }
+      catch { try { clientInfo.ws.terminate(); } catch { /* already closed */ } }
     }
   }
 

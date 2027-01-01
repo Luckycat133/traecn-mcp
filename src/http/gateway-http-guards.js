@@ -49,6 +49,7 @@ function isSameGatewayOrigin(req, origin) {
 }
 
 function corsHeaders(ctx, req) {
+  if (ctx.corsEnabled === false) return {};
   const origin = typeof req?.headers?.origin === 'string' ? req.headers.origin : '';
   const allowed = parseAllowedOrigins(ctx.allowedOrigins);
   if (!allowed.length) {
@@ -75,8 +76,7 @@ function checkOrigin(ctx, req) {
   return allowed.includes(rawOrigin) || allowed.includes('*');
 }
 
-function authenticate(ctx, req) {
-  if (!ctx.token) return true;
+function readHeaderCredentials(ctx, req) {
   const headerName = typeof ctx.authHeader === 'string' && ctx.authHeader
     ? ctx.authHeader.toLowerCase() : 'authorization';
   const customName = 'x-traecn-token';
@@ -86,23 +86,29 @@ function authenticate(ctx, req) {
     for (let i = 0; i < req.rawHeaders.length; i += 2) {
       const name = String(req.rawHeaders[i]).toLowerCase();
       if (!credentialNames.has(name)) continue;
-      if (seen.has(name)) return false;
+      if (seen.has(name)) return null;
       seen.add(name);
     }
   }
   const credentials = [];
   const authHeader = req?.headers?.[headerName];
-  if (authHeader !== undefined && typeof authHeader !== 'string') return false;
+  if (authHeader !== undefined && typeof authHeader !== 'string') return null;
   const bearer = typeof authHeader === 'string' && BEARER_TOKEN_PATTERN.exec(authHeader);
-  if (bearer) credentials.push(bearer[1]);
+  if (bearer) credentials.push({ method: 'authorization', value: bearer[1] });
   const custom = req?.headers?.[customName];
   if (custom !== undefined) {
-    if (typeof custom !== 'string' || !custom) return false;
+    if (typeof custom !== 'string' || !custom) return null;
     // A configured custom header can use either existing representation,
     // but must not be treated as two contradictory credentials.
-    if (headerName !== customName || !bearer) credentials.push(custom);
+    if (headerName !== customName || !bearer) credentials.push({ method: 'x-traecn-token', value: custom });
   }
-  return credentials.length > 0 && credentials.every(value => secureCompare(value, ctx.token));
+  return credentials;
+}
+
+function authenticate(ctx, req) {
+  if (!ctx.token) return true;
+  const credentials = readHeaderCredentials(ctx, req);
+  return Boolean(credentials?.length) && credentials.every(credential => secureCompare(credential.value, ctx.token));
 }
 
 // This raw-map helper is retained for direct compatibility callers only.
@@ -298,6 +304,7 @@ module.exports = {
   corsHeaders,
   checkOrigin,
   authenticate,
+  readHeaderCredentials,
   resolveRateLimitKey,
   checkIdempotency,
   resolveTaskIdempotency,

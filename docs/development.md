@@ -72,6 +72,14 @@ JSONL bytes, retention and restart, private file modes and unsafe links,
 credential projection, request attribution, and native-action success versus
 diagnostic-write failure. It is also part of `npm run test:unit`.
 
+For configuration changes, run `node src/shared/config-transactions.test.js`
+in addition to the schema, persistence, manager, and atomic-file suites.
+This suite uses isolated files, real file-watch/rename operations, and a
+loopback-only HTTP/WebSocket gateway; it checks transaction ordering, stale
+writer conflicts, environment precedence, encryption compatibility, recovery,
+and refusal of unsafe live configuration changes. These suites are included
+in `npm run test:unit`.
+
 Run the doctor before debugging local setup issues:
 
 ```sh

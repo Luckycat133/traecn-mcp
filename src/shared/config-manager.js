@@ -1,376 +1,430 @@
 'use strict';
 
-const EventEmitter = require('events');
-const fs = require('fs');
-const path = require('path');
-const crypto = require('crypto');
+const EventEmitter = require('node:events');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { isDeepStrictEqual } = require('node:util');
 const { sanitizeDiagnostic } = require('./log-sanitizer');
-const { FORBIDDEN_KEYS, sanitizeUntrustedObject } = require('./safe-object');
 const {
-  LOG_LEVELS,
-  CONFIG_SCHEMA,
-  DEFAULT_CONFIG,
-  ConfigValidationError,
-  validateConfigObject
+  LOG_LEVELS, CONFIG_SCHEMA, DEFAULT_CONFIG, ConfigValidationError,
+  validateConfigObject, normalizeConfigInput, mergeConfig, configChanges
 } = require('./config-schema');
 const {
-  applyEnvOverridesToConfig,
-  setNestedSafe,
-  loadConfigFile,
-  saveConfigFile
+  ENV_OVERRIDE_MAPPINGS, applyEnvOverridesToConfig, setNestedSafe,
+  ConfigFileStore, ConfigTransactionError
 } = require('./config-persistence');
+
+const clone = value => structuredClone(value);
+const positive = (value, fallback) => Number.isSafeInteger(value) && value > 0 ? value : fallback;
+const atPath = (record, configPath) => configPath.split('.').reduce((value, key) => value?.[key], record);
+
+function safeIssue(error, fallback = 'CONFIG_LOAD_FAILED') {
+  return {
+    code: typeof error?.code === 'string' && /^[A-Z0-9_]{1,64}$/.test(error.code) ? error.code : fallback,
+    message: error instanceof ConfigValidationError ? 'Configuration validation failed.' :
+      error instanceof ConfigTransactionError ? error.message : 'Configuration could not be loaded or saved.'
+  };
+}
+
+function envSnapshot(env) {
+  const output = {};
+  const names = new Set([
+    ...ENV_OVERRIDE_MAPPINGS.flatMap(mapping => mapping.env),
+    'TRAECN_CONFIG_FILE', 'TRAECN_CONFIG_WATCH', 'TRAECN_CONFIG_ENCRYPTION_KEY', 'TRAE_CONFIG_ENCRYPTION_KEY'
+  ]);
+  for (const key of names) if (Object.hasOwn(env, key)) output[key] = env[key];
+  return output;
+}
 
 class ConfigManager extends EventEmitter {
   constructor(options = {}) {
     super();
-    this.configFile = options.configFile || process.env.TRAECN_CONFIG_FILE || null;
+    this._env = envSnapshot(options.env || process.env);
+    const configuredFile = options.configFile ?? this._env.TRAECN_CONFIG_FILE;
+    this.configFile = configuredFile || null;
     this.watchEnabled = options.watchEnabled !== undefined
-      ? options.watchEnabled
-      : process.env.TRAECN_CONFIG_WATCH === '1';
-    this.maxHistory = options.maxHistory || 50;
-    this.encryptionPassphrase = options.encryptionPassphrase
-      || process.env.TRAECN_CONFIG_ENCRYPTION_KEY
-      || process.env.TRAE_CONFIG_ENCRYPTION_KEY
-      || '';
-
-    this._config = this._deepClone(DEFAULT_CONFIG);
+      ? options.watchEnabled : this._env.TRAECN_CONFIG_WATCH === '1';
+    this.maxHistory = positive(options.maxHistory, 50);
+    this.encryptionPassphrase = options.encryptionPassphrase !== undefined ? options.encryptionPassphrase
+      : this._env.TRAECN_CONFIG_ENCRYPTION_KEY || this._env.TRAE_CONFIG_ENCRYPTION_KEY || '';
+    this._baseConfig = clone(DEFAULT_CONFIG); // Persisted intent, not environment credentials.
+    this._config = clone(DEFAULT_CONFIG);     // Effective live snapshot.
     this._history = [];
-    this._historyIndex = -1;
-    this._watcher = null;
     this._auditLog = [];
     this._auditId = 0;
+    this._lastTimestamp = 0;
+    this._watcher = null;
+    this._reloadTimer = null;
+    this._watchGeneration = 0;
+    this._guards = new Set();
+    this._revision = null;
+    this._ready = false;
+    this._loadError = null;
+    this._writeError = null;
+    this._watchError = null;
+    this._notificationFailures = 0;
+    this._lastNotificationError = null;
+    this._committing = false;
+    this._store = null;
 
-    if (this.configFile) {
-      this._loadFromFile();
-    }
-
-    this._applyEnvOverrides();
-
-    if (this.watchEnabled) {
-      this._startWatching();
-    }
-  }
-
-  _applyEnvOverrides() {
-    applyEnvOverridesToConfig(this._config, process.env);
-  }
-
-  _setNestedValue(configPath, value) {
-    setNestedSafe(this._config, configPath, value);
-  }
-
-  _isEncryptionEnabled() {
-    return Boolean(this.encryptionPassphrase);
-  }
-
-  _secretsOptions() {
-    return { passphrase: this.encryptionPassphrase };
-  }
-
-  _deepClone(obj) {
-    if (typeof structuredClone === 'function') {
-      try {
-        return structuredClone(obj);
-      } catch {
-        // Fallback for non-cloneable test stubs.
-      }
-    }
-    return JSON.parse(JSON.stringify(obj));
-  }
-
-  _loadFromFile() {
     try {
-      const decrypted = loadConfigFile(this.configFile, this.encryptionPassphrase);
-      if (decrypted) {
-        this._mergeConfig(decrypted, false);
+      if (this.configFile) {
+        this._store = new ConfigFileStore(this.configFile, this.encryptionPassphrase);
+        this.configFile = this._store.path;
       }
-    } catch (err) {
-      console.error('[ConfigManager] Failed to load config file:', err.message);
+      const file = this._store?.read() || { revision: null, config: null };
+      const base = mergeConfig(DEFAULT_CONFIG, file.config || {});
+      const effective = this._fromBase(base);
+      this._baseConfig = base;
+      this._config = effective;
+      this._revision = file.revision;
+      this._ready = true;
+    } catch (error) {
+      this._loadError = safeIssue(error);
+      this._warn('Load', this._loadError);
     }
+    if (this.watchEnabled) this._startWatching();
+  }
+
+  _warn(phase, issue) {
+    try { console.warn('[ConfigManager] ' + phase + ' failed (' + issue.code + ')'); }
+    catch { /* diagnostics cannot change a configuration outcome */ }
+  }
+
+  _fromBase(base) {
+    const effective = clone(base);
+    applyEnvOverridesToConfig(effective, this._env, { strict: true });
+    return normalizeConfigInput(effective);
   }
 
   _startWatching() {
-    if (!this.configFile) return;
-
+    if (!this.configFile || !this._store || this._watcher) return;
+    const generation = ++this._watchGeneration;
+    const dir = path.dirname(this.configFile), basename = path.basename(this.configFile);
     try {
-      const dir = path.dirname(this.configFile);
-      const basename = path.basename(this.configFile);
-
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       this._watcher = fs.watch(dir, (eventType, filename) => {
-        if (filename === basename && eventType === 'change') {
-          this._onConfigFileChange();
-        }
+        if (generation !== this._watchGeneration || !['change', 'rename'].includes(eventType)) return;
+        if (filename != null && String(filename) !== basename) return;
+        this._scheduleReload(generation);
       });
-    } catch (err) {
-      console.error('[ConfigManager] Failed to start config file watching:', err.message);
+      this._watcher.on('error', () => {
+        if (generation !== this._watchGeneration) return;
+        this._watchError = { code: 'CONFIG_WATCH_FAILED', message: 'Configuration file watcher stopped.' };
+        this._warn('Watch', this._watchError);
+        this.stopWatching();
+      });
+      this._watcher.unref?.();
+      this._watchError = null;
+    } catch {
+      this._watchError = { code: 'CONFIG_WATCH_FAILED', message: 'Configuration directory could not be watched.' };
+      this._warn('Watch', this._watchError);
+      this.stopWatching();
     }
   }
 
-  _onConfigFileChange() {
-    console.log('[ConfigManager] Config file changed, reloading...');
-    try {
-      const decrypted = loadConfigFile(this.configFile, this.encryptionPassphrase);
-      if (decrypted) {
-        this._mergeConfig(decrypted, true);
-        this.emit('configFileChanged', this.getConfig());
+  _scheduleReload(generation, attempt = 0) {
+    if (this._reloadTimer) clearTimeout(this._reloadTimer);
+    this._reloadTimer = setTimeout(() => {
+      this._reloadTimer = null;
+      if (generation !== this._watchGeneration) return;
+      const result = this.reload();
+      // A non-atomic editor may expose an incomplete/missing file during
+      // a change burst. Retry only transient read/parse outcomes, finitely.
+      if (!result.success && attempt < 2 &&
+          ['CONFIG_FILE_CONFLICT', 'CONFIG_FILE_INVALID', 'CONFIG_FILE_MISSING'].includes(result.code)) {
+        this._scheduleReload(generation, attempt + 1);
       }
-    } catch (err) {
-      console.error('[ConfigManager] Failed to reload config file:', err.message);
-    }
-  }
-
-  _mergeConfig(newConfig, recordHistory = true) {
-    const previousConfig = this._deepClone(this._config);
-    const safeConfig = sanitizeUntrustedObject(newConfig) || {};
-
-    for (const key of Object.keys(CONFIG_SCHEMA)) {
-      if (FORBIDDEN_KEYS.has(key)) continue;
-      if (safeConfig[key] !== undefined) {
-        if (typeof safeConfig[key] === 'object' && safeConfig[key] !== null && !Array.isArray(safeConfig[key])) {
-          this._config[key] = sanitizeUntrustedObject({ ...this._config[key], ...safeConfig[key] });
-        } else {
-          this._config[key] = safeConfig[key];
-        }
-      }
-    }
-
-    if (recordHistory) {
-      this._addHistory(previousConfig, this._deepClone(this._config), 'file-reload');
-    }
-  }
-
-  validate(config) {
-    return validateConfigObject(config);
-  }
-
-  _addHistory(previousConfig, newConfig, source) {
-    if (this._historyIndex < this._history.length - 1) {
-      this._history = this._history.slice(0, this._historyIndex + 1);
-    }
-
-    this._history.push({
-      timestamp: new Date().toISOString(),
-      previousConfig,
-      newConfig,
-      source
-    });
-
-    if (this._history.length > this.maxHistory) {
-      this._history.shift();
-    } else {
-      this._historyIndex++;
-    }
-  }
-
-  _logAudit(action, changes, source = 'api') {
-    const sanitizedChanges = sanitizeDiagnostic(changes, {
-      knownSecrets: [this._config.server?.token, this.encryptionPassphrase]
-    });
-    const entry = {
-      id: ++this._auditId,
-      timestamp: new Date().toISOString(),
-      action,
-      changes: sanitizedChanges,
-      source,
-      hash: crypto.randomBytes(8).toString('hex')
-    };
-    this._auditLog.push(entry);
-
-    if (this._auditLog.length > 1000) {
-      this._auditLog.shift();
-    }
-
-    console.log(`[ConfigManager] Audit: ${action}`, JSON.stringify(sanitizedChanges));
-  }
-
-  update(updates, source = 'api') {
-    const previousConfig = this._deepClone(this._config);
-    const safeUpdates = sanitizeUntrustedObject(updates) || {};
-
-    this.validate(safeUpdates);
-
-    const changes = {};
-    for (const [key, value] of Object.entries(safeUpdates)) {
-      if (FORBIDDEN_KEYS.has(key)) continue;
-      if (JSON.stringify(this._config[key]) !== JSON.stringify(value)) {
-        changes[key] = { previous: this._config[key], next: value };
-        if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
-          this._config[key] = sanitizeUntrustedObject({ ...this._config[key], ...value });
-        } else {
-          this._config[key] = value;
-        }
-      }
-    }
-
-    if (Object.keys(changes).length > 0) {
-      this._addHistory(previousConfig, this._deepClone(this._config), source);
-      this._logAudit('update', changes, source);
-      this.emit('configChanged', { changes, config: this.getConfig() });
-    }
-
-    if (this.configFile) {
-      this._saveToFile();
-    }
-
-    return {
-      success: true,
-      changes,
-      config: this.getConfig()
-    };
-  }
-
-  _saveToFile() {
-    if (!this.configFile) return;
-
-    try {
-      saveConfigFile(this.configFile, this._config, this.encryptionPassphrase);
-    } catch (err) {
-      console.error('[ConfigManager] Failed to save config file:', err.message);
-    }
-  }
-
-  reset() {
-    const previousConfig = this._deepClone(this._config);
-    this._config = this._deepClone(DEFAULT_CONFIG);
-
-    this._addHistory(previousConfig, this._deepClone(this._config), 'reset');
-    this._logAudit('reset', { previous: previousConfig, defaults: DEFAULT_CONFIG }, 'api');
-
-    this.emit('configChanged', { changes: { '*': { previous: previousConfig, next: this._config } }, config: this.getConfig() });
-
-    if (this.configFile) {
-      this._saveToFile();
-    }
-
-    return {
-      success: true,
-      config: this.getConfig()
-    };
-  }
-
-  rollback(steps = 1) {
-    if (this._history.length === 0 || steps < 1) {
-      return {
-        success: false,
-        error: 'No history available for rollback'
-      };
-    }
-
-    const targetRecordIndex = this._history.length - steps;
-    if (targetRecordIndex < 0) {
-      return {
-        success: false,
-        error: `Cannot rollback ${steps} steps. Available: ${this._history.length}`
-      };
-    }
-
-    const targetRecord = this._history[targetRecordIndex];
-    const previousConfig = this._deepClone(this._config);
-
-    this._config = this._deepClone(targetRecord.previousConfig);
-
-    this._history = this._history.slice(0, targetRecordIndex);
-    this._historyIndex = this._history.length - 1;
-
-    const changes = { previous: previousConfig, next: this._config };
-    this._logAudit('rollback', { steps, changes }, 'api');
-    this.emit('configChanged', { changes, config: this.getConfig() });
-
-    if (this.configFile) {
-      this._saveToFile();
-    }
-
-    return {
-      success: true,
-      steps,
-      config: this.getConfig()
-    };
-  }
-
-  getConfig() {
-    return this._deepClone(this._config);
-  }
-
-  getSecret(name) {
-    if (!name || typeof name !== 'string') return null;
-    const value = this._config.secrets?.[name];
-    if (typeof value !== 'string' || value.length === 0) return null;
-    return value;
-  }
-
-  getSchema() {
-    return CONFIG_SCHEMA;
-  }
-
-  getDiff(config1, config2 = this._config) {
-    const diff = {};
-
-    for (const key of Object.keys(CONFIG_SCHEMA)) {
-      const val1 = config1[key];
-      const val2 = config2[key];
-
-      if (JSON.stringify(val1) !== JSON.stringify(val2)) {
-        diff[key] = { previous: val1, current: val2 };
-      }
-    }
-
-    return {
-      hasDiff: Object.keys(diff).length > 0,
-      diff,
-      config1,
-      config2
-    };
-  }
-
-  getHistory() {
-    return this._history.slice(0, this._historyIndex + 1);
-  }
-
-  getAuditLog() {
-    return this._deepClone(this._auditLog);
-  }
-
-  applyToGateway(gateway) {
-    const config = this._config;
-
-    if (config.logLevel) {
-      gateway.logLevel = config.logLevel;
-    }
-
-    if (config.rateLimit) {
-      gateway.rateLimiter = new (require('../http/request-gate').RateLimiter)(
-        config.rateLimit.windowMs,
-        config.rateLimit.maxRequests
-      );
-    }
-
-    if (config.timeout) {
-      gateway.requestTimeout = config.timeout.request;
-    }
-
-    if (config.cors) {
-      gateway.allowedOrigins = config.cors.allowedOrigins;
-      gateway.corsEnabled = config.cors.enabled;
-    }
+    }, attempt === 0 ? 40 : attempt * 100);
+    this._reloadTimer.unref?.();
   }
 
   stopWatching() {
-    if (this._watcher) {
-      this._watcher.close();
-      this._watcher = null;
+    this._watchGeneration++;
+    if (this._reloadTimer) clearTimeout(this._reloadTimer);
+    this._reloadTimer = null;
+    const watcher = this._watcher;
+    this._watcher = null;
+    try { watcher?.close(); } catch { /* already closed */ }
+  }
+
+  _onConfigFileChange() {
+    return this.reload();
+  }
+
+  validate(config) { return validateConfigObject(config); }
+
+  /**
+   * A live owner can reject a candidate before persistence or publication.
+   * Restart-only paths are also retained during reset instead of silently
+   * changing the logical config while a bound resource still uses the old one.
+   */
+  addConfigGuard(check, { restartOnlyPaths = [] } = {}) {
+    const guard = { check, paths: [...restartOnlyPaths] };
+    this._guards.add(guard);
+    return () => this._guards.delete(guard);
+  }
+
+  _validateCandidate(next, operation) {
+    validateConfigObject(next);
+    for (const { check, paths } of this._guards) {
+      for (const configPath of paths) {
+        if (!isDeepStrictEqual(atPath(this._config, configPath), atPath(next, configPath))) {
+          throw new ConfigTransactionError('CONFIG_RESTART_REQUIRED',
+            'Configuration field ' + configPath + ' requires stopping and restarting the gateway.', 409);
+        }
+      }
+      check?.(clone(next), clone(this._config), operation);
     }
+  }
+
+  _ensureWritable() {
+    if (!this._ready || this._loadError) {
+      throw new ConfigTransactionError('CONFIG_LOAD_BLOCKED', 'Configuration is not available for writing until a valid file is loaded.');
+    }
+    if (this._committing) {
+      throw new ConfigTransactionError('CONFIG_WRITE_LOCKED', 'A configuration transaction is already in progress.', 409);
+    }
+  }
+
+  _nextTimestamp() {
+    return Math.max(Date.now(), this._lastTimestamp + 1);
+  }
+
+  _historyRecord(base, effective, source, timestamp) {
+    return {
+      timestamp: new Date(timestamp).toISOString(),
+      source: typeof source === 'string' ? sanitizeDiagnostic(source, {
+        knownSecrets: [this._config.server?.token, effective.server?.token, this.encryptionPassphrase]
+      }) : 'api',
+      previousConfig: clone(this._config), newConfig: clone(effective),
+      previousBase: clone(this._baseConfig), newBase: clone(base)
+    };
+  }
+
+  _auditRecord(action, changes, source, effective, timestamp) {
+    return {
+      id: this._auditId + 1, timestamp: new Date(timestamp).toISOString(), action,
+      changes: sanitizeDiagnostic(changes, {
+        knownSecrets: [this._config.server?.token, effective.server?.token, this.encryptionPassphrase]
+      }),
+      source: typeof source === 'string' ? sanitizeDiagnostic(source) : 'api',
+      hash: crypto.randomBytes(8).toString('hex')
+    };
+  }
+
+  _notify(event, data) {
+    // The commit is already confirmed. A broken/mutating observer cannot
+    // falsify the result, prevent later observers or alter internal snapshots.
+    for (const listener of this.rawListeners(event)) {
+      try {
+        const result = listener.call(this, clone(data));
+        if (result && typeof result.then === 'function') {
+          Promise.resolve(result).catch(() => this._recordNotificationFailure());
+        }
+      }
+      catch {
+        this._recordNotificationFailure();
+      }
+    }
+  }
+
+  _recordNotificationFailure() {
+    this._notificationFailures++;
+    this._lastNotificationError = 'CONFIG_OBSERVER_FAILED';
+    this._warn('Observer', { code: 'CONFIG_OBSERVER_FAILED' });
+  }
+
+  _publish({ base, effective, revision, history, audit, timestamp, changes, fileReload }) {
+    this._baseConfig = base;
+    this._config = effective;
+    this._revision = revision;
+    this._history = history;
+    this._lastTimestamp = timestamp;
+    this._ready = true;
+    this._loadError = null;
+    this._writeError = null;
+    this._lastNotificationError = null;
+    if (audit) {
+      this._auditId = audit.id;
+      this._auditLog.push(audit);
+      if (this._auditLog.length > 1000) this._auditLog.shift();
+      try { console.log('[ConfigManager] Audit: ' + audit.action, JSON.stringify(audit.changes)); }
+      catch { /* diagnostics are not part of the commit */ }
+    }
+    if (Object.keys(changes).length) this._notify('configChanged', { changes, config: effective });
+    if (fileReload) this._notify('configFileChanged', effective);
+  }
+
+  _commit(base, effective, { action, source, rollbackIndex, auditChanges, eventChanges, force = false } = {}) {
+    this._ensureWritable();
+    this._committing = true;
+    try {
+      this._validateCandidate(effective, action);
+      const changes = configChanges(this._config, effective);
+      const baseChanged = !isDeepStrictEqual(this._baseConfig, base);
+      if (!force && !baseChanged && Object.keys(changes).length === 0) {
+        if (this._store && this._store.getRevision() !== this._revision) {
+          throw new ConfigTransactionError('CONFIG_FILE_CONFLICT', 'Configuration changed since it was loaded; reload the current file before saving.', 409);
+        }
+        this._writeError = null;
+        return { success: true, changes: {}, config: this.getConfig() };
+      }
+      const timestamp = this._nextTimestamp();
+      const history = rollbackIndex === undefined
+        ? [...this._history, this._historyRecord(base, effective, source, timestamp)].slice(-this.maxHistory)
+        : this._history.slice(0, rollbackIndex);
+      const audit = this._auditRecord(action, auditChanges || changes, source, effective, timestamp);
+      let revision = this._revision;
+      if (this._store) revision = this._store.commit(base, this._revision);
+      this._publish({ base, effective, revision, history, audit, timestamp, changes: eventChanges || changes });
+      return { success: true, changes: clone(changes), config: this.getConfig() };
+    } catch (error) {
+      this._writeError = safeIssue(error, 'CONFIG_WRITE_FAILED');
+      this._warn('Write', this._writeError);
+      throw error;
+    } finally {
+      this._committing = false;
+    }
+  }
+
+  update(updates, source = 'api') {
+    this._ensureWritable();
+    const patch = normalizeConfigInput(updates, { crossFields: false });
+    const base = mergeConfig(this._baseConfig, patch);
+    const effective = normalizeConfigInput(mergeConfig(this._config, patch));
+    return this._commit(base, effective, { action: 'update', source });
+  }
+
+  // Historical internal seam: use the same validated transaction rather
+  // than bypassing the file/guard boundary.
+  _mergeConfig(newConfig, recordHistory = true) {
+    return this.update(newConfig, recordHistory ? 'file-reload' : 'internal');
+  }
+
+  reset() {
+    this._ensureWritable();
+    const base = clone(DEFAULT_CONFIG);
+    for (const guard of this._guards) {
+      for (const configPath of guard.paths) setNestedSafe(base, configPath, atPath(this._baseConfig, configPath));
+    }
+    const effective = this._fromBase(base);
+    for (const guard of this._guards) {
+      for (const configPath of guard.paths) setNestedSafe(effective, configPath, atPath(this._config, configPath));
+    }
+    const previous = clone(this._config);
+    const result = this._commit(base, effective, {
+      action: 'reset', source: 'reset', force: true,
+      auditChanges: { previous, defaults: effective },
+      eventChanges: { '*': { previous, next: effective } }
+    });
+    return { success: result.success, config: result.config };
+  }
+
+  rollback(steps = 1) {
+    if (!Number.isSafeInteger(steps) || steps < 1 || steps > this._history.length) {
+      return { success: false, error: 'Cannot rollback ' + String(steps) + ' steps. Available: ' + this._history.length };
+    }
+    this._ensureWritable();
+    const index = this._history.length - steps;
+    const target = this._history[index];
+    const base = clone(target.previousBase), effective = clone(target.previousConfig);
+    const changes = { previous: clone(this._config), next: effective };
+    const result = this._commit(base, effective, {
+      action: 'rollback', source: 'api', rollbackIndex: index, force: true,
+      auditChanges: { steps, changes }, eventChanges: changes
+    });
+    return { success: result.success, steps, config: result.config };
+  }
+
+  reload() {
+    if (!this._store) return { success: this._ready, changed: false };
+    if (this._committing) return { success: false, changed: false, code: 'CONFIG_WRITE_LOCKED' };
+    this._committing = true;
+    try {
+      const file = this._store.read(this._ready && !this._loadError ? this._revision : undefined);
+      if (file.revision === null && (this._revision !== null || !this._ready)) {
+        throw new ConfigTransactionError('CONFIG_FILE_MISSING', 'Previously configured file is missing; restore a valid file before saving.');
+      }
+      if (file.revision === this._revision && this._ready && !this._loadError) {
+        this._writeError = null;
+        return { success: true, changed: false };
+      }
+      const base = mergeConfig(DEFAULT_CONFIG, file.config || {});
+      const effective = this._fromBase(base);
+      this._validateCandidate(effective, 'file-reload');
+      const changes = configChanges(this._config, effective);
+      if (isDeepStrictEqual(this._baseConfig, base) && !Object.keys(changes).length) {
+        this._revision = file.revision;
+        this._ready = true;
+        this._loadError = null;
+        this._writeError = null;
+        return { success: true, changed: false };
+      }
+      const timestamp = this._nextTimestamp();
+      const history = [...this._history, this._historyRecord(base, effective, 'file-reload', timestamp)].slice(-this.maxHistory);
+      const audit = this._auditRecord('reload', changes, 'file-reload', effective, timestamp);
+      this._publish({ base, effective, revision: file.revision, history, audit, timestamp, changes, fileReload: true });
+      return { success: true, changed: true };
+    } catch (error) {
+      this._loadError = safeIssue(error);
+      this._warn('Reload', this._loadError);
+      return { success: false, changed: false, code: this._loadError.code };
+    } finally {
+      this._committing = false;
+    }
+  }
+
+  getConfig() { return clone(this._config); }
+
+  getSecret(name) {
+    if (!name || typeof name !== 'string' || !Object.hasOwn(this._config.secrets, name)) return null;
+    const value = this._config.secrets[name];
+    return typeof value === 'string' && value.length > 0 ? value : null;
+  }
+
+  getSchema() { return clone(CONFIG_SCHEMA); }
+
+  getDiff(config1, config2 = this._config) {
+    if (!config1 || !config2) throw new ConfigValidationError('Configuration comparison is unavailable');
+    const diff = {};
+    for (const key of Object.keys(CONFIG_SCHEMA)) {
+      if (!isDeepStrictEqual(config1[key], config2[key])) {
+        diff[key] = { previous: clone(config1[key]), current: clone(config2[key]) };
+      }
+    }
+    return { hasDiff: Object.keys(diff).length > 0, diff, config1: clone(config1), config2: clone(config2) };
+  }
+
+  getHistory() {
+    return this._history.map(({ timestamp, source, previousConfig, newConfig }) =>
+      clone({ timestamp, source, previousConfig, newConfig }));
+  }
+  getAuditLog() { return clone(this._auditLog); }
+  getStatus() {
+    return clone({
+      ready: this._ready, writesBlocked: !this._ready || Boolean(this._loadError) || this._writeError?.code === 'CONFIG_FILE_CONFLICT',
+      fileConfigured: Boolean(this.configFile), watching: Boolean(this._watcher),
+      loadError: this._loadError, writeError: this._writeError,
+      watchError: this._watchError, notificationFailures: this._notificationFailures,
+      lastNotificationError: this._lastNotificationError
+    });
+  }
+
+  applyToGateway(gateway) {
+    const config = this.getConfig();
+    gateway.logLevel = config.logLevel;
+    gateway.rateLimiter = new (require('../http/request-gate').RateLimiter)(config.rateLimit.windowMs, config.rateLimit.maxRequests);
+    gateway.requestTimeout = config.timeout.request;
+    gateway.allowedOrigins = config.cors.allowedOrigins;
+    gateway.corsEnabled = config.cors.enabled;
   }
 }
 
-function createConfigManager(options) {
-  return new ConfigManager(options);
-}
+function createConfigManager(options) { return new ConfigManager(options); }
 
 module.exports = {
-  ConfigManager,
-  ConfigValidationError,
-  createConfigManager,
-  CONFIG_SCHEMA,
-  DEFAULT_CONFIG,
-  LOG_LEVELS
+  ConfigManager, ConfigValidationError, ConfigTransactionError,
+  createConfigManager, CONFIG_SCHEMA, DEFAULT_CONFIG, LOG_LEVELS
 };

@@ -1,6 +1,6 @@
 'use strict';
 const {
-  assert, 
+  assert, fs, os, path,
   cleanupPersistenceFiles, Gateway, RateLimiter, sanitizeLog, 
   buildCapabilities, buildConfirmationPlan, requestContext,
   makeReqRes, restoreEnv, createSuiteHarness
@@ -260,20 +260,37 @@ asyncTest('Gateway applies runtime server auth changes from ConfigManager sectio
 });
 
 test('Gateway applies full config reset events to runtime auth state', () => {
-  const gateway = new Gateway();
-  gateway.configManager.update({
-    server: { token: 'temporary-token', authHeader: 'X-Temporary-Token' },
-    features: { mockBridge: true }
-  }, 'test');
-  assert.strictEqual(gateway.token, 'temporary-token');
-  assert.strictEqual(gateway.authHeader, 'X-Temporary-Token');
-  assert.strictEqual(gateway.mockBridge, true);
+  // This test concerns reset before a native/mock session is active. The
+  // suite-wide recovery file can contain tasks from an earlier case, which
+  // would legitimately forbid changing the bridge mode.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gateway-config-reset-'));
+  const previous = process.env.TRAECN_ACTIVE_QUEUE_PERSISTENCE_PATH;
+  let gateway;
+  try {
+    process.env.TRAECN_ACTIVE_QUEUE_PERSISTENCE_PATH = path.join(root, 'queue.json');
+    gateway = new Gateway();
+    assert.strictEqual(gateway.taskQueue.size, 0);
+    gateway.configManager.update({
+      server: { token: 'temporary-token', authHeader: 'X-Temporary-Token' },
+      features: { mockBridge: true }
+    }, 'test');
+    assert.strictEqual(gateway.token, 'temporary-token');
+    assert.strictEqual(gateway.authHeader, 'X-Temporary-Token');
+    assert.strictEqual(gateway.mockBridge, true);
 
-  gateway.configManager.reset();
+    gateway.configManager.reset();
 
-  assert.strictEqual(gateway.token, '');
-  assert.strictEqual(gateway.authHeader, 'Authorization');
-  assert.strictEqual(gateway.mockBridge, false);
+    assert.strictEqual(gateway.token, '');
+    assert.strictEqual(gateway.authHeader, 'Authorization');
+    assert.strictEqual(gateway.mockBridge, false);
+  } finally {
+    restoreEnv('TRAECN_ACTIVE_QUEUE_PERSISTENCE_PATH', previous);
+    gateway?.taskQueueService.close();
+    gateway?._removeConfigGuard?.();
+    gateway?.configManager.off('configChanged', gateway._configChangedListener);
+    gateway?.configManager.stopWatching();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('Gateway honors documented HOST and PORT fallbacks', () => {

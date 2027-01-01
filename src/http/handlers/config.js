@@ -7,6 +7,8 @@
 const { parseBody } = require('../request-gate');
 const { sanitizeLog } = require('../../shared/utils');
 const { DEFAULT_CONFIG } = require('../../shared/config-manager');
+const { buildDefaultConfig } = require('../../shared/config-schema');
+const { sanitizeDiagnostic } = require('../../shared/log-sanitizer');
 const { RUNTIME_ENV_SCHEMA } = require('../../config/runtime-schema');
 const { parseRequestUrl } = require('./helpers');
 
@@ -19,22 +21,7 @@ const ROUTES = [
 ];
 
 function defaultConfigFromSchema(schema) {
-  return {
-    logLevel: schema.logLevel.default,
-    rateLimit: {
-      windowMs: schema.rateLimit.windowMs.default,
-      maxRequests: schema.rateLimit.maxRequests.default,
-    },
-    timeout: {
-      request: schema.timeout.request.default,
-      response: schema.timeout.response.default,
-    },
-    cors: {
-      allowedOrigins: schema.cors.allowedOrigins.default,
-      enabled: schema.cors.enabled.default,
-    },
-    plugins: schema.plugins.default,
-  };
+  return buildDefaultConfig(schema);
 }
 
 function handleGetConfig(req, res, ctx) {
@@ -43,6 +30,7 @@ function handleGetConfig(req, res, ctx) {
   return ctx._json(req, res, {
     config: sanitizeLog(config),
     auditLog: sanitizeLog(auditLog.slice(-10)),
+    status: ctx.configManager.getStatus?.(),
   });
 }
 
@@ -61,25 +49,30 @@ async function handleUpdateConfig(req, res, ctx) {
     const result = ctx.configManager.update(body);
     return ctx._json(req, res, sanitizeLog(result));
   } catch (err) {
-    if (err.name === 'ConfigValidationError') {
-      return ctx._json(
-        req,
-        res,
-        {
-          success: false,
-          error: err.message,
-          validationErrors: err.errors,
-        },
-        400
-      );
-    }
-    throw err;
+    return configFailure(req, res, ctx, err);
   }
 }
 
 async function handleResetConfig(req, res, ctx) {
-  const result = ctx.configManager.reset();
-  return ctx._json(req, res, sanitizeLog(result));
+  try {
+    const result = ctx.configManager.reset();
+    return ctx._json(req, res, sanitizeLog(result));
+  } catch (err) {
+    return configFailure(req, res, ctx, err);
+  }
+}
+
+function configFailure(req, res, ctx, err) {
+  if (err.name === 'ConfigValidationError') {
+    return ctx._json(req, res, {
+      success: false, error: 'Configuration validation failed', code: err.code,
+      validationErrors: sanitizeDiagnostic(err.errors, { knownSecrets: [ctx.token] })
+    }, 400);
+  }
+  if (err.name === 'ConfigTransactionError') {
+    return ctx._json(req, res, { success: false, error: err.message, code: err.code }, err.statusCode);
+  }
+  throw err;
 }
 
 function handleConfigDiff(req, res, ctx) {
@@ -90,7 +83,10 @@ function handleConfigDiff(req, res, ctx) {
   if (previousTimestamp) {
     const history = ctx.configManager.getHistory();
     const record = history.find((entry) => entry.timestamp === previousTimestamp);
-    previousConfig = record ? record.newConfig : null;
+    if (!record) {
+      return ctx._json(req, res, { error: 'Configuration history entry not found', code: 'CONFIG_HISTORY_NOT_FOUND' }, 404);
+    }
+    previousConfig = record.newConfig;
   } else {
     previousConfig = defaultConfigFromSchema(ctx.configManager.getSchema());
   }

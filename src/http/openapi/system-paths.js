@@ -145,12 +145,19 @@ function buildObservabilityAndConfigPaths() {
         responses: descResponses({
           '200': 'Config update result',
           '400': 'Validation error',
+          '409': 'Configuration revision conflict, active writer, or restart required',
+          '503': 'Configuration unavailable or persistence failed',
         }),
       }),
     },
     '/api/config/reset': {
       post: authedOp('Reset runtime configuration to defaults', 'resetConfig', {
-        responses: descResponses({ '200': 'Config reset result' }),
+        responses: descResponses({
+          '200': 'Config reset result',
+          '400': 'Validation error',
+          '409': 'Configuration revision conflict, active writer, or runtime guard',
+          '503': 'Configuration unavailable or persistence failed',
+        }),
       }),
     },
     '/api/config/diff': {
@@ -159,7 +166,7 @@ function buildObservabilityAndConfigPaths() {
         'getConfigDiff',
         {
           parameters: [queryParam('previous')],
-          responses: descResponses({ '200': 'Config diff and history' }),
+          responses: descResponses({ '200': 'Config diff and history', '404': 'Configuration history entry not found' }),
         }
       ),
     },

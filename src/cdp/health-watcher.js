@@ -210,6 +210,7 @@ class CDPHealthWatcher extends EventEmitter {
     if (!this._recoverFn) {
       const { DomDriver } = require('./dom-driver');
       driver = new DomDriver(result.client);
+      if (Number.isSafeInteger(this.gateway.responseTimeoutMs)) driver.config.timeoutMs = this.gateway.responseTimeoutMs;
     }
     if (result.client !== this._client) {
       try {
