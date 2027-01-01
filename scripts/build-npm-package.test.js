@@ -109,6 +109,11 @@ try {
   // The split waiter/result modules and client declaration must travel
   // with the public API; a local source pass alone would miss a broken tarball.
   for (const file of [
+    'scripts/gateway-service.js',
+    'scripts/lib/service-config.js',
+    'scripts/lib/service-diagnostics.js',
+    'scripts/lib/service-files.js',
+    'scripts/lib/service-tools.js',
     'src/client/task-observation.js',
     'src/client/task-waiter.js',
     'src/client/traecnapi-client.d.ts',

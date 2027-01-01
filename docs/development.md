@@ -123,6 +123,18 @@ For unattended queue verification, keep the gateway under `launchd` so queued ta
 TRAECN_ENABLE_MOCK_BRIDGE=0 TRAECN_REMOTE_DEBUGGING_PORT=9222 TRAECN_QUICKSTART_PROFILE_MODE=existing npm run service:start
 ```
 
+LaunchAgent configuration, transaction and diagnostic regressions can be
+exercised without a desktop or a real launchd domain:
+
+```sh
+node scripts/gateway-service.test.js
+```
+
+The fixture uses isolated HOME directories, synthetic platform commands and
+Python 3's standard-library plist parser as an independent oracle. It does not
+start, stop or query the real TraeCN or launchd service. Live macOS service
+behavior still requires the operator's native verification.
+
 With the current defaults the gateway will also:
 
 - leave Trae CN closed when CDP disappears; opt in to relaunch with `TRAECN_AUTO_START_TRAE=1`

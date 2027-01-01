@@ -60,6 +60,60 @@ and writes logs under `~/Library/Logs/TRAECNclaw/`. Stop it with:
 npm run service:stop
 ```
 
+### LaunchAgent configuration and recovery
+
+The service wrapper is for the logged-in, non-root macOS user. It retains the
+existing service label and paths; it does not change the gateway's task-store
+identity or permissions. Use `npm run service:install` to update only the
+installed plist, `service:start` to load the new configuration, and
+`service:uninstall` to remove the plist **after** launchd confirms the named
+job is absent. Stopping and uninstalling do not delete task history, queue
+state, or log files.
+
+Explicit shell settings outrank their stored LaunchAgent values (canonical
+names win over aliases within the same source), then repository `.env`
+settings and runtime defaults apply. Existing user-installed environment
+variables, including previously configured gateway authentication and ports,
+are retained. An explicit empty setting resets its alias family; automatic
+launch/recovery safety flags reset to zero. Service-pinned settings such as
+the CDP port, response timeout and profile respect `.env` on initial install
+and can be changed on a subsequent start by explicitly supplying the
+replacement environment value. For example, to set a custom gateway port:
+
+```sh
+TRAECN_GATEWAY_PORT=18877 npm run service:start
+```
+
+A non-loopback bind is validated for configured authentication before any
+service replacement. A token provided only via `.env` or the gateway config
+file is not duplicated into the LaunchAgent; explicitly installed credentials
+remain in the owner-only mode-0600 plist. Reinstalling secures the older file
+mode on success, but does not rotate credentials previously stored in a
+readable file.
+
+The wrapper validates and round-trips a private candidate before atomically
+replacing the installed file. It does not forcibly restart a just-bootstrapped
+gateway. If start fails after a confirmed stop, it attempts to restore the
+previous installed plist bytes and service registration. If the job state or
+rollback cannot be confirmed, no further destructive step is attempted; a
+private `.recovery` copy may remain, with its path reported in the failure
+and in `service:status`. Review such a recovery file locally before restoring
+it. The operation lock prevents concurrent service changes; if an interrupted
+command leaves a stale lock, inspect the reported owner PID and recovery files
+and remove the lock only after confirming no service operation is active.
+Customized launchd settings outside the managed template are not silently
+discarded during install/start.
+
+`service:status` distinguishes launchd registration, the running PID, the
+installed configured port and the PID that owns each listener. A port occupied
+by another process is not gateway readiness. `listeningOn8788` is a legacy
+default-port field; use `configuredPort`, `listening`,
+`listenerOwnedByGateway` and `serviceListeningPorts` for a custom port.
+Registration and listening are not an authenticated HTTP readiness check.
+Status never echoes launchctl's raw environment or arbitrary task/log text;
+it returns bounded recognized operational log summaries and the local log
+paths for inspecting details.
+
 The LaunchAgent path is also the recommended production path for async queue work because it now:
 
 - reloads persisted active tasks from `~/Library/Application Support/TRAECNclaw/active-queue.json`
