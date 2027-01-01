@@ -23,7 +23,8 @@
 
 const zlib = require('zlib');
 const requestContext = require('../shared/request-context');
-const { secureCompare, SENSITIVE_LOG_KEYS } = require('../shared/utils');
+const { secureCompare } = require('../shared/utils');
+const { redactUrl, SENSITIVE_LOG_KEYS } = require('../shared/log-sanitizer');
 
 const DEFAULT_JSON_HEADERS = {
   'Content-Type': 'application/json; charset=utf-8',
@@ -64,32 +65,6 @@ function normalizeUrl(rawUrl) {
     const byteVal = Buffer.from(ch, 'latin1')[0];
     return '%' + byteVal.toString(16).toUpperCase().padStart(2, '0');
   });
-}
-
-/**
- * Strip sensitive query params (token, authorization, api_key, secret,
- * password) from a URL before it lands in a log line. Returns the path +
- * redacted query, or the original string if there is no query.
- */
-function redactUrl(rawUrl) {
-  if (typeof rawUrl !== 'string' || !rawUrl.includes('?')) return rawUrl;
-  const qIdx = rawUrl.indexOf('?');
-  const query = rawUrl.slice(qIdx + 1);
-  const redacted = query.split('&').map(part => {
-    const separator = part.indexOf('=');
-    if (separator < 0) return part;
-    const rawKey = part.slice(0, separator);
-    let key;
-    try { key = decodeURIComponent(rawKey.replace(/\+/g, ' ')).toLowerCase(); }
-    catch { return rawKey + '=[REDACTED]'; }
-    const compactKey = key.replace(/[^a-z0-9]/g, '');
-    if (SENSITIVE_LOG_KEYS.some(sensitive =>
-      key.includes(sensitive) || compactKey.includes(sensitive.replace(/[^a-z0-9]/g, '')))) {
-      return rawKey + '=[REDACTED]';
-    }
-    return part;
-  }).join('&');
-  return rawUrl.slice(0, qIdx + 1) + redacted;
 }
 
 /**

@@ -171,7 +171,36 @@ Then verify with live TraeCN:
 
 ## Logging and Operations
 
-Gateway errors are returned as JSON and sensitive log keys are redacted. Check terminal output for startup errors, CDP connection failures, selector failures, queue polling errors, and forced shutdown notices.
+Gateway errors are returned as JSON. Request and security-audit diagnostics
+redact structured credential keys, recognized credential syntax, sensitive
+URL query names (including encoded names and the configured authentication
+header name), and sufficiently long known gateway credentials. This is not a
+general detector of arbitrary private content in a conversation title, reason,
+or unstructured native error. Review logs before sharing them; historical log
+contents are not rewritten. Check terminal output for startup errors, CDP
+connection failures, selector failures, queue polling errors, and forced shutdown notices.
+
+The reusable application logger writes under its configured
+`TRAECN_LOG_DIR` (default: `./logs`) unless `TRAECN_LOG_FILE=0` is set.
+`TRAECN_LOG_CONSOLE=0` disables its console sink; gateway operational
+console output is separate. Application logs retain five date/size segments
+by default (10 MiB per segment). Security actions retain the existing
+`audit-YYYY-MM-DD.jsonl` initial filename under `TRAECN_AUDIT_LOG_DIR`
+(default: `./audit-logs`); subsequent segments have numbered suffixes, never
+overwrite existing audit records, and use `TRAECN_AUDIT_MAX_SIZE_MB` as the
+per-segment rotation threshold. The audit age limit is applied on startup
+and subsequent file writes (zero disables age pruning). A complete record
+is not split across files. Independent processes should use separate log
+directories if they need strict ordering or size limits across writers.
+
+New log directories and owned log files are created with modes 0700 and
+0600, respectively. Unsafe file destinations are refused. Security audit
+writes are synchronous; a write failure is reported without misreporting
+an already-completed native action as failed. The in-process audit query is
+a bounded recent-history view, not a replay of older JSONL files. Audit
+records use the actual network peer address and distinguish a verified
+shared-token call from an anonymous call; arbitrary forwarding or user-ID
+headers do not establish an authenticated actor.
 
 When using `delegate-async`:
 

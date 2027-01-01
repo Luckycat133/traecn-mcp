@@ -10,7 +10,9 @@ const { URL } = require('url');
 const { buildConfirmationPlan } = require('../shared/operation-confirmation');
 const requestContext = require('../shared/request-context');
 const { globalMetrics } = require('../shared/metrics');
-const { redactUrl, secureCompare, resolveRateLimitKey } = require('./request-gate');
+const { secureCompare, resolveRateLimitKey } = require('./request-gate');
+const { safeRequestUrl, requestDiagnosticOptions } = require('../shared/audit-request-context');
+const { escapeLogLine, redactDiagnosticText } = require('../shared/log-sanitizer');
 const { MAX_IDEMPOTENCY_ENTRIES, RESPONSE_TTL_MS, normalizeIdempotencyKey } = require('./response-idempotency');
 const { findBatchByKey, batchStoreBlocked, batchStoreError } = require('./batch-state');
 
@@ -281,7 +283,7 @@ function finishRequestLog(req, statusCode) {
     const stream = statusCode >= 500 ? process.stderr : process.stdout;
     try {
       stream.write(
-        `[Gateway] ${req.method} ${redactUrl(req.url)} -> ${statusCode} [requestId=${requestId}] [duration=${duration}ms]\n`
+        `[Gateway] ${escapeLogLine(req.method)} ${escapeLogLine(safeRequestUrl(req))} -> ${statusCode} [requestId=${escapeLogLine(redactDiagnosticText(requestId, requestDiagnosticOptions(req)))}] [duration=${duration}ms]\n`
       );
     } catch {
       /* ignore */

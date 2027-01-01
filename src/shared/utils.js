@@ -112,35 +112,8 @@ function secureCompare(left, right) {
 
 
 
-// Substring-based redaction keys used by both sanitizeLog (general purpose)
-// and audit-logger. Listed longest-first so prefixes ('authorization' before
-// 'auth' before 'token') don't accidentally over-match.
-const SENSITIVE_LOG_KEYS = Object.freeze([
-  'authorization',
-  'set-cookie',
-  'apikey',
-  'api_key',
-  'cookie',
-  'credential',
-  'password',
-  'secret',
-  'token'
-]);
-
-function sanitizeLog(obj) {
-  if (!obj || typeof obj !== 'object') return obj;
-  const sanitized = Array.isArray(obj) ? [] : {};
-  for (const [key, value] of Object.entries(obj)) {
-    if (SENSITIVE_LOG_KEYS.some(k => key.toLowerCase().includes(k))) {
-      sanitized[key] = '[REDACTED]';
-    } else if (typeof value === 'object' && value !== null) {
-      sanitized[key] = sanitizeLog(value);
-    } else {
-      sanitized[key] = value;
-    }
-  }
-  return sanitized;
-}
+// Public compatibility exports; log projections share one implementation.
+const { sanitizeLog, SENSITIVE_LOG_KEYS } = require('./log-sanitizer');
 
 function withoutTaskTrace(result) {
   if (!result || typeof result !== 'object'

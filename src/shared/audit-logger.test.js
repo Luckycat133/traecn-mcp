@@ -36,14 +36,14 @@ test('AuditLogger logs entry with required fields', () => {
   assert.strictEqual(entry.status, 'success');
 });
 
-test('AuditLogger extracts IP from x-forwarded-for header', () => {
+test('AuditLogger uses peer IP rather than the unverified x-forwarded-for claim', () => {
   const logger = new AuditLogger({ enabled: true });
   const entry = logger.log({
     action: 'test.action',
     req: mockReq
   });
 
-  assert.strictEqual(entry.ip, '192.168.1.100');
+  assert.strictEqual(entry.ip, '127.0.0.1');
 });
 
 test('AuditLogger extracts IP from socket when no forwarded header', () => {
@@ -71,7 +71,7 @@ test('AuditLogger extracts user from API key', () => {
   assert.deepStrictEqual(entry.user, { type: 'api_key', id: 'key_123' });
 });
 
-test('AuditLogger extracts user from x-user-id header', () => {
+test('AuditLogger does not treat the unverified x-user-id header as an authenticated user', () => {
   const logger = new AuditLogger({ enabled: true });
   const req = {
     headers: { 'x-user-id': 'user_456' },
@@ -82,7 +82,9 @@ test('AuditLogger extracts user from x-user-id header', () => {
     req
   });
 
-  assert.deepStrictEqual(entry.user, { type: 'user', id: 'user_456' });
+  assert.deepStrictEqual(entry.user, { type: 'anonymous', id: null });
+  const verified = logger.log({ action: 'test.action', req, user: { type: 'user', id: 'verified_user' } });
+  assert.deepStrictEqual(verified.user, { type: 'user', id: 'verified_user' });
 });
 
 test('AuditLogger defaults to anonymous user', () => {

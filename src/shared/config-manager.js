@@ -4,7 +4,7 @@ const EventEmitter = require('events');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { sanitizeLog } = require('./utils');
+const { sanitizeDiagnostic } = require('./log-sanitizer');
 const { FORBIDDEN_KEYS, sanitizeUntrustedObject } = require('./safe-object');
 const {
   LOG_LEVELS,
@@ -163,7 +163,9 @@ class ConfigManager extends EventEmitter {
   }
 
   _logAudit(action, changes, source = 'api') {
-    const sanitizedChanges = sanitizeLog(changes);
+    const sanitizedChanges = sanitizeDiagnostic(changes, {
+      knownSecrets: [this._config.server?.token, this.encryptionPassphrase]
+    });
     const entry = {
       id: ++this._auditId,
       timestamp: new Date().toISOString(),
@@ -325,7 +327,7 @@ class ConfigManager extends EventEmitter {
   }
 
   getAuditLog() {
-    return this._auditLog.slice();
+    return this._deepClone(this._auditLog);
   }
 
   applyToGateway(gateway) {

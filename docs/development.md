@@ -66,6 +66,12 @@ Use mock mode for gateway work that should not require TraeCN:
 TRAECN_ENABLE_MOCK_BRIDGE=1 npm run start:gateway
 ```
 
+For logging/audit boundary changes, run `node src/shared/logging-boundaries.test.js`
+with isolated state and only a loopback mock gateway. The suite checks actual
+JSONL bytes, retention and restart, private file modes and unsafe links,
+credential projection, request attribution, and native-action success versus
+diagnostic-write failure. It is also part of `npm run test:unit`.
+
 Run the doctor before debugging local setup issues:
 
 ```sh

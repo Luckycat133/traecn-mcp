@@ -2,6 +2,7 @@
 
 const { globalLogger } = require('./logger');
 const requestContext = require('./request-context');
+const { ownData, sanitizeDiagnostic } = require('./log-sanitizer');
 
 /**
  * Returns a logger-like object that automatically merges the active request
@@ -39,16 +40,19 @@ function withContext() {
 function mergeCtx(options) {
   const ctx = requestContext.getContext();
   if (!ctx) return options;
+  const metadata = sanitizeDiagnostic(ownData(options, 'metadata'));
   return {
-    ...options,
-    requestId: options.requestId || ctx.requestId,
-    sessionId: options.sessionId || ctx.sessionId,
+    error: ownData(options, 'error'),
+    duration: ownData(options, 'duration'),
+    requestId: ctx.requestId || ownData(options, 'requestId'),
+    sessionId: ctx.sessionId || ownData(options, 'sessionId'),
     // Surface key actor info as metadata keys (kept conservative — log readers
     // already know how to flatten these without PII risk).
     metadata: {
+      ...(metadata && typeof metadata === 'object' && !Array.isArray(metadata) ? metadata
+        : metadata !== undefined ? { detail: metadata } : {}),
       ...(ctx.authKeyId ? { authKeyId: ctx.authKeyId } : {}),
       ...(ctx.userId ? { userId: ctx.userId } : {}),
-      ...(options.metadata || {}),
     },
   };
 }

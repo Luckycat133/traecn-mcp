@@ -1,178 +1,76 @@
 'use strict';
 
-const fs = require('fs');
-const path = require('path');
-const { getEnvWithFallback, SENSITIVE_LOG_KEYS } = require('./utils');
+const path = require('node:path');
+const { types } = require('node:util');
+const { getEnvWithFallback, sanitizeLog } = require('./utils');
+const { sanitizeDiagnostic, escapeLogLine, stringifyDiagnostic, ownData } = require('./log-sanitizer');
+const { LogFileSink, positiveInteger } = require('./log-file-sink');
 
 const LOG_LEVELS = { debug: 0, info: 1, warn: 2, error: 3 };
 
-/**
- * Recursively strip sensitive values (tokens, passwords, etc.) from an object
- * for safe logging. Replaces matching values with `[REDACTED]`.
- *
- * Handles circular references without throwing by tracking seen objects.
- *
- * @param {*} obj - Value to sanitize (usually a metadata object).
- * @param {WeakSet} [seen] - Internal recursion guard for circular refs.
- * @returns {*} Sanitized copy with sensitive values redacted.
- */
-function sanitizeLog(obj, seen) {
-  if (!obj || typeof obj !== 'object') return obj;
-  if (!seen) seen = new WeakSet();
-  if (seen.has(obj)) return '[Circular]';
-  seen.add(obj);
-  const sanitized = Array.isArray(obj) ? [] : {};
-  for (const [key, value] of Object.entries(obj)) {
-    if (SENSITIVE_LOG_KEYS.some(k => key.toLowerCase().includes(k))) {
-      sanitized[key] = '[REDACTED]';
-    } else if (typeof value === 'object' && value !== null) {
-      sanitized[key] = sanitizeLog(value, seen);
-    } else {
-      sanitized[key] = value;
-    }
-  }
-  return sanitized;
-}
-
-/**
- * Format a text log.
- */
 function formatText(logEntry) {
-  const { timestamp, level, message, requestId, sessionId, duration, metadata } = logEntry;
-  let text = `${timestamp} [${level.toUpperCase()}] ${message}`;
-  if (requestId) text += ` [requestId=${requestId}]`;
-  if (sessionId) text += ` [sessionId=${sessionId}]`;
-  if (duration !== undefined) text += ` [duration=${duration}ms]`;
-  if (metadata && Object.keys(metadata).length > 0) {
-    text += ` ${JSON.stringify(metadata)}`;
-  }
+  const { timestamp, level, message, requestId, sessionId, duration, metadata, error } = logEntry;
+  let text = escapeLogLine(timestamp) + ' [' + escapeLogLine(level.toUpperCase()) + '] ' + escapeLogLine(message);
+  if (requestId) text += ' [requestId=' + escapeLogLine(requestId) + ']';
+  if (sessionId) text += ' [sessionId=' + escapeLogLine(sessionId) + ']';
+  if (duration !== undefined) text += ' [duration=' + escapeLogLine(duration) + 'ms]';
+  if (metadata && Object.keys(metadata).length > 0) text += ' ' + stringifyDiagnostic(metadata);
+  if (error) text += ' [error=' + stringifyDiagnostic(error) + ']';
   return text;
 }
 
-/**
- * Format a JSON log.
- */
 function formatJson(logEntry) {
-  return JSON.stringify(logEntry);
+  return stringifyDiagnostic(logEntry);
 }
 
-/**
- * Rotating file writer.
- */
-class RotatingFileWriter {
-  constructor(options = {}) {
-    this.logDir = options.logDir || path.join(process.cwd(), 'logs');
-    this.maxSize = options.maxSize || 10 * 1024 * 1024;
-    this.maxFiles = options.maxFiles || 5;
-    this.currentFile = null;
-    this.currentSize = 0;
-    this.currentDate = null;
-    this._init();
-  }
-
-  _init() {
-    try {
-      if (!fs.existsSync(this.logDir)) {
-        fs.mkdirSync(this.logDir, { recursive: true });
-      }
-    } catch (e) {
-      console.error('[Logger] Failed to create log directory:', e.message);
-    }
-    this._rotateByDate();
-  }
-
-  _getDateStr() {
-    const now = new Date();
-    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-  }
-
-  _getFileName(dateStr) {
-    return path.join(this.logDir, `app-${dateStr}.log`);
-  }
-
-  _rotateByDate() {
-    const dateStr = this._getDateStr();
-    if (dateStr === this.currentDate && this.currentFile) return;
-    if (this.currentFile) {
-      try { this.currentFile.end(); } catch { /* ignore */ }
-    }
-    this.currentDate = dateStr;
-    this.currentFile = null;
-    this.currentSize = 0;
-  }
-
-  _ensureFile() {
-    this._rotateByDate();
-    if (!this.currentFile) {
-      const fileName = this._getFileName(this.currentDate);
-      this.currentFile = fs.createWriteStream(fileName, { flags: 'a' });
-      try {
-        this.currentSize = fs.existsSync(fileName) ? fs.statSync(fileName).size : 0;
-      } catch {
-        this.currentSize = 0;
-      }
-    }
-  }
-
-  write(text) {
-    this._ensureFile();
-    try {
-      this.currentFile.write(text + '\n');
-      this.currentSize += Buffer.byteLength(text, 'utf8') + 1;
-    } catch (e) {
-      console.error('[Logger] Write error:', e.message);
-    }
-  }
-
-  close() {
-    if (this.currentFile) {
-      try { this.currentFile.end(); } catch { /* ignore */ }
-      this.currentFile = null;
-    }
-  }
+function asMessage(value) {
+  if (value === null || typeof value !== 'object') return typeof value === 'function' ? '[Function omitted]' : String(value);
+  return stringifyDiagnostic(sanitizeDiagnostic(value));
 }
 
-/**
- * Logger.
- */
 class Logger {
   constructor(options = {}) {
-    const logLevelEnv = getEnvWithFallback('TRAECN_LOG_LEVEL', 'TRAE_LOG_LEVEL', 'info');
-    const logFormatEnv = getEnvWithFallback('TRAECN_LOG_FORMAT', 'TRAE_LOG_FORMAT', 'json');
-
-    this.level = LOG_LEVELS[logLevelEnv.toLowerCase()] ?? LOG_LEVELS.info;
-    this.format = ['json', 'text'].includes(logFormatEnv.toLowerCase()) ? logFormatEnv.toLowerCase() : 'json';
-    this.enableConsole = options.enableConsole !== false;
-    this.enableFile = options.enableFile !== false;
+    const logLevelEnv = String(getEnvWithFallback('TRAECN_LOG_LEVEL', 'TRAE_LOG_LEVEL', 'info')).toLowerCase();
+    const logFormatEnv = String(getEnvWithFallback('TRAECN_LOG_FORMAT', 'TRAE_LOG_FORMAT', 'json')).toLowerCase();
+    this.level = Object.hasOwn(LOG_LEVELS, logLevelEnv) ? LOG_LEVELS[logLevelEnv] : LOG_LEVELS.info;
+    this.format = ['json', 'text'].includes(logFormatEnv) ? logFormatEnv : 'json';
+    this.enableConsole = options.enableConsole !== undefined ? options.enableConsole !== false
+      : getEnvWithFallback('TRAECN_LOG_CONSOLE', 'TRAE_LOG_CONSOLE', '1') !== '0';
+    this.enableFile = options.enableFile !== undefined ? options.enableFile !== false
+      : getEnvWithFallback('TRAECN_LOG_FILE', 'TRAE_LOG_FILE', '1') !== '0';
     this.logDir = options.logDir || getEnvWithFallback('TRAECN_LOG_DIR', 'TRAE_LOG_DIR', path.join(process.cwd(), 'logs'));
+    this.now = typeof options.now === 'function' ? options.now : Date.now;
     this.requestContext = new Map();
-    this.writer = null;
-
-    if (this.enableFile) {
-      this.writer = new RotatingFileWriter({
-        logDir: this.logDir,
-        maxSize: options.maxSize || 10 * 1024 * 1024,
-        maxFiles: options.maxFiles || 5
-      });
-    }
+    this.maxContexts = positiveInteger(options.maxContexts, 10000);
+    this._lastContextSweep = null;
+    this.writer = this.enableFile ? new LogFileSink({
+      logDir: this.logDir, prefix: 'app', extension: 'log', now: this.now,
+      maxFileBytes: positiveInteger(options.maxSize, 10 * 1024 * 1024),
+      maxFiles: positiveInteger(options.maxFiles, 5)
+    }) : null;
   }
 
   _createLogEntry(level, message, options = {}) {
-    const entry = { timestamp: new Date().toISOString(), level, message: String(message) };
-    if (options.requestId) entry.requestId = options.requestId;
-    if (options.sessionId) entry.sessionId = options.sessionId;
-    if (options.duration !== undefined) entry.duration = options.duration;
-    if (options.metadata && Object.keys(options.metadata).length > 0) {
-      entry.metadata = sanitizeLog(options.metadata);
+    const entry = {
+      timestamp: new Date(this.now()).toISOString(),
+      level,
+      message: asMessage(message)
+    };
+    for (const key of ['requestId', 'sessionId', 'duration']) {
+      const value = ownData(options, key);
+      if (key === 'duration' ? value !== undefined : value) entry[key] = value;
     }
-    if (options.error instanceof Error) {
-      entry.error = {
-        name: options.error.name,
-        message: options.error.message,
-        stack: options.error.stack
-      };
-    }
-    return entry;
+    const error = ownData(options, 'error');
+    if (types.isNativeError(error)) entry.error = error;
+    const metadata = ownData(options, 'metadata');
+    if (metadata !== undefined) entry.metadata = metadata;
+    const safe = sanitizeDiagnostic(entry, { preserveEnvelope: true, knownSecrets: [
+      getEnvWithFallback('TRAECN_GATEWAY_TOKEN', 'TRAE_GATEWAY_TOKEN', ''),
+      getEnvWithFallback('TRAECN_CONFIG_ENCRYPTION_KEY', 'TRAE_CONFIG_ENCRYPTION_KEY', ''),
+      getEnvWithFallback('TRAECN_SIGNATURE_SECRET', 'TRAE_SIGNATURE_SECRET', '')
+    ] });
+    if (!safe.metadata || typeof safe.metadata !== 'object' || Object.keys(safe.metadata).length === 0) delete safe.metadata;
+    return safe;
   }
 
   _shouldLog(level) {
@@ -183,63 +81,63 @@ class Logger {
     const text = this.format === 'json' ? formatJson(entry) : formatText(entry);
     if (this.enableConsole) {
       const stream = entry.level === 'error' ? process.stderr : process.stdout;
-      stream.write(text + '\n');
+      // Do not accumulate a diagnostic-only console backlog. The private
+      // file sink still receives the record independently of console state.
+      try { if (!stream.destroyed && !stream.writableNeedDrain) stream.write(text + '\n'); }
+      catch { /* diagnostic output may be closed */ }
     }
-    if (this.enableFile && this.writer) {
-      this.writer.write(text);
-    }
+    if (this.writer) this.writer.write(text);
   }
 
   debug(message, options = {}) {
-    if (!this._shouldLog('debug')) return;
-    this._write(this._createLogEntry('debug', message, options));
+    if (this._shouldLog('debug')) this._write(this._createLogEntry('debug', message, options));
   }
 
   info(message, options = {}) {
-    if (!this._shouldLog('info')) return;
-    this._write(this._createLogEntry('info', message, options));
+    if (this._shouldLog('info')) this._write(this._createLogEntry('info', message, options));
   }
 
   warn(message, options = {}) {
-    if (!this._shouldLog('warn')) return;
-    this._write(this._createLogEntry('warn', message, options));
+    if (this._shouldLog('warn')) this._write(this._createLogEntry('warn', message, options));
   }
 
   error(message, options = {}) {
-    if (!this._shouldLog('error')) return;
-    this._write(this._createLogEntry('error', message, options));
+    if (this._shouldLog('error')) this._write(this._createLogEntry('error', message, options));
   }
 
-  setRequestContext(requestId, context = {}) {
-    this.requestContext.set(requestId, { ...context, timestamp: Date.now() });
-  }
-
-  getRequestContext(requestId) {
-    return this.requestContext.get(requestId);
-  }
-
-  /**
-   * Remove a request context entry. Periodically sweeps stale entries
-   * (>5min old) but does NOT scan on every call — that would be O(n) per
-   * request. The sweep runs at most once per minute.
-   */
-  clearRequestContext(requestId) {
-    this.requestContext.delete(requestId);
-    const now = Date.now();
-    if (this._lastContextSweep && now - this._lastContextSweep < 60000) return;
+  _sweepRequestContexts(now) {
+    if (this._lastContextSweep !== null && now - this._lastContextSweep < 60000) return;
     this._lastContextSweep = now;
     for (const [id, ctx] of this.requestContext) {
-      if (now - ctx.timestamp > 300000) {
-        this.requestContext.delete(id);
-      }
+      if (now - ctx.timestamp > 300000) this.requestContext.delete(id);
     }
   }
 
-  /**
-   * Create a per-request logger that automatically tags every log entry
-   * with `requestId` and `sessionId`. All four level methods accept
-   * `(message, metadata)` for consistency.
-   */
+  setRequestContext(requestId, context = {}) {
+    const now = new Date(this.now()).getTime();
+    this._sweepRequestContexts(now);
+    this.requestContext.delete(requestId);
+    if (this.requestContext.size >= this.maxContexts) {
+      this.requestContext.delete(this.requestContext.keys().next().value);
+    }
+    this.requestContext.set(requestId, { ...sanitizeDiagnostic(context), timestamp: now });
+  }
+
+  getRequestContext(requestId) {
+    const now = new Date(this.now()).getTime();
+    const ctx = this.requestContext.get(requestId);
+    if (ctx && now - ctx.timestamp > 300000) {
+      this.requestContext.delete(requestId);
+      return undefined;
+    }
+    return ctx === undefined ? undefined : structuredClone(ctx);
+  }
+
+  clearRequestContext(requestId) {
+    this.requestContext.delete(requestId);
+    this._sweepRequestContexts(new Date(this.now()).getTime());
+  }
+
   createRequestLogger(requestId, sessionId) {
     return {
       debug: (message, metadata) => this.debug(message, { requestId, sessionId, metadata }),
@@ -250,10 +148,9 @@ class Logger {
   }
 
   close() {
-    if (this.writer) {
-      this.writer.close();
-      this.writer = null;
-    }
+    // No deferred file writes or retained file descriptors after this return.
+    this.writer = null;
+    this.requestContext.clear();
   }
 
   static levels = LOG_LEVELS;
@@ -261,11 +158,4 @@ class Logger {
 
 const globalLogger = new Logger();
 
-module.exports = {
-  Logger,
-  globalLogger,
-  sanitizeLog,
-  formatJson,
-  formatText,
-  LOG_LEVELS
-};
+module.exports = { Logger, globalLogger, sanitizeLog, formatJson, formatText, LOG_LEVELS };

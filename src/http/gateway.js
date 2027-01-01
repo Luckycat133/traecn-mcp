@@ -24,6 +24,8 @@ const requestContext = require('../shared/request-context');
 const { WebSocketHandler } = require('./websocket-handler');
 const { CDPHealthWatcher } = require('../cdp/health-watcher');
 const { AuditLogger } = require('../shared/audit-logger');
+const { beginAuditRequest, markAuditAuthenticated, finishAuditRequest, requestDiagnosticOptions } = require('../shared/audit-request-context');
+const { sanitizeDiagnostic } = require('../shared/log-sanitizer');
 const { detectTraeEnvironment, selectTraeAdapter } = require('../trae-adapters');
 const { normalizeUrl, parseBody, discardUnreadBody, jsonResponse, htmlResponse, RateLimiter } = require('./request-gate');
 const { TaskQueueService } = require('./task-queue-service');
@@ -381,15 +383,20 @@ class Gateway {
   async handleRequest(req, res) {
     const requestId = httpGuards.resolveRequestId(req);
     req._requestId = requestId;
-    req._requestStart = Date.now();
-    req._metricsRoute = '/unmatched';
+    beginAuditRequest(req, { requestId, authHeader: this.authHeader, token: this.token });
     try {
-      res.setHeader('X-Request-ID', requestId);
-    } catch {
-      /* res may already be destroyed; ignore */
+      req._requestStart = Date.now();
+      req._metricsRoute = '/unmatched';
+      try {
+        res.setHeader('X-Request-ID', requestId);
+      } catch {
+        /* res may already be destroyed; ignore */
+      }
+      httpGuards.instrumentResponseForMetrics(req, res);
+      return await requestContext.run({ requestId }, () => this._handleRequestImpl(req, res));
+    } finally {
+      finishAuditRequest(req);
     }
-    httpGuards.instrumentResponseForMetrics(req, res);
-    return requestContext.run({ requestId }, () => this._handleRequestImpl(req, res));
   }
 
   async _handleRequestImpl(req, res) {
@@ -439,9 +446,12 @@ class Gateway {
     const { route, params } = match;
     req._metricsRoute = route.path;
 
-    if (route.requiresAuth && !this._authenticate(req)) {
-      httpGuards.finishRequestLog(req, 401);
-      return this._json(req, res, { error: 'Unauthorized' }, 401);
+    if (route.requiresAuth) {
+      if (!this._authenticate(req)) {
+        httpGuards.finishRequestLog(req, 401);
+        return this._json(req, res, { error: 'Unauthorized' }, 401);
+      }
+      markAuditAuthenticated(req);
     }
 
     if (route.requiresRateLimit && !this._checkRateLimit(req)) {
@@ -506,7 +516,7 @@ class Gateway {
     } catch (err) {
       console.error(
         '[Gateway] Error:',
-        sanitizeLog({ message: err.message, code: err.code, name: err.name })
+        sanitizeDiagnostic({ message: err.message, code: err.code, name: err.name }, { ...requestDiagnosticOptions(req), preserveEnvelope: true })
       );
       const statusCode = errorToHttpStatus(err);
       httpGuards.finishRequestLog(req, statusCode);
