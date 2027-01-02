@@ -6,7 +6,8 @@ const { verifyLegacySession } = require('./legacy-session-scope');
 const { ensureRequestActive, uiError } = require('./ui-turn-ownership');
 const { isInactiveBackgroundTask, hasStableSubmissionBinding } = require('./task-lifecycle-guards');
 const { errorToBody, errorToHttpStatus, safeErrorMessage } = require('./error-mapping');
-const { pendingAdoptionConflict,submissionConflict }=require('./adoption-context');
+const { nativeQueueBinding }=require('./adoption-context');
+const {requiresNativeSubmission,requiresSubmittedTurn,bindNativeSubmission,verifyTaskNativeTurn,pendingNativeTaskConflict,nativeTaskConflictResponse}=require('./submission-binding');
 
 const DEFAULT_SUBMITTED_QUEUE = Object.freeze({queued:true,running:false,canSubmit:false});
 const SUBMITTED_MESSAGE = 'submitted to Solo chat';
@@ -85,7 +86,7 @@ async function prepareSoloConversation(ctx,owner,body,requested,scope,req,res) {
   // Reverify the explicitly bound workspace on the actual prepared surface.
   if(scope.projectPath)await ctx._assertProjectWorkspace(scope.projectPath,{driver:owner.view,check:owner.check});
   checkRequest();
-  return {target,expectedSessionId};
+  return {target,expectedSessionId,expectDraft:!requested && body.newChat!==false};
 }
 
 /** Immediate compatibility submit, but the same Gateway task store owns both
@@ -93,8 +94,8 @@ async function prepareSoloConversation(ctx,owner,body,requested,scope,req,res) {
  * never outlive the UI turn; only a confirmed conversation is handed to polling.
  */
 async function submitSoloConversation(ctx,owner,req,res,body,scope,requested) {
-  const adopted=pendingAdoptionConflict(ctx,{target:requested,newConversation:body.newChat!==false});
-  if(adopted)return result(submissionConflict(adopted),409);
+  const nativeConflict=pendingNativeTaskConflict(ctx,{target:requested,newConversation:body.newChat!==false});
+  if(nativeConflict)return result(nativeTaskConflictResponse(nativeConflict),409);
   const prepared=await prepareSoloConversation(ctx,owner,body,requested,scope,req,res);
   if(prepared.outcome)return prepared.outcome;
   owner.check();ensureRequestActive(req,res);verifyLegacySession(ctx,scope);
@@ -104,7 +105,7 @@ async function submitSoloConversation(ctx,owner,req,res,body,scope,requested) {
       soloChat:prepared.target,desiredMode:'solo',newConversation:!prepared.target && body.newChat!==false,
       includeProcessText:body.includeProcessText===true},
     {queued:true,running:false,queueMessage:'Solo native submission awaiting acknowledgement'},
-    {legacySoloSubmission:true,legacySessionSubmission:Boolean(scope.sessionId)});
+    {legacySoloSubmission:true,legacySessionSubmission:Boolean(scope.sessionId),nativeSubmissionRequired:requiresNativeSubmission(ctx)});
   } catch(error) {
     if(error?.details?.acceptancePersistencePending && !ctx._shutdownInProgress)ctx._ensureBackgroundPolling();
     throw error;
@@ -118,15 +119,16 @@ async function submitSoloConversation(ctx,owner,req,res,body,scope,requested) {
     if(!acquired)throw storeError(ctx,task,'The original task could not acquire its native submission owner.');
     check();
     ctx.wsHandler?.notifyTaskStatusChange(task.taskId,task);
-    await owner.call('sendMessage',task.task,{check,expectedSessionId:prepared.expectedSessionId});
+    const receipt=await owner.call('sendMessage',task.task,{check,expectedSessionId:prepared.expectedSessionId,expectDraft:prepared.expectDraft});
     // Persist acknowledgement before optional native capture or queue reads.
     // A late send after durable cancellation does not revive the task.
     if(ctx._shutdownInProgress)throw ctx._shutdownError();
     if(activeTaskError(ctx,task))throw activeTaskError(ctx,task);
+    const nativeTurn=requiresSubmittedTurn(task)?bindNativeSubmission(task,receipt,task.task,prepared.expectedSessionId):null;
     task.submittedToTrae=true;
     task.submittedAt=Date.now();
     confirmCheckpoint(ctx,task,'Solo native acknowledgement could not be durably confirmed.');
-    const binding=await ctx._captureTaskSoloChat(task,{driver:owner.view,check,
+    const binding=nativeTurn?task.soloChat:await ctx._captureTaskSoloChat(task,{driver:owner.view,check,
       expectedSessionId:prepared.expectedSessionId});
     check();
     if(!ctx.mockBridge && (!binding || (ctx.traeTarget?.workspaceKind==='agent' && !hasStableSubmissionBinding(task)))) {
@@ -141,7 +143,8 @@ async function submitSoloConversation(ctx,owner,req,res,body,scope,requested) {
     // must not turn a confirmed native task into an untracked submission.
     let queueStatus=DEFAULT_SUBMITTED_QUEUE;
     try {
-      if(typeof owner.view.checkQueueStatus==='function')queueStatus=await owner.call('checkQueueStatus') || DEFAULT_SUBMITTED_QUEUE;
+      if(typeof owner.view.checkQueueStatus==='function')queueStatus=await owner.call('checkQueueStatus',...(nativeTurn?[undefined,nativeQueueBinding(nativeTurn)]:[])) || DEFAULT_SUBMITTED_QUEUE;
+      if(nativeTurn)await verifyTaskNativeTurn(ctx,task,owner);
       check();
     } catch(error) {
       // A confirmed binding survives retirement during optional queue

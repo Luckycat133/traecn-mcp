@@ -4,7 +4,7 @@ const crypto = require('node:crypto');
 const { HttpError } = require('./request-gate');
 const { batchExecutionBlocked } = require('./batch-state');
 const { captureUiOwner } = require('./ui-turn-ownership');
-const { isAdoptedTask,verifyAdoptionBinding }=require('./adoption-context');
+const { hasOwnedNativeContext,verifyTaskNativeTurn,nativeSubmissionRecoveryRequired }=require('./submission-binding');
 
 const reviewClaims = new WeakSet();
 const ATTENTION_FLAGS = ['statePersistencePending', 'cancelPersistencePending',
@@ -70,7 +70,7 @@ function visibleInteractionMatches(task, dialog, { legacy = false } = {}) {
 }
 
 function blockedTask(task) {
-  return !task || task.cancelRequested === true || ATTENTION_FLAGS.some(flag => Boolean(task[flag]));
+  return !task || task.cancelRequested === true || nativeSubmissionRecoveryRequired(task) || ATTENTION_FLAGS.some(flag => Boolean(task[flag]));
 }
 
 function interactionContentFingerprint(status, result = {}) {
@@ -88,7 +88,8 @@ function fingerprint(task) {
   return JSON.stringify({
     id: exactText(task?.interactionRequestId),
     content: interactionContentFingerprint(task?.status, task?.result),
-    native: exactText(task?.soloChat?.sessionId)
+    native: exactText(task?.soloChat?.sessionId),
+    ...(task?.nativeSubmission?.promptDigest ? { nativePromptDigest: task.nativeSubmission.promptDigest } : {})
   });
 }
 function requestFingerprint(body) {
@@ -404,9 +405,9 @@ async function reconcilePendingInteraction(ctx, taskId, task, ensureConnected) {
     const nativeOwner=captureUiOwner(ctx);
     try {
       if(typeof nativeOwner.view.checkForApprovalDialog!=='function')return false;
-      const adoptedTurn=isAdoptedTask(task)?await verifyAdoptionBinding(ctx,task,nativeOwner):null;
-      const {dialog,context}=await observeInteraction(ctx,{driver:nativeOwner.view,check:nativeOwner.check,expectedPrompt:adoptedTurn?.promptText});
-      if(adoptedTurn)await verifyAdoptionBinding(ctx,task,nativeOwner);
+      const boundTurn=hasOwnedNativeContext(task)?await verifyTaskNativeTurn(ctx,task,nativeOwner):null;
+      const {dialog,context}=await observeInteraction(ctx,{driver:nativeOwner.view,check:nativeOwner.check,expectedPrompt:boundTurn?.promptText});
+      if(boundTurn)await verifyTaskNativeTurn(ctx,task,nativeOwner);
       nativeOwner.check();
       if (!currentTask(ctx,owner,marker) || context.activeSessionId!==nativeId ||
           !confirmedDialogObservation(dialog) || dialog.needsApproval!==false) return false;

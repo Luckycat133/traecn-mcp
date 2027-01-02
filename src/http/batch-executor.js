@@ -8,6 +8,7 @@
 
 const { safeErrorMessage } = require('./error-mapping');
 const { isAdoptedTask }=require('./adoption-context');
+const { requiresExactNativeResult }=require('./submission-binding');
 const { resultBelongsToSubmittedTask }=require('./solo-ownership');
 const { NATIVE_TURN_OWNERSHIP }=require('../cdp/dom-handlers/response-collection');
 const { TERMINAL_ITEM_STATUSES, FLAGS, projectCounts, pruneBatches, batchExecutionBlocked, batchStoreBlocked, persistBatchState, batchStoreError } = require('./batch-state');
@@ -418,7 +419,11 @@ class BatchExecutor {
     if (!result || result.needsApproval || result.interrupted) return null;
     if(task?.reviewGateDecisionPending || result.interactionObservationPending || (result.reviewGatePending && result.stable!==true))return 'collect';
     const text = typeof result.text === 'string' ? result.text.trim() : '';
-    if (result.modelError || this._isFailedResultText(text)) return 'resubmit';
+    // A standalone native result has a turn receipt, not a verified
+    // provider-side failure/retry receipt. A textual model failure cannot
+    // authorize another prompt into that conversation. Existing Workbench
+    // retry policy and explicit completion-check feedback remain unchanged.
+    if (result.modelError || this._isFailedResultText(text)) return requiresExactNativeResult(task)?null:'resubmit';
     if (this._isEchoedTaskResult(result, task)) return 'collect';
     const needsWorkflowCheckpoint =
       task?.reviewRequired === true ||
@@ -439,7 +444,7 @@ class BatchExecutor {
   }
 
   _isReviewableTaskResult(result, task = null) {
-    if(isAdoptedTask(task) && task.adoption?.scope==='native-turn' &&
+    if(requiresExactNativeResult(task) &&
         (result?.stable!==true || !resultBelongsToSubmittedTask(result,task)))return false;
     if (!result || result.interactionObservationPending || result.streaming || result.truncated || result.modelError || result.interrupted) {
       return false;
@@ -454,7 +459,7 @@ class BatchExecutor {
   }
 
   _isSuccessfulTaskResult(result, task = null) {
-    if(isAdoptedTask(task) && task.adoption?.scope==='native-turn' &&
+    if(requiresExactNativeResult(task) &&
         (result?.stable!==true || !resultBelongsToSubmittedTask(result,task)))return false;
     if (
       !result ||
@@ -494,7 +499,7 @@ class BatchExecutor {
   _isEchoedTaskResult(result, task = null) {
     const text = typeof result?.text === 'string' ? result.text : '';
     // An adoption label is not the sent prompt and cannot identify its echo.
-    const taskText = isAdoptedTask(task) ? (result?.[NATIVE_TURN_OWNERSHIP]?.taskText || '')
+    const taskText = isAdoptedTask(task) || requiresExactNativeResult(task) ? (result?.[NATIVE_TURN_OWNERSHIP]?.taskText || '')
       : typeof task?.task === 'string' ? task.task : '';
     if (text.length < 40 || taskText.length < 40) return false;
 

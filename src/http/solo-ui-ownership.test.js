@@ -46,7 +46,11 @@ function fixture(root = fs.mkdtempSync(path.join(os.tmpdir(),'solo-turn-'))) {
     switchSoloChat:async target=>{calls.push(['switch',target]);return {success:true,...native};},
     getActiveSoloChat:async()=>{calls.push(['active']);return {mode:'solo',active:native};},
     listSoloChats:async()=>{calls.push(['list']);return {mode:'solo',chats:[native],count:1};},
-    sendMessage:async text=>{calls.push(['send',text]);},
+    sendMessage:async text=>{calls.push(['send',text]);return {version:1,sessionId:native.sessionId,promptText:text};},
+    // The standalone mock models the native send receipt and the actual
+    // currently mounted user turn, rather than treating a void transport
+    // return or an arbitrary selected row as submission acknowledgement.
+    getAdoptableTurn:async id=>{const active=(await gateway.driver.getActiveSoloChat())?.active;return active?.sessionId===id?{sessionId:id,promptText:prompt,completed:false,interrupted:false}:null;},
     checkQueueStatus:async()=>{calls.push(['queue']);return {queued:true,running:false,queuePosition:2,queueMessage:'fixture queue'};},
     deleteSoloChats:async({candidates})=>{calls.push(['delete',candidates]);return {deleted:candidates.length,attempts:[]};},
     stopGeneration:async id=>{calls.push(['stop',id]);return {success:true};},
@@ -81,7 +85,7 @@ const count=(f,name)=>f.calls.filter(call=>call[0]===name).length;
 test('Solo send observes its original durable executing/dispatch checkpoint before typing',async()=>{
   const f=fixture();let observed,locked;
   try {
-    f.gateway.driver.sendMessage=async()=>{observed=f.snapshot();locked=f.gateway.taskLocks.has(observed[0]?.taskId);};
+    f.gateway.driver.sendMessage=async text=>{observed=f.snapshot();locked=f.gateway.taskLocks.has(observed[0]?.taskId);return {version:1,sessionId:f.native.sessionId,promptText:text};};
     const out=await f.send({});
     assert.equal(out.status,202);assert.equal(observed.length,1);
     assert.equal(observed[0].status,'executing');assert.equal(observed[0].submissionPending,true);

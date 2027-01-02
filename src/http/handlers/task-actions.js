@@ -5,6 +5,7 @@ const { batchExecutionBlocked } = require('../batch-state');
 const { taskStatusProjection } = require('../task-state-projection');
 const { handleAdoptCurrentTask } = require('../task-adoption');
 const { isAdoptedTask }=require('../adoption-context');
+const {nativeSubmissionProjection,nativeSubmissionRecoveryRequired}=require('../submission-binding');
 const { resolveInteractionBody } = require('./unified-agent');
 const checkpoints = require('../interaction-checkpoint');
 const { visibleInteractionMatches } = checkpoints;
@@ -177,6 +178,11 @@ async function handleTaskStatus(req, res, ctx, taskId) {
     });
   }
 
+  if(task.status==='approval_required' && nativeSubmissionRecoveryRequired(task)) {
+    return ctx._json(req,res,{taskId,...taskStatusProjection(task,ctx),result:null,
+      createdAt:task.createdAt,elapsed:Date.now()-task.createdAt,message:'原生提交凭据未确认，请先检查原任务。'});
+  }
+
   if (task.interactionResolutionPending && !task.statePersistencePending && !task.cancelPersistencePending) {
     return ctx._json(req, res, {
       taskId, status: 'approval_required', interactionResolutionPending: true,
@@ -220,6 +226,7 @@ async function handleTaskStatus(req, res, ctx, taskId) {
   const response = {
     taskId,
     status: task.cancelPersistencePending?.previousStatus || task.status,
+    ...nativeSubmissionProjection(task),
     ...(isAdoptedTask(task)?{adoptedCurrent:true}:{}),
     createdAt: task.createdAt,
     elapsed: Date.now() - task.createdAt,

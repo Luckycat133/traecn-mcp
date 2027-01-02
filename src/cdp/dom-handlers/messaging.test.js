@@ -151,6 +151,13 @@ asyncTest('native and aria-disabled send buttons do not dispatch or fall back to
   }
 });
 
+asyncTest('a legacy disabled control cannot acknowledge a submission even if the broad confirmation probe returns true', async () => {
+  const fixture=submissionFixture({trigger:'button',nativeDisabled:true});
+  fixture.driver._waitForExpression=async()=>true;
+  await assert.rejects(()=>sendMessage(fixture.driver,fixture.expected),error=>error.code==='SEND_FAILED' && error.details.submissionDispatched!==true);
+  assert.strictEqual(fixture.sends(),0);
+});
+
 asyncTest('a hidden mounted send button does not mask the visible button in the active viewport', async () => {
   const fixture = submissionFixture({ trigger: 'button', rendered: true, trustedOnly: true, hiddenFirst: true });
   await sendMessage(fixture.driver, fixture.expected);

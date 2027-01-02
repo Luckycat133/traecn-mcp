@@ -58,7 +58,7 @@ class TaskOrchestrator {
     this.taskStoreUnavailable = taskStoreUnavailable;
   }
 
-  createQueuedTask(body = {}, queueStatus = {}, { deferPersistence = false, batchOwner = null, legacySessionSubmission = false, legacyDirect = false, legacySoloSubmission = false, initialModelProbe = null, adoption = null, submittedAt = null } = {}) {
+  createQueuedTask(body = {}, queueStatus = {}, { deferPersistence = false, batchOwner = null, legacySessionSubmission = false, legacyDirect = false, legacySoloSubmission = false, initialModelProbe = null, adoption = null, submittedAt = null, nativeSubmissionRequired = false } = {}) {
     if (this.isGenericQueueProbeTask(body && body.task)) {
       throw TraeCNAutomationError.invalidInput(
         'task',
@@ -145,6 +145,7 @@ class TaskOrchestrator {
       // native-dispatch checkpoint. There is no recoverable queued window
       // in which another worker can send it before the originating request.
       ...(legacySoloSubmission ? {legacySoloSubmission:true,submissionPending:true} : {}),
+      ...(nativeSubmissionRequired ? {nativeSubmissionRequired:true} : {}),
       idempotencyKey:
         typeof body.idempotencyKey === 'string' && body.idempotencyKey.trim()
           ? body.idempotencyKey.trim()

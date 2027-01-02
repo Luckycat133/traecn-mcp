@@ -7,6 +7,7 @@ const { captureUiOwner, withUiTurnAdmission, uiError } = require('./ui-turn-owne
 const { confirmedQueueStatus } = require('./native-admission');
 const { TraeCNAutomationError } = require('../cdp/errors');
 const { batchExecutionBlocked } = require('./batch-state');
+const {requiresSubmittedTurn,validNativeSubmission}=require('./submission-binding');
 const { isAdoptedTask, validAdoptionBinding, weakAdoption, sameLegacyAttachment, rememberLegacyAttachment,
   observeAdoptionContext, sameAdoptionContext, makeAdoptionBinding, nativeQueueBinding, promptDigest, contextConflict } = require('./adoption-context');
 
@@ -52,7 +53,8 @@ function findExistingOwner(ctx, owner, observed, priorOwners) {
         task.submittedToTrae !== true || task.submissionPending || batchExecutionBlocked(ctx, task)) throw ownershipConflict();
     if (isAdoptedTask(task) && (!validAdoptionBinding(task) || task.adoption.scope !== observed.scope ||
         task.adoption.promptDigest !== observed.promptDigest)) throw ownershipConflict();
-    if (!isAdoptedTask(task) && observed.scope === 'native-turn' && promptDigest(task.task) !== observed.promptDigest) {
+    if (!isAdoptedTask(task) && observed.scope === 'native-turn' &&
+        (requiresSubmittedTurn(task)?!validNativeSubmission(task)||task.nativeSubmission.promptDigest!==observed.promptDigest:promptDigest(task.task)!==observed.promptDigest)) {
       throw ownershipConflict('The tracked task and the current native user turn differ. Inspect the original task before retrying.');
     }
     matched.push(task);

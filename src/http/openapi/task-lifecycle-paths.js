@@ -89,6 +89,8 @@ function buildQueueAndTaskLifecyclePaths() {
               taskId: { type: 'string' },
               status: { type: 'string' },
               adoptedCurrent: { type: 'boolean', description: 'Existing native request is tracked for collection only, not prompt submission' },
+              nativeTurnBound: {type:'boolean',description:'The standalone native submission receipt identifies the actual original submitted user turn.'},
+              nativeSubmissionRecoveryRequired: {type:'boolean',description:'The original native submission could not be verified; no new prompt or interaction replay is authorized.'},
               cancelPersistencePending: {
                 type: 'boolean',
                 description:

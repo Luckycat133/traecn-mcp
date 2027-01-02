@@ -344,3 +344,32 @@ restart. Cancellation of such tracking does not stop an unknown native turn.
 A new local submission targeting an actively adopted composer must wait (or
 return `ADOPTED_TASK_ACTIVE`) until original collection/cancellation releases
 it; independent stable native targets retain normal admission.
+
+### Standalone Agent native submission receipts
+
+A newly submitted standalone Agent task is accepted locally before native
+work, but transport return alone is not native acknowledgement. The native
+send transaction verifies a unique real composer, its selected conversation
+or prepared empty draft, exact inserted user text, focus, and the enabled,
+unobscured send control. It never erases an existing human draft or silently
+keeps an unrelated file-review gate. The configured trusted CDP input action
+is dispatched at most once; its 5-second/200-ms acknowledgement window requires
+the actual latest native user-message body and exact selected session, not a
+sidebar title, assistant echo, or cleared composer. A repeated identical
+prompt needs additional observed mounted-turn evidence; the supported adapter
+has no verified durable native turn-ID field, so ambiguous receipt is not
+success and is never automatically resent.
+
+Managed execution, legacy immediate Solo submission and synchronous delegate
+persist the original receipt's session and prompt digest with the first
+submitted checkpoint. The dispatch marker remains conservative if receipt or
+storage is unconfirmed. Collection, cancellation, approval, review decisions,
+and queue refresh reread that exact original turn; a later prompt in the same
+session cannot inherit its action. A stable native finish receipt is required
+for completion. Textual provider failures alone do not authorize resubmission
+of a native acknowledged request; explicitly requested completion checks may
+still schedule feedback after a verified completed result, clearing the old
+attempt receipt before a new dispatch. Legacy Workbench behavior and old
+snapshots without the new evidence retain their existing compatibility policy;
+do not run an older gateway on active new receipt-bound work. The unchanged
+MCP v5 surface uses the same task identity and pending-state semantics.

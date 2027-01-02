@@ -20,6 +20,7 @@
 const { isGenericQueueProbeTask } = require('../shared/utils');
 const { TaskStore } = require('./task-store');
 const { isAdoptedTask } = require('./adoption-context');
+const {requiresSubmittedTurn}=require('./submission-binding');
 
 class RecoveryHelper {
   constructor({
@@ -290,7 +291,7 @@ class RecoveryHelper {
         }
         if (snapshot.source === 'backup' && this._settleBackupUncertainty(task, now)) confirmedCheckpoints++;
         if (!isAdoptedTask(task) && task.status === 'queued' && task.submissionPending === true) task.status = 'executing';
-        if (!isAdoptedTask(task) && task.status === 'executing' && task.submittedToTrae !== true && task.submissionPending !== true) {
+        if (!isAdoptedTask(task) && !requiresSubmittedTurn(task) && task.status === 'executing' && task.submittedToTrae !== true && task.submissionPending !== true) {
           task.status = 'queued';
         }
         // A durable pending marker retains the original identity. The

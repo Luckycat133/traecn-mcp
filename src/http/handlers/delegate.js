@@ -18,7 +18,7 @@ const { resolveLegacySession, verifyLegacySession } = require('../legacy-session
 const { safeErrorMessage } = require('../error-mapping');
 const { isInactiveBackgroundTask, hasStableSubmissionBinding } = require('../task-lifecycle-guards');
 const { confirmedQueueStatus,pendingQueueObservation,queueAllowsDispatch }=require('../native-admission');
-const {pendingAdoptionConflict,submissionConflict}=require('../adoption-context');
+const {markNativeSubmissionRequired,requiresSubmittedTurn,validNativeSubmission,bindNativeSubmission,verifyTaskNativeTurn,pendingNativeTaskConflict,nativeTaskConflictResponse}=require('../submission-binding');
 
 const ROUTES = [
   { method: 'POST', path: '/api/tasks/delegate', handler: '_handleDelegateAsync', idempotency: 'legacy-task', requiresAuth: true, requiresRateLimit: true, requiresBody: true },
@@ -149,6 +149,7 @@ async function executeDirect(ctx, req, body, scope, owner, queueStatus, publish,
     task.status='executing';
     task.queueState='running';
     task.submissionPending=true;
+    markNativeSubmissionRequired(ctx,task);
     let checkpoint=false;
     try { checkpoint=ctx._persistActiveQueue()===true; }
     catch { /* preserve the accepted task identity, fail closed below */ }
@@ -168,11 +169,23 @@ async function executeDirect(ctx, req, body, scope, owner, queueStatus, publish,
     };
 
     let acknowledged=false;
-    const onSubmitted=async()=>{
+    const recoverNativeObservation=async error=>{
+      if(!acknowledged || !requiresSubmittedTurn(task) || !validNativeSubmission(task) || isInactiveBackgroundTask(ctx,task))return null;
+      if(task.submissionPending) {
+        // The original native receipt is retained; do not finalize or retry
+        // the prompt while its durable checkpoint awaits storage recovery.
+        return response({taskId:task.taskId,status:'unconfirmed',submittedToTrae:true,submissionPending:true,
+          code:'TASK_STORE_UNAVAILABLE',error:'Original native submission persistence could not be confirmed; retry the same task identity.'},503);
+      }
+      if(await ctx._retryBackgroundTaskAfterError(task.taskId,task,error))return ownedResultResponse(task,null,body);
+      return null;
+    };
+    const onSubmitted=async(receipt,sentPrompt=task.task)=>{
       // Only an explicit acknowledgement from the owning native send
       // advances submission state; an HTTP timeout is not evidence of send.
       if (acknowledged) return task.soloChat?.sessionId || null;
       owner.check();
+      const nativeTurn=requiresSubmittedTurn(task)?bindNativeSubmission(task,receipt,sentPrompt,task.soloChat?.sessionId):null;
       acknowledged=true;
       task.submittedToTrae=true;
       task.submittedAt=Date.now();
@@ -184,7 +197,7 @@ async function executeDirect(ctx, req, body, scope, owner, queueStatus, publish,
         throw taskStoreError(ctx,task,'Native submission acknowledgement could not be durably confirmed.');
       }
       try {
-        await ctx._captureTaskSoloChat(task,{driver:owner.view,check:owner.check});
+        if(!nativeTurn)await ctx._captureTaskSoloChat(task,{driver:owner.view,check:owner.check});
       } catch (error) {
         owner.check();
         console.warn('[Delegate] Original conversation capture unavailable:', safeErrorMessage(error));
@@ -239,6 +252,8 @@ async function executeDirect(ctx, req, body, scope, owner, queueStatus, publish,
     if (isInactiveBackgroundTask(ctx,task)) return ownedResultResponse(task,null,body);
 
     if (!owner.isCurrent()) {
+      const recovered=await recoverNativeObservation(uiError('UI_CONTEXT_CHANGED','The original native collector attachment changed.'));
+      if(recovered)return recovered;
       await ctx._finalizeBackgroundTask(task.taskId,task,'error',{
         error:'The original TraeCN connection changed during this task; inspect the original task before retrying.',
       });
@@ -247,9 +262,11 @@ async function executeDirect(ctx, req, body, scope, owner, queueStatus, publish,
 
     let result=settled.value;
     if (settled.failed) {
+      const recovered=await recoverNativeObservation(settled.error);
+      if(recovered)return recovered;
       // Recovery must belong to an acknowledged native turn, not an
       // unrelated pre-existing review gate in the active window.
-      if (acknowledged && hasStableSubmissionBinding(task)) {
+      if (acknowledged && hasStableSubmissionBinding(task) && !requiresSubmittedTurn(task)) {
         result=await ctx._recoverAwaitingReviewFromGate(task,{driver:owner.view,check:owner.check});
         owner.check();
       }
@@ -268,7 +285,19 @@ async function executeDirect(ctx, req, body, scope, owner, queueStatus, publish,
       return ownedResultResponse(task,null,body);
     }
     owner.check();
-    await ctx._finalizeCollectedBackgroundResult(task.taskId,task,result,{driver:owner.view,check:owner.check});
+    if(requiresSubmittedTurn(task)) {
+      try{await verifyTaskNativeTurn(ctx,task,owner);}
+      catch(error){
+        // The accepted receipt remains bound to the original task even when
+        // a later native turn replaces the current surface. Do not publish
+        // the foreign result or reconstruct the original request.
+        const recovered=await recoverNativeObservation(error);if(recovered)return recovered;
+        await ctx._finalizeBackgroundTask(task.taskId,task,'error',{error:safeErrorMessage(error)});
+        return ownedResultResponse(task,null,body);
+      }
+    }
+    if(isInactiveBackgroundTask(ctx,task))return ownedResultResponse(task,null,body);
+    await ctx._finalizeCollectedBackgroundResult(task.taskId,task,result,{driver:owner.view,check:owner.check,owner});
     // A verified durable finalization does not depend on the transport still
     // being connected afterwards; before finalization all native evidence
     // was checked against the captured owner.
@@ -293,8 +322,8 @@ async function executeLegacyTurn(req,res,ctx,body,scope,owner,publish,publishErr
   const followupTasks=ctx._normalizeFollowupTasks(body.followupTasks);
   verifyLegacySession(ctx,scope);
   const target=ctx._normalizeSoloChatTarget?.(body.soloChat || body.soloChatTarget || {index:body.soloChatIndex,titleIncludes:body.soloChatTitleIncludes,textIncludes:body.soloChatTextIncludes});
-  const adopted=pendingAdoptionConflict(ctx,{target,newConversation:body.newChat!==false && body.newConversation!==false});
-  if(adopted)return response(submissionConflict(adopted),409);
+  const nativeConflict=pendingNativeTaskConflict(ctx,{target,newConversation:body.newChat!==false && body.newConversation!==false});
+  if(nativeConflict)return response(nativeTaskConflictResponse(nativeConflict),409);
   await ctx._assertProjectWorkspace(scope.projectPath,{driver:owner.view,check:owner.check});
   owner.check();
   ensureRequestActive(req,res);

@@ -10,7 +10,8 @@ const crypto = require('crypto');
 const { TraeCNAutomationError } = require('../cdp/errors');
 const { hasStableSubmissionBinding } = require('./task-lifecycle-guards');
 const { interactionContentFingerprint } = require('./interaction-checkpoint');
-const { isAdoptedTask,verifyAdoptionBinding }=require('./adoption-context');
+const { isAdoptedTask }=require('./adoption-context');
+const {hasOwnedNativeContext,verifyTaskNativeTurn,requiresSubmittedTurn,validNativeSubmission}=require('./submission-binding');
 const {captureUiOwner}=require('./ui-turn-ownership');
 
 async function finalizeBackgroundTask(ctx, taskId, task, status, payload = {}) {
@@ -126,7 +127,8 @@ async function commitBackgroundTaskState(ctx, taskId, task, status, payload = {}
 
   const acknowledgedCancellation = status==='cancelled' && task.cancelRequested===true &&
     previousStatus==='executing' && task.submittedToTrae===true;
-  if (acknowledgedCancellation && (task.legacyDirect || task.legacySoloSubmission || isAdoptedTask(task)) && !hasStableSubmissionBinding(task) &&
+  if (acknowledgedCancellation && ((task.legacyDirect || task.legacySoloSubmission || isAdoptedTask(task)) && !hasStableSubmissionBinding(task) ||
+      requiresSubmittedTurn(task) && !validNativeSubmission(task)) &&
       !Object.prototype.hasOwnProperty.call(task,'stopResult')) {
     // Local cancellation is durable, but a missing native identity is not
     // authority to stop whichever conversation happens to be visible.
@@ -134,7 +136,7 @@ async function commitBackgroundTaskState(ctx, taskId, task, status, payload = {}
     ctx._persistActiveQueue();
   }
   if (status==='cancelled' && task.cancelRequested===true && previousStatus==='executing' &&
-      task.legacySoloSubmission && !task.submittedToTrae && task.submissionPending &&
+      (task.legacySoloSubmission || requiresSubmittedTurn(task)) && !task.submittedToTrae && task.submissionPending &&
       !Object.prototype.hasOwnProperty.call(task,'stopResult')) {
     task.stopResult={success:false,reason:'native_submission_unconfirmed'};
     ctx._persistActiveQueue();
@@ -153,10 +155,10 @@ async function commitBackgroundTaskState(ctx, taskId, task, status, payload = {}
   const stopNative = async () => {
     try {
       let result;
-      if(isAdoptedTask(task)) {
+      if(hasOwnedNativeContext(task)) {
         const owner=captureUiOwner(ctx);
         try {
-          const observed=await verifyAdoptionBinding(ctx,task,owner);
+          const observed=await verifyTaskNativeTurn(ctx,task,owner);
           result=await owner.call('stopGeneration',task.soloChat?.sessionId,
             observed?.promptText?{expectedPrompt:observed.promptText}:undefined);
         }finally{owner.dispose();}

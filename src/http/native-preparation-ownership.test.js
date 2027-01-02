@@ -110,10 +110,10 @@ test('attachment retirement after native send cannot capture or collect a replac
   }finally{f.close();}
 });
 
-test('acknowledged standalone Agent work without a stable conversation cannot collect unrelated output',async()=>{
+test('standalone Agent transport return without a native receipt remains uncertain and cannot collect unrelated output',async()=>{
   const f=fixture();try {
     f.gateway.traeTarget={workspaceKind:'agent'};f.gateway.driver.getActiveSoloChat=async()=>({mode:'solo',active:null});
-    const task=f.create();await f.poll();assert.equal(task.submittedToTrae,true);assert.equal(task.submissionPending,true);assert.equal(count(f,'collect'),0);
+    const task=f.create();await f.poll();assert.equal(task.submittedToTrae,false);assert.equal(task.submissionPending,true);assert.equal(count(f,'collect'),0);assert.equal(count(f,'send'),1);await f.poll();assert.equal(count(f,'send'),1);
   }finally{f.close();}
 });
 

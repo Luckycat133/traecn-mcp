@@ -27,6 +27,8 @@ const { TraeCNAutomationError } = require('../errors');
 const { sleep, safeJsValue } = require('../../shared/utils');
 const { SIDEBAR_ROWS_EXPRESSION } = require('./solo-chat-helpers');
 const { activeSessionMatches } = require('./interaction-dom-binding');
+const { isStandaloneAgent,sendNativeMessage }=require('./native-submission');
+const {confirmedReviewGateObservation}=require('./review-gate');
 
 function jsStringLiteral(value) {
   return JSON.stringify(String(value || ''))
@@ -86,7 +88,8 @@ async function typeMessage(driver, text) {
   await sleep(driver.config.postActionDelayMs);
 }
 
-async function sendMessage(driver, text, {check,expectedSessionId} = {}) {
+async function sendMessage(driver, text, {check,beforeDispatch,expectedSessionId,expectDraft=false} = {}) {
+  if(isStandaloneAgent(driver))return sendNativeMessage(driver,text,{check,beforeDispatch,expectedSessionId,expectDraft});
   const verifyTarget=async()=>{
     check?.();
     if(!expectedSessionId)return;
@@ -236,7 +239,7 @@ async function sendMessage(driver, text, {check,expectedSessionId} = {}) {
         throw TraeCNAutomationError.sendFailed(buttonInfo.reason || 'send button inspection failed');
       }
       if (buttonInfo.missing) {
-        check?.();
+        check?.();beforeDispatch?.();
         submissionDispatched = true;
         await driver.client.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', modifiers: 2 });
         await driver.client.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', modifiers: 2 });
@@ -246,7 +249,7 @@ async function sendMessage(driver, text, {check,expectedSessionId} = {}) {
         }
         const point = { x: buttonInfo.x, y: buttonInfo.y };
         await driver.client.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point, buttons: 0 });
-        check?.();
+        check?.();beforeDispatch?.();
         // Pointer-down handlers may submit before mouse release. A lost
         // acknowledgement at either stage cannot prove that nothing ran.
         submissionDispatched = true;
@@ -254,6 +257,7 @@ async function sendMessage(driver, text, {check,expectedSessionId} = {}) {
         await driver.client.send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...point, button: 'left', buttons: 0, clickCount: 1 });
       }
     } else {
+      check?.();beforeDispatch?.();
       submissionDispatched = true;
       await driver.client.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', modifiers: 2 });
       await driver.client.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', modifiers: 2 });
@@ -276,8 +280,8 @@ async function sendMessage(driver, text, {check,expectedSessionId} = {}) {
       5000,
       200
     );
-    if (!submissionVisible) {
-      throw TraeCNAutomationError.sendFailed('message did not appear in the active conversation after submission');
+    if (!submissionVisible || !submissionDispatched) {
+      throw TraeCNAutomationError.sendFailed(!submissionDispatched?'no native submission was dispatched':'message did not appear in the active conversation after submission');
     }
   } catch (error) {
     if (!submissionDispatched) throw error;
@@ -497,11 +501,12 @@ async function delegate(driver, task, options = {}) {
   }
 
   options.check?.();
-  await driver.sendMessage(effectiveTask,{check:options.check});
-  const expectedSessionId = await options.onSubmitted?.();
+  const receipt=await driver.sendMessage(effectiveTask,{check:options.check,expectDraft:isStandaloneAgent(driver)});
+  const acknowledged=await options.onSubmitted?.(receipt,effectiveTask);
+  const expectedSessionId=typeof acknowledged==='string'?acknowledged:receipt?.sessionId;
   if (options.shouldStop?.()) return {text:'',stable:false,interrupted:true};
   options.check?.();
-  const response = await driver.collectResponse({expectedTask:effectiveTask,expectedSessionId,shouldStop:options.shouldStop,reviewGateAuthority:options.reviewGateAuthority});
+  const response = await driver.collectResponse({expectedTask:receipt?.promptText || effectiveTask,expectedSessionId,...(isStandaloneAgent(driver) && receipt?.version===1?{exactExpectedTask:true}:{}),shouldStop:options.shouldStop,reviewGateAuthority:options.reviewGateAuthority});
 
   if (response && response.text) {
     driver._lastTaskText = response.text;
@@ -559,16 +564,17 @@ async function newStandaloneAgentChat(driver) {
 
 async function newChat(driver) {
   const existingReviewGate = await driver.checkTaskReviewGate();
+  if(isStandaloneAgent(driver)) {
+    if(!confirmedReviewGateObservation(existingReviewGate) || (existingReviewGate.awaitingReview && existingReviewGate.reviewCount!==0))
+      throw TraeCNAutomationError.reviewGateBlocked('resolve the prior native review before opening another chat');
+    return newStandaloneAgentChat(driver);
+  }
   if (existingReviewGate.awaitingReview && existingReviewGate.reviewCount !== 0) {
     const gateResolution = await driver.resolveTaskReviewGate('keep_all');
     if (!gateResolution.success) {
       throw TraeCNAutomationError.reviewGateBlocked(`new chat blocked: ${gateResolution.reason || gateResolution.error || 'unknown'}`);
     }
     await sleep(driver.config.postActionDelayMs * 2);
-  }
-
-  if (driver.traeAdapter?.environment?.target?.workspaceKind === 'agent') {
-    return newStandaloneAgentChat(driver);
   }
 
   const alreadyFresh = await driver.client.send('Runtime.evaluate', {

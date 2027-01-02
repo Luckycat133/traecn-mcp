@@ -12,7 +12,8 @@ const { captureUiOwner, uiError } = require('./ui-turn-ownership');
 const { confirmedQueueStatus,queueAllowsDispatch,pendingQueueObservation,observedModel,sameModel }=require('./native-admission');
 const { exactWorkspaceProof }=require('./workspace-proof');
 const {createReviewGateAuthority}=require('./review-gate-checkpoint');
-const {isAdoptedTask,validAdoptionBinding,weakAdoption,verifyAdoptionBinding,pendingAdoptionConflict,nativeQueueBinding}=require('./adoption-context');
+const {isAdoptedTask,validAdoptionBinding,weakAdoption,verifyAdoptionBinding,nativeQueueBinding}=require('./adoption-context');
+const {markNativeSubmissionRequired,requiresNativeSubmission,requiresSubmittedTurn,bindNativeSubmission,verifyTaskNativeTurn,hasOwnedNativeContext,pendingNativeTaskConflict,nativeSubmissionRecoveryRequired}=require('./submission-binding');
 const { TraeCNAutomationError }=require('../cdp/errors');
 const { isInactiveBackgroundTask, hardQueueDeadlineExpired, hasStableSubmissionBinding, hasUncertainSubmission } = require('./task-lifecycle-guards');
 
@@ -27,7 +28,7 @@ async function collectSubmittedBackgroundTask(ctx, taskId, task) {
     const owner=captureUiOwner(ctx);
     try {
       const expectedSessionId = task.soloChat?.sessionId;
-      const adopted=isAdoptedTask(task);
+      const bound=hasOwnedNativeContext(task);
       // A title/index or current composer is never permission to switch to
       // a best-guess row after the original legacy adoption attachment retires.
       if(weakAdoption(task))await verifyAdoptionBinding(ctx,task,owner);
@@ -49,7 +50,7 @@ async function collectSubmittedBackgroundTask(ctx, taskId, task) {
         if(selected?.success===false)throw TraeCNAutomationError.soloChatSwitchFailed('submitted native conversation was not confirmed');
       }
       if (isInactiveBackgroundTask(ctx, task)) return task.result;
-      const adoptedTurn=adopted?await verifyAdoptionBinding(ctx,task,owner):null;
+      const boundTurn=bound?await verifyTaskNativeTurn(ctx,task,owner):null;
       if (isInactiveBackgroundTask(ctx,task)) return task.result;
       if (typeof owner.view.getActiveSoloChat === 'function') {
         const activeSnapshot = await owner.call('getActiveSoloChat');
@@ -74,8 +75,8 @@ async function collectSubmittedBackgroundTask(ctx, taskId, task) {
           return { text: '', stable: false, elapsedMs: 0, running: true };
         }
       }
-      const observed = adopted?await owner.call('checkQueueStatus',undefined,nativeQueueBinding(adoptedTurn)):await owner.call('checkQueueStatus');
-      if(adopted)await verifyAdoptionBinding(ctx,task,owner);
+      const observed = bound?await owner.call('checkQueueStatus',undefined,nativeQueueBinding(boundTurn)):await owner.call('checkQueueStatus');
+      if(bound)await verifyTaskNativeTurn(ctx,task,owner);
       if (isInactiveBackgroundTask(ctx, task)) return task.result;
       const queueStatus=pendingQueueObservation(observed);
       ctx._updateQueuedTaskSnapshot(task, queueStatus);
@@ -102,8 +103,8 @@ async function collectSubmittedBackgroundTask(ctx, taskId, task) {
       let result;
       try {
         result = await owner.view.collectResponse({
-          expectedTask: adoptedTurn?.promptText || task.task,
-          exactExpectedTask: Boolean(adoptedTurn?.promptText),
+          expectedTask: boundTurn?.promptText || task.task,
+          exactExpectedTask: Boolean(boundTurn?.promptText),
           expectedSessionId: task.soloChat?.sessionId,
           reviewGateAuthority:createReviewGateAuthority(ctx,task,owner),
           shouldStop: () => !owner.isCurrent() || collectShouldStop(ctx, task),
@@ -114,7 +115,7 @@ async function collectSubmittedBackgroundTask(ctx, taskId, task) {
         // A review gate can be attributed only while this collector still
         // owns the same mounted native conversation and connection. Never
         // release the UI turn and recover whatever gate is visible later.
-        if (!adopted && expectedSessionId && /review gate/i.test(error.message || '') &&
+        if (!bound && expectedSessionId && /review gate/i.test(error.message || '') &&
             typeof owner.view.getActiveSoloChat==='function' &&
             (await owner.call('getActiveSoloChat'))?.active?.sessionId===expectedSessionId) {
           result=await ctx._recoverAwaitingReviewFromGate(task,{driver:owner.view,check:owner.check});
@@ -136,7 +137,7 @@ async function collectSubmittedBackgroundTask(ctx, taskId, task) {
         ctx._persistActiveQueue();
         return result;
       }
-      if(adopted)await verifyAdoptionBinding(ctx,task,owner);
+      if(bound)await verifyTaskNativeTurn(ctx,task,owner);
       if(isInactiveBackgroundTask(ctx,task))return task.result;
       await ctx._finalizeCollectedBackgroundResult(taskId, task, result,{driver:owner.view,check:owner.check,owner});
       return result;
@@ -152,7 +153,7 @@ async function handleTaskExecutionError(ctx, taskId, task, err, logKind, owner) 
   if (ctx._shutdownInProgress) return 'break';
   if (isInactiveBackgroundTask(ctx, task)) return 'continue';
   console.error(`[Queue] ${logKind}`, taskId, 'error:', err.message);
-  if (!isAdoptedTask(task) && logKind !== 'Submitted task recovery' && task.submittedToTrae===true && !hasUncertainSubmission(task) &&
+  if (!hasOwnedNativeContext(task) && logKind !== 'Submitted task recovery' && task.submittedToTrae===true && !hasUncertainSubmission(task) &&
       (!owner || owner.isCurrent()) && /review gate/i.test(err.message || '')) {
     const recoveredResult = await ctx._recoverAwaitingReviewFromGate(task,owner?{driver:owner.view,check:owner.check}:undefined);
     if (ctx._shutdownInProgress) return 'break';
@@ -221,11 +222,11 @@ async function processQueuedTask(ctx, taskId, task, ensureConnected) {
     if (isInactiveBackgroundTask(ctx, task)) return;
     if (isAdoptedTask(task)) return ctx._finalizeBackgroundTask(taskId,task,'error',{error:'Adopted native work cannot enter the send queue.'});
     if (hardQueueDeadlineExpired(task)) return expireQueuedTask(ctx, taskId, task);
-    const adoptedOwner=pendingAdoptionConflict(ctx,{target:task.soloChat,newConversation:task.newConversation!==false});
-    if(adoptedOwner){
+    const nativeOwnerConflict=pendingNativeTaskConflict(ctx,{target:task.soloChat,newConversation:task.newConversation!==false,excludeTaskId:task.taskId});
+    if(nativeOwnerConflict){
       if(softQueueDeadlineExpired(task))return expireQueuedTask(ctx,taskId,task);
       task.queueState='queued';task.queueCanSubmit=false;
-      task.queueMessage='Waiting for the original adopted Trae request to release this composer';
+      task.queueMessage='Waiting for the original tracked Trae request to release this composer';
       persistQueuedSnapshot(ctx,taskId,task);return;
     }
 
@@ -353,11 +354,16 @@ async function processQueuedTask(ctx, taskId, task, ensureConnected) {
         return;
       }
 
+      if(requiresSubmittedTurn(task) && !requiresNativeSubmission(ctx)) {
+        await ctx._finalizeBackgroundTask(taskId,task,'error',{error:'The original standalone native target could not be restored; no new request was sent.'});
+        return;
+      }
       // Persist *before* calling sendMessage. If the process stops between the
       // native dispatch and its acknowledgement, restoration must never
       // interpret this executing task as an unsent task and submit it again.
       task.status = 'executing';
       task.submissionPending = true;
+      markNativeSubmissionRequired(ctx,task);
       let saved = false;
       try {
         saved = ctx._persistActiveQueue() === true;
@@ -392,18 +398,23 @@ async function processQueuedTask(ctx, taskId, task, ensureConnected) {
       }
       try {
         try {owner.check();}catch(error){delete task.submissionPending;task.status='queued';throw error;}
+        let receipt;
         try {
-          await owner.call('sendMessage',task.task,{expectedSessionId:task.soloChat?.sessionId,check});
+          const beforeDispatch=()=>{check();if(hardQueueDeadlineExpired(task)||softQueueDeadlineExpired(task))
+            throw uiError('QUEUE_DEADLINE_EXPIRED','Task queue deadline expired before native dispatch.');};
+          receipt=await owner.call('sendMessage',task.task,{expectedSessionId:task.soloChat?.sessionId,check,beforeDispatch,expectDraft:!task.soloChat && task.newConversation!==false});
         } catch (error) {
           if (!ctx._shutdownInProgress && owner.isCurrent() && error?.code!=='UI_CONTEXT_CHANGED' && error?.details?.submissionDispatched !== true) {
             // The driver explicitly distinguishes errors after its dispatch
             // boundary. Only a pre-dispatch failure can remove the marker and
             // take the normal retry path.
             delete task.submissionPending;
+            if(error?.code==='QUEUE_DEADLINE_EXPIRED') {task.status='queued';await expireQueuedTask(ctx,taskId,task);return;}
           }
           throw error;
         }
         if (ctx._shutdownInProgress) return;
+        const nativeTurn=requiresSubmittedTurn(task)?bindNativeSubmission(task,receipt,task.task,task.soloChat?.sessionId):null;
         task.submittedToTrae = true;
         task.submittedAt = Date.now();
         if (isInactiveBackgroundTask(ctx, task)) {
@@ -413,7 +424,11 @@ async function processQueuedTask(ctx, taskId, task, ensureConnected) {
             ctx._persistActiveQueue();
           } else if (task.status === 'cancelled' && owner.isCurrent() && typeof owner.view.stopGeneration === 'function' &&
               (ctx.mockBridge || ctx.traeTarget?.workspaceKind!=='agent' || hasStableSubmissionBinding(task))) {
-            await owner.call('stopGeneration',task.soloChat?.sessionId);
+            if(nativeTurn) {
+              try{const current=await verifyTaskNativeTurn(ctx,task,owner);const stop=await owner.call('stopGeneration',task.soloChat?.sessionId,{expectedPrompt:current.promptText});
+                if(!ctx._shutdownInProgress)task.stopResult=stop;}
+              catch{/* a later native turn cannot inherit this cancellation */}
+            }else await owner.call('stopGeneration',task.soloChat?.sessionId);
           }
           return;
         }
@@ -422,10 +437,10 @@ async function processQueuedTask(ctx, taskId, task, ensureConnected) {
         // marker while capturing a new chat, and clear it only when the
         // acknowledgement/binding checkpoint has been confirmed.
         if (ctx._persistActiveQueue()!==true)return;
-        if(!hasStableSubmissionBinding(task)) {
+        if(!nativeTurn && !hasStableSubmissionBinding(task)) {
           await ctx._captureTaskSoloChat(task,{driver:owner.view,check:owner.check});
           if(stopped())return;owner.check();
-        }else if(typeof owner.view.getActiveSoloChat==='function' &&
+        }else if(!nativeTurn && typeof owner.view.getActiveSoloChat==='function' &&
             (await owner.call('getActiveSoloChat'))?.active?.sessionId!==task.soloChat.sessionId) {
           throw uiError('NATIVE_CONVERSATION_UNCONFIRMED','The original acknowledged native conversation is no longer active.');
         }
@@ -435,8 +450,11 @@ async function processQueuedTask(ctx, taskId, task, ensureConnected) {
         }
         if (!persistSubmissionConfirmation(ctx, task)) return;
         ctx._syncTaskHistoryMirror(task);
+        if(nativeTurn)await verifyTaskNativeTurn(ctx,task,owner);
+        if(stopped())return;
         const result = await owner.view.collectResponse({
-          expectedTask: task.task,
+          expectedTask: nativeTurn?.promptText || task.task,
+          ...(nativeTurn?{exactExpectedTask:true}:{}),
           expectedSessionId: task.soloChat?.sessionId,
           reviewGateAuthority:createReviewGateAuthority(ctx,task,owner),
           shouldStop: () => !owner.isCurrent() || collectShouldStop(ctx, task),
@@ -456,7 +474,9 @@ async function processQueuedTask(ctx, taskId, task, ensureConnected) {
           ctx._persistActiveQueue();
           return;
         }
-        await ctx._finalizeCollectedBackgroundResult(taskId, task, result,{driver:owner.view,check:owner.check});
+        if(nativeTurn)await verifyTaskNativeTurn(ctx,task,owner);
+        if(stopped())return;
+        await ctx._finalizeCollectedBackgroundResult(taskId, task, result,{driver:owner.view,check:owner.check,owner});
       } catch (error) {
         let executionError=error;
         if(owner && !owner.isCurrent() && !ctx._shutdownInProgress) {try{owner.check();}catch(retired){executionError=retired;}}
@@ -502,7 +522,7 @@ function ensureBackgroundPolling(ctx) {
         const expired = task.status === 'queued' && hardQueueDeadlineExpired(task);
         const invalidAdoption = isAdoptedTask(task) && (!validAdoptionBinding(task) || task.status==='queued' ||
           task.submittedToTrae!==true || task.submissionPending===true);
-        const uncertain = task.status === 'executing' && hasUncertainSubmission(task);
+        const uncertain = (task.status === 'executing' && hasUncertainSubmission(task)) || nativeSubmissionRecoveryRequired(task);
         if ((!expired && !uncertain && !invalidAdoption) || !ctx.taskQueueService.tryAcquire(taskId)) continue;
         handledLocally.add(taskId);
         try {

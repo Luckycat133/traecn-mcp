@@ -10,6 +10,7 @@ const { TraeCNAutomationError } = require('../cdp/errors');
 const { isInactiveBackgroundTask } = require('./task-lifecycle-guards');
 const { uiError } = require('./ui-turn-ownership');
 const { isAdoptedTask,validAdoptionBinding,promptDigest } = require('./adoption-context');
+const { requiresSubmittedTurn,validNativeSubmission,nativeResultReceiptMatches }=require('./submission-binding');
 
 function normalizeSoloChatTarget(value = {}) {
   if (!value || typeof value !== 'object') return null;
@@ -148,8 +149,12 @@ function taskOwnershipSignals(task) {
 function resultBelongsToSubmittedTask(result, task) {
   if (!task || task.submittedToTrae !== true) return true;
   const text = String(result?.text || '');
-  if (!text.trim() && !isAdoptedTask(task)) return true;
+  if (!text.trim() && !isAdoptedTask(task) && !requiresSubmittedTurn(task)) return true;
   const native = result?.[NATIVE_TURN_OWNERSHIP];
+  if(requiresSubmittedTurn(task)) {
+    if(!validNativeSubmission(task))return false;
+    return result?.stable!==true || result?.needsApproval || nativeResultReceiptMatches(task,native);
+  }
   if (isAdoptedTask(task)) {
     if (!validAdoptionBinding(task)) return false;
     // A caller's adoption label is not the prompt that Trae executed. Native

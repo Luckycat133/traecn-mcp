@@ -427,7 +427,10 @@ class WebSocketHandler {
       message.deadline = task.deadline ?? null;
       message.remaining = Number.isFinite(task.deadline) ? Math.max(0, task.deadline - Date.now()) : null;
     }
-    if (Object.keys(flags).length) return message;
+    // Informational ownership evidence is not a pending transition. The
+    // adopted/current and bound-turn flags must not hide confirmed results
+    // or actionable (otherwise verified) interaction checkpoints.
+    if (Object.keys(flags).some(key => !['adoptedCurrent','nativeTurnBound'].includes(key))) return message;
     if (task.interactionRequestId && ['approval_required', 'awaiting_review'].includes(status)) {
       message.interactionRequestId = task.interactionRequestId;
     }
@@ -526,6 +529,9 @@ class WebSocketHandler {
       if (update[key]) globalMessage[key] = true;
     }
     if (update.interactionRecoveryRequired) globalMessage.interactionRecoveryRequired = true;
+    if (update.nativeSubmissionRecoveryRequired) globalMessage.nativeSubmissionRecoveryRequired = true;
+    if (update.nativeTurnBound) globalMessage.nativeTurnBound = true;
+    if (update.adoptedCurrent) globalMessage.adoptedCurrent = true;
 
     this._broadcastClients(this.globalEventListeners, globalMessage);
   }

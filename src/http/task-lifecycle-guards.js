@@ -2,6 +2,7 @@
 
 const { isTerminalGatewayTaskStatus } = require('./queue-wait-policy');
 const { batchExecutionBlocked } = require('./batch-state');
+const {requiresSubmittedTurn,validNativeSubmission}=require('./submission-binding');
 
 /**
  * A delayed background operation must not mutate native or durable state once
@@ -27,7 +28,7 @@ function hasStableSubmissionBinding(task) {
 
 function hasUncertainSubmission(task) {
   return task?.submissionPending === true &&
-    (task.submittedToTrae !== true || !hasStableSubmissionBinding(task));
+    (task.submittedToTrae !== true || !hasStableSubmissionBinding(task) || (requiresSubmittedTurn(task)&&!validNativeSubmission(task)));
 }
 
 function waitForGatewayDelay(ctx, delay, options) {
