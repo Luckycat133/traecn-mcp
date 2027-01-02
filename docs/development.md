@@ -438,3 +438,27 @@ plus an explicit collection-enabled flag. The Advanced console displays
 aggregate measured requests, errors, average latency, active tasks and batches,
 terminal receipts and uptime, with unknown or disabled states identified
 explicitly rather than inferred from an object field count.
+
+### Diagnostic observations and preflight
+
+Status, queue, dialog and readiness summaries distinguish an observed negative
+from an unavailable, failed or contradictory observation. The Skill retains the
+legacy fields for confirmed values and reports `observationConfirmed` plus
+failure details when available. An unknown queue or dialog has a nullable
+`queued`/`running`/`hasDialog` value; the protective queue placeholder blocks
+admission without claiming an actual native queue. Missing legacy fields do not
+become measured zeroes, ready controls, or a confirmed absence. The CLI's text
+view labels unknown queue/dialog observations accordingly (JSON output remains
+the received response). The Advanced console similarly separates unavailable
+readiness from an observed false readiness and shows an in-progress restart.
+
+The existing preflight route still owns the native UI turn. Its compact view
+preserves observed controls, selected mode, bounded available dialog choices
+and risk information, and counts active or unsettled local work separately
+from retained completed batches. `observationsConfirmed` indicates whether all
+diagnostic observations were confirmed. A positive `canDelegate` is advice,
+not authorization: it additionally requires consistent ready/queue/dialog and
+surface evidence and the dispatch recommendation. Legacy successful Skill
+receipts without optional summaries remain readable, but missing evidence is
+not upgraded to confirmed observations. These read-only projections neither
+change actual admission/confirmation policy nor perform native actions.

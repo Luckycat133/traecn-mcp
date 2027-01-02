@@ -277,6 +277,15 @@
       return `${(value / 1000).toFixed(2)} s`;
     }
 
+    function readinessDisplay(readiness) {
+      if (!readiness || typeof readiness !== 'object' || Array.isArray(readiness) ||
+          readiness.ok===false || readiness.success===false || readiness.observationConfirmed===false ||
+          readiness.verified===false || readiness.transient===true || readiness.timedOut===true ||
+          readiness.error || (readiness.ready===true &&
+            (readiness.blocker || readiness.composer?.visible===false || readiness.sendButton?.visible===false))) return 'unknown';
+      return typeof readiness.ready === 'boolean' ? readiness.ready : 'unknown';
+    }
+
     function describeMetrics(metrics) {
       if (!metrics || typeof metrics !== 'object' || Array.isArray(metrics)) return 'Metrics：未加载';
       if (metrics.enabled === false) return 'Metrics：已停用';
@@ -335,6 +344,7 @@
       formattedTime,
       formattedDuration,
       describeMetrics,
+      readinessDisplay,
       listFromModels,
       reconnectDelay,
       safeErrorMessage,

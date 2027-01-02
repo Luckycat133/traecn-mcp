@@ -94,12 +94,19 @@ export interface ReviewInput {
 }
 
 // 状态结果
-export interface StatusResult {
+export interface StatusResult extends OperationFailureDetails {
   ok: boolean;
+  observationConfirmed: boolean;
   status: string;
   connected: boolean;
   version: string | null;
   mock: boolean;
+  mockBridge: boolean | null;
+  cdpReachable: boolean | null;
+  traeRunning: boolean | null;
+  restartInProgress: boolean | null;
+  durabilityDegraded: boolean | null;
+  surfaceKind: string | null;
 }
 
 // Task identity and persistence flags appear on structured observations.
@@ -217,12 +224,14 @@ export interface ApproveResult extends OperationFailureDetails {
 }
 
 // 对话框状态
-export interface DialogStatus {
+export interface DialogStatus extends OperationFailureDetails {
   ok: boolean;
-  hasDialog: boolean;
+  observationConfirmed: boolean;
+  hasDialog: boolean | null;
   type: string | null;
   question: string | null;
   buttons: string[];
+  options: Array<string | { label: string; description?: string; selected?: boolean }>;
   canAutoApprove?: boolean;
   approvalDecision?: 'agent_review' | null;
   risk?: 'low' | 'high' | 'unknown' | null;
@@ -231,9 +240,17 @@ export interface DialogStatus {
 }
 
 // 队列状态
-export interface QueueStatus {
+export interface QueueStatus extends OperationFailureDetails {
   ok: boolean;
-  queued: boolean;
+  observationConfirmed: boolean;
+  queueStatusConfirmed: boolean;
+  queued: boolean | null;
+  running: boolean | null;
+  canSubmit: boolean | null;
+  admissionBlocked: boolean;
+  currentModel: string | null;
+  queueEstimatedWait: number | string | null;
+  timedOut?: boolean;
   position: number | null;
   message: string | null;
 }
@@ -252,8 +269,9 @@ export interface OperationPlan {
 }
 
 // 低 token 预检摘要
-export interface PreflightResult {
+export interface PreflightResult extends OperationFailureDetails {
   ok: boolean;
+  observationsConfirmed: boolean | null;
   connected: boolean;
   ready: boolean;
   canDelegate: boolean;

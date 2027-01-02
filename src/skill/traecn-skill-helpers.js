@@ -2,6 +2,7 @@
 
 const { TraeCNSkillError } = require('./errors');
 const { KNOWN_MODELS } = require('../shared/models');
+const {describeStatus,dialogObservationResult,queueObservationResult}=require('../shared/diagnostic-observation');
 const { setTimeout: delay } = require('node:timers/promises');
 const {
   normalizeResult, normalizeQueueResult, normalizePollResult, normalizeCancelResult,
@@ -47,16 +48,7 @@ function rethrowOrWrapTaskError(cause, context, signal) {
   throw TraeCNSkillError.taskFailed(cause, context);
 }
 
-function normalizeStatus(data) {
-  const d = unwrapResponse(data) || {};
-  return {
-    ok: true,
-    status: d.status,
-    connected: d.status === 'connected',
-    version: d.version || null,
-    mock: d.mockBridge || false
-  };
-}
+function normalizeStatus(data) { return describeStatus(data); }
 
 function normalizeSettings(data) {
   const d = unwrapResponse(data) || {};
@@ -104,31 +96,9 @@ function normalizeApproveResult(data, requestedAction = null) {
   };
 }
 
-function normalizeDialogStatus(data) {
-  const d = unwrapResponse(data) || {};
-  return {
-    ok: true,
-    hasDialog: d.hasDialog || false,
-    type: d.dialogType || null,
-    question: d.question || null,
-    buttons: d.buttons || [],
-    canAutoApprove: d.canAutoApprove === true,
-    approvalDecision: d.approvalDecision || null,
-    risk: d.commandRisk || null,
-    reasonCodes: d.riskReasons || [],
-    command: d.command || null
-  };
-}
+function normalizeDialogStatus(data) { return dialogObservationResult(data); }
 
-function normalizeQueueStatus(data) {
-  const d = unwrapResponse(data) || {};
-  return {
-    ok: true,
-    queued: d.queued || false,
-    position: d.position || null,
-    message: d.message || null
-  };
-}
+function normalizeQueueStatus(data) { return queueObservationResult(data); }
 
 function normalizeModel(model) {
   if (!model || typeof model !== 'string') return null;

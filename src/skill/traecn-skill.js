@@ -1,5 +1,7 @@
 'use strict';
 
+const {normalizePreflightResult}=require('../shared/diagnostic-observation');
+
 const { TraeCNApiClient } = require('../client/traecnapi-client');
 const { validTaskId, responseEnvelope, successfulHttp, hasFailure } = require('../client/task-observation');
 const { confirmedReceiptId } = require('./task-results');
@@ -107,7 +109,7 @@ class TraeCNSkill {
       ...options,
       ...(options.params !== undefined ? {params:this._normalizePlanParams(options.command,options.params)} : {})
     });
-    return result.data || result;
+    return normalizePreflightResult(result);
   }
 
   /**

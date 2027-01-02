@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 'use strict';
 
+const {normalizePreflightResult,describeReadiness,queueStatusLabel,dialogStatusLabel}=require('../src/shared/diagnostic-observation');
+
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -277,17 +279,17 @@ async function cmdPreflight(args) {
       return;
     }
 
-    const data = result.data;
+    const data = normalizePreflightResult(result);
     console.log(`\n${color('bold', '═══ TraeCN Preflight ═══')}\n`);
     console.log(`  ${color('cyan', 'Connected:')} ${data.connected ? color('green', 'yes') : color('yellow', 'no')}`);
-    console.log(`  ${color('cyan', 'Ready:')}     ${data.ready ? color('green', 'yes') : color('yellow', 'no')}`);
+    console.log(`  ${color('cyan', 'Ready:')}     ${data.readiness && !describeReadiness(data.readiness).observationConfirmed ? color('yellow','unknown') : data.ready ? color('green', 'yes') : color('yellow', 'no')}`);
     console.log(`  ${color('cyan', 'Delegate:')}  ${data.canDelegate ? color('green', 'ready') : color('yellow', 'not yet')}`);
     console.log(`  ${color('cyan', 'Next:')}      ${data.nextAction}`);
     if (data.queue) {
-      console.log(`  ${color('cyan', 'Queue:')}     ${data.queue.queued ? 'queued' : data.queue.running ? 'running' : 'idle'}`);
+      console.log(`  ${color('cyan', 'Queue:')}     ${queueStatusLabel(data.queue)}`);
     }
     if (data.dialog) {
-      console.log(`  ${color('cyan', 'Dialog:')}    ${data.dialog.hasDialog ? data.dialog.dialogType || 'present' : 'clear'}`);
+      console.log(`  ${color('cyan', 'Dialog:')}    ${dialogStatusLabel(data.dialog)}`);
     }
     if (data.commandPlan) {
       console.log(`  ${color('cyan', 'Command:')}   ${data.commandPlan.command} (${data.commandPlan.risk}, confirm=${data.commandPlan.requiresConfirmation})`);

@@ -124,6 +124,14 @@ const taskId = await vibeWorkflow({
 
 `preflight` returns a low-token readiness summary (connection, queue, dialog, optional command plan); `planOperation` returns a confirmation/risk plan without touching TraeCN. Both are safe to call before side-effecting operations.
 
+For diagnostic results, check `ok` and `observationConfirmed` before treating
+an observed false value as certain. An unconfirmed queue or dialog reports
+`queued`/`running`/`hasDialog` as `null`; an unavailable queue keeps submission
+blocked. The preflight's `observationsConfirmed` is `false` for failed or
+unconfirmed observations and may be `null` for older gateways without complete
+diagnostic summaries. `canDelegate` is a conservative readiness recommendation,
+not authorization to send or approve an interaction.
+
 ```javascript
 const { preflight, planOperation } = require('./src/skill/simple-api');
 

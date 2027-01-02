@@ -1389,6 +1389,23 @@ test('invalid metric series and durations stay unknown instead of concatenating 
   assert.doesNotMatch(copy,/NaN|Infinity/);
 });
 
+
+test('runtime diagnostics does not present an interrupted or unknown readiness observation as ready',()=>{
+  const {controller}=controllerDouble(()=>response(200,{}));
+  const entries=new Map();
+  Object.assign(controller.refs,{'runtime-diagnostics':{},'durability-diagnostics':{},'metrics-diagnostics':{}});
+  controller.renderDefinitionList=(ref,items)=>{if(ref===controller.refs['runtime-diagnostics'])for(const [label,value] of items)entries.set(label,value);};
+  controller.state.runtime={status:'connected',restartInProgress:true};
+  controller.catalog.readiness={ready:true,observationConfirmed:false,error:'offline inspection'};
+  controller.renderDiagnostics();
+  assert.equal(entries.get('Gateway'),'restarting');
+  assert.equal(entries.get('TraeCN ready'),'unknown');
+  controller.state.runtime={status:'connected'};
+  controller.catalog.readiness={ready:false};
+  controller.renderDiagnostics();
+  assert.equal(entries.get('TraeCN ready'),false);
+});
+
 (async () => {
   await pendingAsyncTests();
   summary();

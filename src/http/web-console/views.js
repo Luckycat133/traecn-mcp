@@ -15,7 +15,7 @@
   function createTraecnConsoleViews(State, Transport) {
     'use strict';
 
-    const { basename, compactTaskMessage, formattedTime, taskStatusLabel, describeMetrics } =
+    const { basename, compactTaskMessage, formattedTime, taskStatusLabel, describeMetrics, readinessDisplay } =
       Transport;
 
     const CONSOLE_REF_IDS = Object.freeze([
@@ -465,12 +465,12 @@
           ['Adapter', runtime.traeAdapter?.adapter || 'unknown'],
           [
             'Gateway',
-            runtime.status ||
+            runtime.restartInProgress===true ? 'restarting' : runtime.status ||
               runtime.state ||
               (this.state.connection.auth === 'ready' ? 'reachable' : 'unknown'),
           ],
           ['WebSocket', this.state.connection.socket],
-          ['TraeCN ready', readiness.ready ?? readiness.success ?? 'unknown'],
+          ['TraeCN ready', readinessDisplay(readiness)],
           ['Workspace verified', this.catalog.workspace?.verified ?? false],
           ['Model', this.state.context.model || 'unknown'],
           ['Mode', this.state.context.mode || 'unknown'],

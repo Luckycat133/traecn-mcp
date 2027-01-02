@@ -11,6 +11,8 @@ const { listCommands } = require('../../client/command-set');
 const { rejectBadRequest } = require('./helpers');
 const { withOwnedUiTurn }=require('../ui-turn-ownership');
 const { confirmedQueueStatus,queueAllowsDispatch,pendingQueueObservation }=require('../native-admission');
+const {record,runtimeSnapshotConfirmed,describeReadiness,describeQueue,describeDialog}=require('../../shared/diagnostic-observation');
+const {taskStatusProjection,PERSISTENCE_FLAGS}=require('../task-state-projection');
 
 const ROUTES = [
   { method: 'POST', path: '/api/confirm/plan', handler: '_handleConfirmPlan', requiresAuth: true, requiresRateLimit: true, requiresBody: true },
@@ -26,99 +28,44 @@ async function runProbe(name, fn) {
   }
 }
 
-function compactReadiness(readiness = {}) {
-  return {
-    ready: readiness.ready === true,
-    mode: readiness.mode || null,
-    blocker: readiness.blocker || null,
-    currentModel: readiness.currentModel || null,
-    composer: readiness.composer
-      ? {
-          selector: readiness.composer.matchedSelector || null,
-          visible: readiness.composer.visible !== false,
-        }
-      : null,
-    sendButton: readiness.sendButton
-      ? {
-          selector: readiness.sendButton.matchedSelector || null,
-          visible: readiness.sendButton.visible !== false,
-          disabled: readiness.sendButton.disabled === true,
-        }
-      : null,
-    responseRegion: readiness.responseRegion
-      ? {
-          selector: readiness.responseRegion.matchedSelector || null,
-          visible: readiness.responseRegion.visible !== false,
-        }
-      : null,
-    workspaceGuide: readiness.workspaceGuide
-      ? {
-          dismissed: readiness.workspaceGuide.dismissed || 0,
-          guideVisible: readiness.workspaceGuide.guideVisible === true,
-          reason: readiness.workspaceGuide.reason || null,
-        }
-      : null,
-    blockers: readiness.blockers
-      ? {
-          guideVisible: readiness.blockers.guideVisible === true,
-          guideButtons: Array.isArray(readiness.blockers.guideButtons)
-            ? readiness.blockers.guideButtons.slice(0, 6)
-            : [],
-          loginVisible: readiness.blockers.loginVisible === true,
-          newTaskVisible: readiness.blockers.newTaskVisible === true,
-        }
-      : null,
-  };
+function compactReadiness(readiness) {
+  return describeReadiness(readiness);
 }
 
-function compactQueue(queue = {}) {
-  return {
-    queued: queue.queued === true,
-    running: queue.running === true,
-    canSubmit: confirmedQueueStatus(queue) && queue.canSubmit === true,
-    ...(!confirmedQueueStatus(queue)?{queueStatusConfirmed:false}:{}),
-    ...(!queueAllowsDispatch(queue)?{admissionBlocked:true}:{}),
-    currentModel: queue.currentModel || null,
-    queuePosition: queue.queuePosition || queue.position || null,
-    queueEstimatedWait: queue.queueEstimatedWait || null,
-    message: queue.queueMessage || queue.message || null,
-  };
+function compactQueue(queue) {
+  return describeQueue(queue,{confirmed:confirmedQueueStatus(queue),admissionAllowed:queueAllowsDispatch(queue)});
 }
 
-function compactDialog(dialog = {}) {
-  return {
-    hasDialog: dialog.hasDialog === true,
-    dialogType: dialog.dialogType || null,
-    question: dialog.question || null,
-    buttonCount: Array.isArray(dialog.buttons) ? dialog.buttons.length : 0,
-    buttons: Array.isArray(dialog.buttons) ? dialog.buttons.slice(0, 6) : [],
-    canAutoApprove: dialog.canAutoApprove === true,
-    approvalDecision: dialog.approvalDecision || null,
-    commandRisk: dialog.commandRisk || null,
-    riskReasons: Array.isArray(dialog.riskReasons) ? dialog.riskReasons.slice(0, 4) : [],
-  };
+function compactDialog(dialog) {
+  const projection=describeDialog(dialog,{limit:6});
+  return {...projection,riskReasons:projection.riskReasons.slice(0,4)};
 }
 
 function buildQueueRuntimeSummary(ctx) {
-  const tasks = Array.from(ctx.taskQueue.values()).filter(
-    (task) => !ctx._isTerminalTaskStatus(task.status)
-  );
-  const batches = Array.from(ctx.batchTasks.values());
-  const countByStatus = (items, getStatus) =>
-    items.reduce((acc, item) => {
-      const status = getStatus(item) || 'unknown';
-      acc[status] = (acc[status] || 0) + 1;
-      return acc;
-    }, {});
+  const tasks = [];
+  let persistencePending=0;
+  for (const task of ctx.taskQueue?.values() || []) {
+    const projected=taskStatusProjection(task,ctx);
+    const pending=PERSISTENCE_FLAGS.some(flag=>Boolean(projected[flag]));
+    const terminal=ctx._isTerminalTaskStatus(projected.status);
+    if (terminal && !pending) continue;
+    if (pending) persistencePending++;
+    tasks.push(terminal?'persistence_pending':projected.status);
+  }
+  const batches=Array.from(ctx.batchTasks?.values() || []);
+  const active=batches.filter(batch=>batch.status==='running' || batch.terminalPersistencePending).length;
+  const countByStatus=values=>{
+    const counts=new Map();
+    for (const status of values) {
+      const key=typeof status==='string' && status?status:'unknown';
+      counts.set(key,(counts.get(key)||0)+1);
+    }
+    return Object.fromEntries(counts);
+  };
   return {
-    tasks: {
-      total: tasks.length,
-      byStatus: countByStatus(tasks, (task) => task.status),
-    },
-    batches: {
-      total: batches.length,
-      byStatus: countByStatus(batches, (batch) => batch.status),
-    },
+    tasks:{total:tasks.length,byStatus:countByStatus(tasks),persistencePending},
+    batches:{total:batches.length,byStatus:countByStatus(batches.map(batch=>batch.status)),
+      active,retainedTerminal:batches.length-active},
   };
 }
 
@@ -127,17 +74,19 @@ function computePreflightNextAction({ connected, surface, readiness, queue, dial
     return status?.traeRunning ? 'restart_traecn_with_debug_existing_profile' : 'connect_traecn';
   }
   if (surface?.kind === 'setup') return 'complete_setup_or_login';
-  if (dialog?.hasDialog) return dialog.canAutoApprove ? 'approve_dialog' : 'inspect_dialog';
-  if (readiness?.blocker === 'workspace_guide') return 'dismiss_workspace_guide';
-  if (readiness?.blocker === 'login_required') return 'login_traecn';
-  if (readiness?.blocker === 'trust_workspace') return 'approve_dialog';
-  if (readiness?.blocker === 'open_task_panel') return 'open_task_panel';
-  if (!confirmedQueueStatus(queue) || queue?.queueStatusConfirmed===false || dialog?.ok===false) return 'wait_queue_or_switch_model';
-  if (queue?.queued && queue?.canSubmit && !queue?.running && readiness?.ready===true) return 'delegate_async';
-  if (queue?.queued) return 'wait_queue_or_switch_model';
-  if (queue?.running) return 'poll_or_wait';
-  if (queue?.admissionBlocked===true) return 'wait_queue_or_switch_model';
-  if (!readiness?.ready) return 'focus_or_login_traecn';
+  const observedDialog=describeDialog(dialog);
+  if(observedDialog.hasDialog===true) return observedDialog.canAutoApprove?'approve_dialog':'inspect_dialog';
+  if (!observedDialog.observationConfirmed) return 'inspect_dialog';
+  const observedReadiness=describeReadiness(readiness);
+  if (observedReadiness.blocker === 'workspace_guide') return 'dismiss_workspace_guide';
+  if (observedReadiness.blocker === 'login_required') return 'login_traecn';
+  if (observedReadiness.blocker === 'trust_workspace') return 'approve_dialog';
+  if (observedReadiness.blocker === 'open_task_panel') return 'open_task_panel';
+  const observedQueue=describeQueue(queue,{confirmed:confirmedQueueStatus(queue),admissionAllowed:queueAllowsDispatch(queue)});
+  if (!observedQueue.observationConfirmed) return 'wait_queue_or_switch_model';
+  if (observedQueue.running===true) return 'poll_or_wait';
+  if (observedQueue.admissionBlocked) return 'wait_queue_or_switch_model';
+  if (!observedReadiness.ready) return 'focus_or_login_traecn';
   return 'delegate_async';
 }
 
@@ -183,25 +132,36 @@ async function handlePreflight(req, res, ctx) {
     const failed=name=>({name,ok:false,error:connectionProbe.error,code:connectionProbe.code});
     readinessProbe=failed('readiness');queueProbe=failed('queue');dialogProbe=failed('dialog');
   }
-  if(!status)status=await ctx._statusSnapshot();
+  if(!record(status)) {
+    try { status=await ctx._statusSnapshot(); } catch { status=null; }
+  }
+  const statusConfirmed=runtimeSnapshotConfirmed(status);
+  if(!record(status))status={ok:false,observationConfirmed:false,error:'Runtime status observation is unconfirmed'};
   const connected=connectionProbe.ok;
-  const readiness=readinessProbe.ok?ctx._compactReadiness(readinessProbe.value):null;
-  const queueStatus=queueProbe.ok ? ctx._applyRecentQueueSnapshot(pendingQueueObservation(queueProbe.value)):null;
-  const queue=queueStatus?ctx._compactQueue(queueStatus):null;
-  const dialog=dialogProbe.ok?ctx._compactDialog({
-    hasDialog:dialogProbe.value.needsApproval,dialogType:dialogProbe.value.dialogType,
-    question:dialogProbe.value.question,buttons:dialogProbe.value.buttons,
-    canAutoApprove:dialogProbe.value.canAutoApprove,
-  }):{ok:false,error:dialogProbe.error,code:dialogProbe.code};
-  const canDelegate=connected && readiness?.ready===true && queueAllowsDispatch(queueStatus) && dialogProbe.ok && !dialog.hasDialog;
-  const nextAction = ctx._preflightNextAction({
+  const failedProbe=probe=>({ok:false,observationConfirmed:false,error:probe.error,code:probe.code});
+  const readiness=ctx._compactReadiness(readinessProbe.ok?readinessProbe.value:failedProbe(readinessProbe));
+  const queueStatus=queueProbe.ok
+    ? ctx._applyRecentQueueSnapshot(pendingQueueObservation(queueProbe.value)):failedProbe(queueProbe);
+  const queue=ctx._compactQueue(queueStatus);
+  const dialog=ctx._compactDialog(dialogProbe.ok?{
+    ...dialogProbe.value,hasDialog:dialogProbe.value.needsApproval
+  }:failedProbe(dialogProbe));
+  const observationsConfirmed=connected && statusConfirmed && readiness.observationConfirmed===true &&
+    queue.queueStatusConfirmed===true && dialog.observationConfirmed===true;
+  let nextAction = ctx._preflightNextAction({
     connected,
-    surface: status.surface,
+    surface:status.surface,
     readiness,
     queue,
     dialog,
     status,
   });
+  // Advice can only narrow the prior native admission checks. No compact
+  // display value is authorization for an interaction or a submission.
+  const canDelegate=observationsConfirmed && readiness.ready===true &&
+    queueAllowsDispatch(queueStatus) && dialogProbe.ok && dialog.hasDialog===false &&
+    nextAction==='delegate_async';
+  if (!canDelegate && nextAction==='delegate_async') nextAction='inspect_preflight';
   const commands = listCommands();
 
   return ctx._json(req, res, {
@@ -210,6 +170,7 @@ async function handlePreflight(req, res, ctx) {
     version: status.version,
     mockBridge: status.mockBridge,
     connected,
+    observationsConfirmed,
     cdpReachable: status.cdpReachable,
     surface: status.surface,
     ready: readiness?.ready === true,
@@ -219,8 +180,8 @@ async function handlePreflight(req, res, ctx) {
       ? 'Use this single preflight result before executing the command; pass confirmationId only when commandPlan.requiresConfirmation is true.'
       : 'Use preflight before delegation to avoid separate status/readiness/queue/dialog calls.',
     status,
-    readiness: readiness || { ok: false, error: readinessProbe.error, code: readinessProbe.code },
-    queue: queue || { ok: false, error: queueProbe.error, code: queueProbe.code },
+    readiness,
+    queue,
     dialog,
     localQueue: ctx._queueRuntimeSummary(),
     commandPlan,
