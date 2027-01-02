@@ -412,3 +412,21 @@ test('separate gateway suite processes own unique temporary persistence and remo
   assert.equal(fs.existsSync(path.dirname(a)),false);
   assert.equal(fs.existsSync(path.dirname(b)),false);
 });
+
+test('legacy awaiting-review result preview remains a complete grapheme within the existing 500-unit budget',async()=>{
+  const f=fixture();
+  const text='x'.repeat(499)+'🐈 tail';
+  try{
+    f.gateway.driver.delegate=async(_text,opts={})=>{
+      await opts.onSubmitted?.();
+      return {text,stable:true,elapsedMs:2};
+    };
+    const result=await f.call('/api/delegate',{task:'fixture preview',reviewRequired:true});
+    assert.equal(result.status,202);
+    assert.equal(result.data.status,'awaiting_review');
+    assert.equal(result.data.resultPreview,'x'.repeat(499));
+    assert.ok(result.data.resultPreview.isWellFormed());
+    assert.ok(result.data.resultPreview.length<=500);
+    assert.equal(f.gateway.taskQueue.get(result.data.taskId).result.text,text);
+  }finally{f.close();}
+});

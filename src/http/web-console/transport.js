@@ -4,12 +4,14 @@
   const stateApi =
     root?.TraecnConsoleState ||
     (typeof module === 'object' && module.exports ? require('./state') : null);
-  const api = factory(stateApi);
+  const previewApi = typeof module === 'object' && module.exports
+    ? require('../../shared/task-preview') : root?.TraecnTaskPreview;
+  const api = factory(stateApi, previewApi);
   if (typeof module === 'object' && module.exports) module.exports = api;
   if (root) root.TraecnConsoleTransport = api;
 })(
   typeof globalThis === 'object' ? globalThis : this,
-  function createTraecnConsoleTransport(State) {
+  function createTraecnConsoleTransport(State, Preview) {
     'use strict';
 
     const SESSION_TOKEN_KEY = 'traecnclaw.console.token';
@@ -85,7 +87,7 @@
           : '请求过于频繁，请稍后重试。';
       }
       if (error.status === 503) return 'TraeCN 或本机网关暂时不可用。';
-      return safeText(error.message, '请求暂时失败，请稍后重试。').slice(0, 300);
+      return Preview.previewText(safeText(error.message, '请求暂时失败，请稍后重试。'), 300);
     }
 
     function createTokenStore(sessionStore, legacyStore) {
@@ -205,16 +207,14 @@
           try {
             payload = contentType.includes('application/json')
               ? await response.json()
-              : { message: (await response.text()).slice(0, 500) };
+              : { message: Preview.previewText(await response.text(), 500) };
           } catch {
             payload = null;
           }
         }
         if (!response.ok) {
-          const publicMessage = safeText(
-            payload?.message || payload?.error,
-            `HTTP ${response.status}`
-          );
+          const publicMessage = [payload?.message, Preview.displayErrorText(payload?.error)]
+            .map(value => safeText(value)).find(Boolean) || `HTTP ${response.status}`;
           throw new ApiError(publicMessage, {
             status: response.status,
             code: safeText(payload?.code || payload?.error, ''),
@@ -250,8 +250,11 @@
     }
 
     function compactTaskMessage(task) {
-      const text = safeText(task?.message || task?.result?.text || task?.error, '未提供任务摘要');
-      return text.length > 260 ? `${text.slice(0, 257)}…` : text;
+      const text = [task?.message, task?.result?.text, task?.error]
+        .map(value => safeText(value)).find(Boolean) || '未提供任务摘要';
+      return text.length > 260
+        ? Preview.previewText(text, 258, { suffix: '…' })
+        : Preview.wellFormedText(text);
     }
 
     function formattedTime(value) {

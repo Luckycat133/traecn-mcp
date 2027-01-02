@@ -515,3 +515,32 @@ projection recognizes the known complete workbench-only placeholders without
 hiding an ordinary answer that quotes a welcome label; a separately captured
 final summary is not compacted again. None of these presentation changes
 grants a new native ownership or interaction receipt.
+
+### Compact task previews
+
+Task event summaries, message previews, delegate-result previews and Console
+display excerpts use the same presentation-only text helpers. The existing
+UTF-16 unit budgets (200/240/500 and the Console's existing title/diagnostic
+limits) remain bounds, rather than becoming character counts that could
+increase bytes unexpectedly. Prefixes stop before the next complete
+grapheme. Human completion/review previews reserve room for a truncation
+ellipsis; compact wire prefixes retain their existing no-suffix shape.
+Malformed isolated UTF-16 surrogates are replaced only in the preview.
+Modern runtimes use grapheme segmentation; the older-browser fallback keeps
+code points and common combining, flag and joined emoji sequences intact.
+
+Attention event summaries display the observed question or an explicit
+missing-question indication, not an earlier partial result. Failed events
+prefer their recorded error message; ordinary completion summaries retain
+the existing result-first projection. Blank/non-text candidates do not mask a
+usable next candidate. Formatting failure belongs to its own notification
+channel and cannot interrupt delivery to an independently configured channel.
+The full result, full webhook payload, action/confirmation rules, identity
+fields, event IDs, ACK/cursor semantics and notification order are unchanged.
+
+Existing event snapshots remain checksummed over the original stored data.
+Reading an older already-malformed excerpt repairs its display copy without
+rewriting the retained event or altering acknowledgements. New bounded
+summaries use the same v2 event schema and checksum. The Console's existing
+state asset includes the exact shared preview implementation; the asset
+allowlist, CSP and routes are unchanged.

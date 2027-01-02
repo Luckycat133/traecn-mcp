@@ -1,9 +1,11 @@
 (function attachTraecnConsoleState(root, factory) {
   'use strict';
-  const api = factory();
+  const previewApi = typeof module === 'object' && module.exports
+    ? require('../../shared/task-preview') : root?.TraecnTaskPreview;
+  const api = factory(previewApi);
   if (typeof module === 'object' && module.exports) module.exports = api;
   if (root) root.TraecnConsoleState = api;
-})(typeof globalThis === 'object' ? globalThis : this, function createTraecnConsoleState() {
+})(typeof globalThis === 'object' ? globalThis : this, function createTraecnConsoleState(Preview) {
   'use strict';
 
   const STATUS_ALIASES = Object.freeze({
@@ -374,7 +376,7 @@
   function sanitizeDiagnostic(value, depth = 0) {
     if (depth > 3) return '[TRUNCATED]';
     if (value === null || value === undefined) return value;
-    if (typeof value === 'string') return value.slice(0, 500);
+    if (typeof value === 'string') return Preview.previewText(value, 500);
     if (typeof value !== 'object') return value;
     if (Array.isArray(value))
       return value.slice(0, 20).map((item) => sanitizeDiagnostic(item, depth + 1));

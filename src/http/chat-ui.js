@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 
 const WEB_CONSOLE_ROOT = path.join(__dirname, 'web-console');
+const SHARED_PREVIEW_FILE = path.join(__dirname, '../shared/task-preview.js');
 const WEB_CONSOLE_CSP = [
   "default-src 'none'",
   "script-src 'self'",
@@ -29,6 +30,7 @@ const WEB_CONSOLE_ASSETS = new Map([
     '/assets/web-console/state.js',
     {
       files: ['state.js'],
+      sharedFiles: [SHARED_PREVIEW_FILE],
       contentType: 'text/javascript; charset=utf-8',
     },
   ],
@@ -54,7 +56,7 @@ function getWebConsoleAsset(pathname) {
   if (!descriptor) return null;
   const files = descriptor.files || [descriptor.file];
   return {
-    body: files.map(readConsoleFile).join('\n'),
+    body: [...(descriptor.sharedFiles || []).map(file => fs.readFileSync(file, 'utf8')), ...files.map(readConsoleFile)].join('\n'),
     contentType: descriptor.contentType,
   };
 }

@@ -1,5 +1,7 @@
 'use strict';
 
+const { previewText } = require('../../shared/task-preview');
+
 /**
  * One owner for the legacy delegate aliases and the path-scoped session
  * adapter. Direct compatibility responses still support 200 and the original
@@ -118,7 +120,7 @@ function ownedResultResponse(task, result, body) {
     return response({
       taskId:task.taskId,status:task.status,error:task.error || 'Trae returned an incomplete or failed result',
       reviewRequired:task.reviewRequired,followupCount:task.followupTasks.length,
-      ...(result?.text ? {resultPreview:result.text.slice(0,500)} : {}),
+      ...(typeof result?.text === 'string' && result.text ? {resultPreview:previewText(result.text,500)} : {}),
     },504);
   }
   if (task.status === 'cancelled') {
@@ -130,7 +132,7 @@ function ownedResultResponse(task, result, body) {
     message: task.status === 'approval_required' ? 'Trae 结果需要先处理确认弹窗'
       : task.status === 'awaiting_review' ? 'Trae 已完成，等待人工审查'
         : 'Trae 请求由网关继续追踪。用 traecn_task_status 查询进度',
-    resultPreview:(result?.text || '').slice(0,500),
+    resultPreview:previewText(result?.text,500),
   },202);
 }
 

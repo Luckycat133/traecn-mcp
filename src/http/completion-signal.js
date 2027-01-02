@@ -1,5 +1,7 @@
 'use strict';
 
+const { eventSummaryText, firstDisplayText, displayErrorText, previewText, wellFormedText, MISSING_QUESTION } = require('../shared/task-preview');
+
 const {
   formatResult,
   formatReviewRequiredMessage,
@@ -19,14 +21,8 @@ const ATTENTION_EVENTS = new Set([
   'task.approval_required'
 ]);
 
-function eventSummary(task = {}, extra = {}) {
-  return String(
-    task.result?.text
-    || task.result?.question
-    || task.error
-    || extra.message
-    || ''
-  ).replace(/\s+/g, ' ').trim().slice(0, 240);
+function eventSummary(task = {}, extra = {}, eventType = null) {
+  return previewText(eventSummaryText(task, extra, eventType), 240, { singleLine: true });
 }
 
 function durableEvent(taskId, task, eventType, extra) {
@@ -40,7 +36,7 @@ function durableEvent(taskId, task, eventType, extra) {
     sessionId: task.sessionId || null,
     ...(ATTENTION_EVENTS.has(eventType) && task.interactionRequestId
       ? { interactionRequestId: task.interactionRequestId } : {}),
-    summary: eventSummary(task, extra)
+    summary: eventSummary(task, extra, eventType)
   };
 }
 
@@ -49,10 +45,10 @@ function openClawMessage(taskId, task, eventType) {
     return formatReviewRequiredMessage(taskId, task.result, task.followupTasks?.length || 0);
   }
   if (eventType === 'task.approval_required') {
-    return `🤖 Trae 需要处理受限模式或确认弹窗:\nTask ID: ${taskId}\n${task.result?.question || ''}`;
+    return `🤖 Trae 需要处理受限模式或确认弹窗:\nTask ID: ${taskId}\n${wellFormedText(firstDisplayText(task.result?.question, MISSING_QUESTION))}`;
   }
   if (eventType === 'task.completed') return formatResult(task.result);
-  if (eventType === 'task.error') return '❌ Trae 出错: ' + (task.error || 'unknown error');
+  if (eventType === 'task.error') return '❌ Trae 出错: ' + wellFormedText(firstDisplayText(displayErrorText(task.error), displayErrorText(task.result?.error), 'unknown error'));
   if (eventType === 'task.queue_timeout') return '❌ Trae 排队超时（超过限制），请稍后重试或切换模型';
   if (eventType === 'task.cancelled') return `⏹ Trae 任务已取消:\nTask ID: ${taskId}`;
   return null;
@@ -121,14 +117,14 @@ class CompletionSignal {
     }
 
     if (task.chatId) {
-      const message = openClawMessage(taskId, task, eventType);
-      if (message) {
-        try {
-          await this.notifyOpenClaw(task.chatId, message);
-        } catch (error) {
-          delivered = false;
-          this.logger.error('[TaskNotify] OpenClaw failed:', error.message);
-        }
+      try {
+        const message = openClawMessage(taskId, task, eventType);
+        if (message) await this.notifyOpenClaw(task.chatId, message);
+      } catch (error) {
+        // Formatting and delivery belong to this one notification channel.
+        // Neither failure should prevent its independently requested webhook.
+        delivered = false;
+        this.logger.error('[TaskNotify] OpenClaw failed:', error.message);
       }
     }
 

@@ -1,5 +1,7 @@
 'use strict';
 
+const { previewText } = require('../shared/task-preview');
+
 const { resultComparisonText } = require('../shared/result-presentation');
 
 /**
@@ -237,7 +239,7 @@ function keepSubmittedTaskWaitingForOwnedResult(ctx, taskId, task, result, reaso
       ownershipSignals: taskOwnershipSignals(task)
         .map((signal) => signal.text)
         .slice(0, 8),
-      resultPreview: String(result?.text || '').slice(0, 240),
+      resultPreview: previewText(result?.text, 240),
     },
   });
   ctx._syncTaskHistoryMirror(task);

@@ -1,5 +1,7 @@
 'use strict';
 
+const { firstDisplayText, displayErrorText, wellFormedText, previewText, MISSING_QUESTION } = require('../shared/task-preview');
+
 /**
  * Task completion notifiers — the outbound notification channel for
  * finished async tasks: OpenClaw/Telegram push + task webhook delivery
@@ -35,17 +37,17 @@ async function notifyOpenClaw(chatId, message, logPrefix = '[OpenClaw] notify fa
 function formatResult(result) {
   if (!result) return '✅ Trae 完成（无详情）';
   if (result.needsConfirmation || result.needsApproval) {
-    return `🤖 Trae 需要确认:\n${result.question}\n\n输入你的决定继续。`;
+    return `🤖 Trae 需要确认:\n${wellFormedText(firstDisplayText(result.question, MISSING_QUESTION))}\n\n输入你的决定继续。`;
   }
   if (result.error) {
-    return `❌ Trae 出错: ${result.error}`;
+    return `❌ Trae 出错: ${wellFormedText(firstDisplayText(displayErrorText(result.error), '未知错误'))}`;
   }
-  const msg = result.text || result.message || '';
-  return `✅ Trae 完成: ${msg.substring(0, 200)}`;
+  const msg = firstDisplayText(result.text, result.message);
+  return msg ? `✅ Trae 完成: ${previewText(msg, 200, { suffix: '…' })}` : '✅ Trae 完成（无详情）';
 }
 
 function formatReviewRequiredMessage(taskId, result, remainingFollowups = 0) {
-  const preview = String(result?.text || '').trim().replace(/\s+/g, ' ').slice(0, 200);
+  const preview = previewText(result?.text, 200, { singleLine: true, suffix: '…' });
   const suffix = remainingFollowups > 0 ? `\n后续待续任务: ${remainingFollowups}` : '';
   return `📝 Trae 已完成并等待审查:\nTask ID: ${taskId}\n预览: ${preview || '（无文本预览）'}${suffix}\n\n审查通过后再继续后续排队任务。`;
 }

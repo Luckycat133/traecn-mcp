@@ -1,5 +1,7 @@
 'use strict';
 
+const { previewText, wellFormedText } = require('./task-preview');
+
 const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
@@ -256,7 +258,7 @@ class TaskEventStore extends SnapshotStore {
       sessionId: input.sessionId || null,
       ...(typeof input.interactionRequestId === 'string' && input.interactionRequestId
         ? { interactionRequestId: input.interactionRequestId } : {}),
-      summary: String(input.summary || '').slice(0, 240)
+      summary: previewText(input.summary, 240)
     };
   }
 
@@ -294,7 +296,7 @@ class TaskEventStore extends SnapshotStore {
     const events = this.events
       .filter(event => eventSequence(event.eventId) > afterSequence)
       .slice(0, limit)
-      .map(event => ({ ...event }));
+      .map(event => ({ ...event, ...(typeof event.summary === 'string' ? { summary: wellFormedText(event.summary) } : {}) }));
     const lastReturnedSequence = events.length > 0
       ? eventSequence(events[events.length - 1].eventId)
       : afterSequence;
