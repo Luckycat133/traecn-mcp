@@ -15,7 +15,7 @@
   function createTraecnConsoleDialogs(State, Transport) {
     'use strict';
 
-    const { SessionChangedError, formattedTime, safeErrorMessage, taskStatusLabel } = Transport;
+    const { SessionChangedError, formattedTime, formattedDuration, safeErrorMessage, taskStatusLabel } = Transport;
 
     const DIALOG_METHODS = {
       openDialog(dialog, trigger) {
@@ -48,10 +48,13 @@
         const fields = [
           ['状态', taskStatusLabel(task)],
           ['任务 ID', task.taskId],
-          ['创建时间', formattedTime(task.createdAt || task.createdAtMs)],
+          ['创建时间', formattedTime(task.createdAtMs ?? task.createdAt)],
+          ['完成时间', formattedTime(task.completedAt)],
+          ['耗时', formattedDuration(task.elapsed ?? task.result?.elapsedMs)],
           ['Workspace', task.context?.workspace || '未知'],
           ['Model', task.context?.model || '未知'],
           ['Mode', task.context?.mode || '未知'],
+          ['Conversation', task.context?.conversation || '未知'],
         ];
         for (const [label, value] of fields) {
           const field = this.element('div', 'detail-field');
@@ -91,13 +94,14 @@
         try {
           const payload = await this.request(`/api/task/${encodeURIComponent(task.taskId)}`);
           if (!this.isCurrentTaskDetail(view)) return;
+          if (payload?.taskId !== task.taskId) throw new Error('Invalid history detail identity');
           const exact = State.normalizeTask(
             {
               ...payload,
               task: task.message || payload?.task || payload?.message,
-              context: task.context,
+              context: State.normalizeContext(payload,task.context),
             },
-            task
+            task, {authoritative:true}
           );
           if (exact) this.renderTaskDetail(exact, view);
         } catch (error) {
@@ -117,6 +121,7 @@
         try {
           const replay = await this.request(`/api/tasks/${encodeURIComponent(task.taskId)}/replay`);
           if (!current()) return;
+          if (replay?.taskId !== task.taskId) throw new Error('Invalid history replay identity');
           const section = view.replaySection || this.element('section', 'detail-section');
           section.replaceChildren(
             this.element('h3', '', '持久化回放'),

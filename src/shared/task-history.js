@@ -6,6 +6,7 @@ const os = require('os');
 const path = require('path');
 const { SnapshotStore } = require('./snapshot-store');
 const { getEnvWithFallback, parsePositiveInt } = require('./utils');
+const { queryHistory, historyDisplayStatus, historyContext, creationTimestamp, measuredDuration, summarizeReplaySteps } = require('./task-history-read');
 
 const DEFAULT_MAX_HISTORY_SIZE = parsePositiveInt(
   getEnvWithFallback('TRAECN_TASK_HISTORY_MAX_SIZE', 'TRAE_TASK_HISTORY_MAX_SIZE', '1000'),
@@ -450,7 +451,7 @@ class TaskHistoryStore extends SnapshotStore {
       stepId: record.steps.length + 1,
       action,
       timestamp: new Date().toISOString(),
-      duration: details.duration || null,
+      duration: details.duration ?? null,
       success: details.success !== false,
       error: details.error || null,
       details: details.details || {}
@@ -502,85 +503,7 @@ class TaskHistoryStore extends SnapshotStore {
   }
 
   getHistory(options = {}) {
-    const {
-      page = 1,
-      limit = 20,
-      status = null,
-      keyword = null,
-      startDate = null,
-      endDate = null,
-      sessionId = null
-    } = options;
-
-    let results = Array.from(this.tasks.values());
-
-    if (status) {
-      results = results.filter(t => t.status === status);
-    }
-
-    if (keyword) {
-      const kw = keyword.toLowerCase();
-      const escapedKeyword = JSON.stringify(kw).slice(1, -1) !== kw;
-      results = results.filter(t => {
-        // Check the task string first (cheap); only serialize the result
-        // object (expensive) if the task string didn't match.
-        if (t.task && t.task.toLowerCase().includes(kw)) return true;
-        if (t.result) {
-          try {
-            if (JSON.stringify(t.result).toLowerCase().includes(kw)) return true;
-            // Copying visible text should not require JSON-escaping quotes, paths or line breaks.
-            return escapedKeyword && typeof t.result.text === 'string'
-              && t.result.text.toLowerCase().includes(kw);
-          } catch {
-            return false;
-          }
-        }
-        return false;
-      });
-    }
-
-    if (startDate) {
-      const start = new Date(startDate).getTime();
-      results = results.filter(t => new Date(t.createdAt).getTime() >= start);
-    }
-
-    if (endDate) {
-      const end = new Date(endDate).getTime();
-      results = results.filter(t => new Date(t.createdAt).getTime() <= end);
-    }
-
-    if (sessionId) {
-      results = results.filter(t => t.sessionId === sessionId);
-    }
-
-    results.sort((a, b) => compareTaskCreation(b, a));
-
-    const total = results.length;
-    const totalPages = Math.ceil(total / limit);
-    const offset = (page - 1) * limit;
-    const items = results.slice(offset, offset + limit);
-
-    return {
-      tasks: items.map(t => ({
-        taskId: t.taskId,
-        sessionId: t.sessionId,
-        task: t.task,
-        status: t.status,
-        createdAt: t.createdAt,
-        completedAt: t.completedAt,
-        elapsedMs: t.elapsedMs,
-        stepCount: t.steps.length,
-        hasResult: t.result !== null
-      })),
-      pagination: {
-        page,
-        limit,
-        total,
-        totalPages,
-        hasNext: page < totalPages,
-        hasPrev: page > 1
-      }
-    };
+    return queryHistory(this.tasks.values(), options);
   }
 
   getReplay(taskId) {
@@ -592,9 +515,12 @@ class TaskHistoryStore extends SnapshotStore {
       sessionId: record.sessionId,
       task: record.task,
       status: record.status,
+      displayStatus: historyDisplayStatus(record),
+      context: historyContext(record),
       createdAt: record.createdAt,
+      createdAtMs: creationTimestamp(record),
       completedAt: record.completedAt,
-      elapsedMs: record.elapsedMs,
+      elapsedMs: measuredDuration(record.elapsedMs),
       result: record.result,
       steps: record.steps.map(step => ({
         action: step.action,
@@ -604,12 +530,7 @@ class TaskHistoryStore extends SnapshotStore {
         error: step.error,
         details: step.details
       })),
-      summary: {
-        totalSteps: record.steps.length,
-        successfulSteps: record.steps.filter(s => s.success).length,
-        failedSteps: record.steps.filter(s => !s.success).length,
-        totalDuration: record.steps.reduce((sum, s) => sum + (s.duration || 0), 0)
-      }
+      summary: summarizeReplaySteps(record.steps)
     };
   }
 

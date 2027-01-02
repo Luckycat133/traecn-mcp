@@ -1168,6 +1168,189 @@ asyncTest('a connecting socket has fallback polling and a replaced reconnect tim
   controller.stopRealtime();
 });
 
+
+asyncTest('console scroll follows the real archive cursor through inserted and expired rows',async()=>{
+  const {TaskHistoryStore}=require('../../shared/task-history');
+  const {handleTasksHistory}=require('../handlers/tasks');
+  class MemoryHistory extends TaskHistoryStore{_initPersistence(){} _scheduleCleanup(){} _persist(){}}
+  const store=new MemoryHistory();
+  for(let i=1;i<=45;i++)store.ensureTask('row-'+i,'Example '+i,{createdAtMs:1000+i,status:'completed'});
+  const {controller}=controllerDouble(()=>response(200,{}));
+  const urls=[];
+  controller.request=async url=>{
+    urls.push(url);
+    let output;
+    handleTasksHistory({url,headers:{host:'127.0.0.1'}},{},{taskHistoryStore:store,_json(_req,_res,payload){output=payload;}});
+    return output;
+  };
+  await controller.loadHistory(1,false);
+  store.ensureTask('new','Newest',{createdAtMs:2000,status:'completed'});
+  store.tasks.delete('row-45');
+  store.tasks.delete('row-26'); // expiry of the exact cursor anchor
+  await controller.loadHistory(2,true);
+  await controller.loadHistory(3,true);
+  assert.deepEqual(controller.state.history.items.map(row=>row.taskId),Array.from({length:45},(_,i)=>'row-'+(45-i)));
+  assert.match(urls[1],/[?&]cursor=./);
+  assert.equal(controller.state.history.pagination.hasNext,false);
+});
+asyncTest('a malformed successful history response cannot replace the last good page',async()=>{
+  const {controller}=controllerDouble(()=>response(200,{}));
+  controller.request=async()=>({tasks:[{taskId:'known',status:'completed'}],pagination:{hasNext:true}});
+  await controller.loadHistory(1,false);
+  controller.request=async()=>({tasks:null,pagination:{hasNext:false}});
+  await controller.loadHistory(2,true);
+  assert.equal(controller.historyPage,1);
+  assert.deepEqual(controller.state.history.items.map(row=>row.taskId),['known']);
+  assert.equal(controller.state.history.failed,true);
+  assert.equal(controller.state.history.pagination.hasNext,true);
+});
+asyncTest('an initial history failure is not an empty successful archive',async()=>{
+  const {controller}=controllerDouble(()=>response(200,{}));
+  controller.request=async()=>null;
+  await controller.loadHistory(1,false);
+  assert.equal(controller.state.history.loaded,false);
+  assert.equal(controller.state.history.failed,true);
+});
+asyncTest('archive-only results are removed by an explicit refresh but live results remain',async()=>{
+  const {controller}=controllerDouble(()=>response(200,{}));
+  controller.dispatch({type:'UPSERT_TASK',task:{taskId:'live',status:'done',result:{text:'Live'}}});
+  controller.request=async()=>({tasks:[{taskId:'archived',status:'completed'}],pagination:{hasNext:false}});
+  await controller.loadHistory(1,false);
+  assert.deepEqual(Object.keys(controller.state.tasks),['live']);
+  assert.deepEqual(new Set(stateApi.selectTerminalTasks(controller.state).map(t=>t.taskId)),new Set(['live','archived']));
+  controller.request=async()=>({tasks:[],pagination:{hasNext:false}});
+  await controller.loadHistory(1,false);
+  assert.deepEqual(stateApi.selectTerminalTasks(controller.state).map(t=>t.taskId),['live']);
+});
+asyncTest('a completion does not collapse a user-expanded archive',async()=>{
+  const {controller}=controllerDouble(()=>response(200,{}));
+  const writes=[];
+  controller.request=async url=>{
+    writes.push(url);
+    if(url.startsWith('/api/task/')){
+      return {taskId:'live',status:'done',result:{text:'Finished'}};
+    }
+    const page=Number(new URL(url,'http://127.0.0.1').searchParams.get('page'));
+    return {tasks:[{taskId:'history-'+page,status:'completed'}],pagination:{hasNext:page===1}};
+  };
+  await controller.loadHistory(1,false);
+  await controller.loadHistory(2,true);
+  controller.dispatch({type:'UPSERT_TASK',task:{taskId:'live',status:'executing'}});
+  await controller.fetchTask('live');
+  assert.equal(controller.historyPage,2);
+  assert.deepEqual(controller.state.history.items.map(t=>t.taskId),['history-1','history-2']);
+  assert.equal(controller.state.history.newerAvailable,true);
+  assert.equal(writes.filter(url=>url.startsWith('/api/tasks/history')).length,2);
+});
+asyncTest('known historical detail context is not hidden by an empty local context',async()=>{
+  const {controller}=controllerDouble(()=>response(200,{}));
+  controller.dispatch({type:'UPSERT_TASK',task:{taskId:'row',status:'done'}});
+  controller.request=async()=>({taskId:'row',status:'done',fromHistory:true,metadata:{projectPath:'/example/project',currentModel:'Actual',mode:'solo'}});
+  await controller.fetchTask('row');
+  assert.equal(controller.state.tasks.row.context.workspace,'/example/project');
+  assert.equal(controller.state.tasks.row.context.model,'Actual');
+});
+asyncTest('a wrong history detail or replay identity cannot replace the open archive view',async()=>{
+  const ui=detailHarness();
+  ui.open('A');
+  ui.reads[0].resolve({taskId:'B',status:'done',result:{text:'other detail'}});
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.doesNotMatch(ui.body(),/other detail|任务 ID B/);
+  const replay=ui.replay();
+  ui.reads[1].resolve({taskId:'B',result:{text:'other replay'}});
+  await replay;
+  assert.doesNotMatch(ui.body(),/other replay/);
+  assert.equal(ui.controller.state.ui.notices[0].title,'回放不可用');
+});
+asyncTest('archived detail shows exact context, known zero elapsed and preserved result layout',async()=>{
+  const ui=detailHarness();
+  ui.open('A');
+  ui.reads[0].resolve({taskId:'A',status:'done',fromHistory:true,elapsed:0,metadata:{projectPath:'/example/work',currentModel:'Actual'},result:{text:'  indented\n'}});
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.match(ui.body(),/\/example\/work/);
+  assert.match(ui.body(),/Actual/);
+  assert.match(ui.body(),/耗时.*0 ms/);
+  assert.match(ui.body(),/  indented\n/);
+});
+
+
+asyncTest('an archive detail with a known effective model replaces only stale local presentation context',async()=>{
+  const {controller}=controllerDouble(()=>response(200,{}));
+  controller.dispatch({type:'UPSERT_TASK',task:{taskId:'row',status:'done',context:{workspace:'/old/work',model:'Old selection',conversation:'Retained'}}});
+  controller.request=async()=>({taskId:'row',status:'done',fromHistory:true,metadata:{projectPath:'/example/work',currentModel:'Actual'}});
+  await controller.fetchTask('row');
+  assert.equal(controller.state.tasks.row.context.workspace,'/example/work');
+  assert.equal(controller.state.tasks.row.context.model,'Actual');
+  assert.equal(controller.state.tasks.row.context.conversation,'Retained');
+});
+asyncTest('a later archive refresh aborts the obsolete continuation transport',async()=>{
+  const {controller}=controllerDouble(()=>response(200,{}));
+  controller.dispatch({type:'HISTORY',page:{tasks:[{taskId:'row',status:'completed'}],pagination:{hasNext:true}}});
+  const calls=[];
+  controller.request=(url,options)=>new Promise(resolve=>calls.push({url,signal:options.signal,resolve}));
+  const append=controller.loadHistory(2,true);
+  const fresh=controller.loadHistory(1,false);
+  assert.equal(calls[0].signal?.aborted,true);
+  calls[1].resolve({tasks:[{taskId:'latest',status:'completed'}],pagination:{hasNext:false}});
+  calls[0].resolve({tasks:[{taskId:'obsolete',status:'completed'}],pagination:{hasNext:false}});
+  await Promise.all([append,fresh]);
+  assert.deepEqual(controller.state.history.items.map(t=>t.taskId),['latest']);
+});
+asyncTest('a terminal archived detail without prompt does not permanently label a task with a status sentence',async()=>{
+  const {controller}=controllerDouble(()=>response(200,{}));
+  controller.request=async url=>url.startsWith('/api/task/')
+    ? {taskId:'row',status:'done',fromHistory:true,message:'任务已从活跃队列移至历史记录'}
+    : {tasks:[{taskId:'row',status:'completed',task:'Original archive prompt'}],pagination:{hasNext:false}};
+  await controller.fetchTask('row');
+  await controller.loadHistory(1,false);
+  const display=stateApi.selectTerminalTasks(controller.state)[0];
+  assert.equal(display.message,'Original archive prompt');
+});
+test('history list loading/error/ready presentation stays honest and follows pending state',()=>{
+  const {controller}=controllerDouble(()=>response(200,{}));
+  const element=(_tag,_className,text='')=>({
+    text,attrs:{},children:[],disabled:false,
+    replaceChildren(...nodes){this.children=nodes;},
+    append(...nodes){this.children.push(...nodes);},
+    setAttribute(name,value){this.attrs[name]=value;}
+  });
+  controller.element=element;
+  controller.button=()=>element();
+  const list=element(), health=element(),more=element();
+  Object.assign(controller.refs,{'history-list':list,'history-health':health,'load-more-history':more});
+  controller.dispatch({type:'HISTORY_LOADING'});
+  controller.renderHistory();
+  assert.equal(list.attrs['aria-busy'],'true');
+  assert.match(health.textContent,/加载中/);
+  assert.equal(more.disabled,true);
+  controller.dispatch({type:'HISTORY_FAILED'});
+  controller.renderHistory();
+  assert.match(list.children[0].text,/加载失败/);
+  controller.dispatch({type:'HISTORY',page:{tasks:[{taskId:'q',status:'failed',displayStatus:'queue_timeout'}],pagination:{hasNext:true}}});
+  controller.renderHistory();
+  const text=node=>[node.text,...node.children.map(text)].join(' ');
+  assert.match(text(list),/排队超时/);
+  assert.equal(more.disabled,false);
+});
+
+
+test('unrelated task updates do not rebuild the opened archive row DOM',()=>{
+  const {controller}=controllerDouble(()=>response(200,{}));
+  const element=()=>({children:[],replaceChildren(...nodes){this.children=nodes;},append(...nodes){this.children.push(...nodes);},setAttribute(){}});
+  controller.element=element;
+  controller.button=element;
+  const list=element();
+  Object.assign(controller.refs,{'history-list':list,'history-health':element(),'load-more-history':element()});
+  controller.dispatch({type:'HISTORY',page:{tasks:[{taskId:'row',status:'completed'}]}});
+  controller.renderHistory();
+  const first=list.children[0];
+  controller.dispatch({type:'UPSERT_TASK',task:{taskId:'other',status:'executing'}});
+  controller.renderHistory();
+  assert.strictEqual(list.children[0],first);
+});
+
 (async () => {
   await pendingAsyncTests();
   summary();

@@ -53,12 +53,18 @@
   }
 
   function asNumber(value, fallback = null) {
+    if (value === null) return null;
+    if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return fallback;
     const normalized = Number(value);
     return Number.isFinite(normalized) ? normalized : fallback;
   }
 
+  function displayText(...values) {
+    return values.find(value => typeof value === 'string' && value.trim()) ?? null;
+  }
+
   function toTimestamp(value, fallback = 0) {
-    if (typeof value === 'number' && Number.isFinite(value)) return value;
+    if (typeof value === 'number' && Number.isFinite(new Date(value).getTime())) return value;
     if (typeof value === 'string' && value) {
       const parsed = Date.parse(value);
       if (Number.isFinite(parsed)) return parsed;
@@ -68,7 +74,7 @@
 
   function normalizeStatus(status, fallback = 'unknown') {
     const value = asString(status, fallback);
-    return STATUS_ALIASES[value] || value;
+    return hasOwn(STATUS_ALIASES, value) ? STATUS_ALIASES[value] : value;
   }
 
   function isTerminalStatus(status) {
@@ -109,6 +115,7 @@
   }
 
   function normalizeContext(payload, previous = {}) {
+    previous = asObject(previous);
     const value = asObject(payload);
     const explicit = asObject(value.context);
     const metadata = asObject(value.metadata);
@@ -120,10 +127,11 @@
       ),
       model: asString(
         explicit.model ||
-          value.model ||
           value.currentModel ||
+          metadata.currentModel ||
+          value.model ||
           value.desiredModel ||
-          metadata.currentModel,
+          metadata.model,
         previous.model || null
       ),
       mode: asString(explicit.mode || value.mode || metadata.mode, previous.mode || null),
@@ -131,6 +139,8 @@
         explicit.conversation ||
           value.conversation ||
           value.conversationId ||
+          soloChat.sessionId ||
+          metadata.conversationId ||
           soloChat.titleIncludes ||
           soloChat.textIncludes,
         previous.conversation || null
@@ -145,16 +155,27 @@
     if (typeof explicit === 'string') {
       return { text: explicit, stable: null, elapsedMs: null, timedOut: false };
     }
+    const prior = asObject(previous);
     const result = asObject(explicit);
     return {
-      ...asObject(previous),
+      ...prior,
       ...result,
-      text: asString(result.text, asString(asObject(previous).text, '')) || '',
-      stable:
-        typeof result.stable === 'boolean' ? result.stable : (asObject(previous).stable ?? null),
-      elapsedMs: asNumber(result.elapsedMs, asNumber(asObject(previous).elapsedMs)),
-      timedOut: result.timedOut === true,
+      text: hasOwn(result,'text')
+        ? (typeof result.text === 'string' ? result.text : '')
+        : (typeof prior.text === 'string' ? prior.text : ''),
+      stable: hasOwn(result,'stable')
+        ? (typeof result.stable === 'boolean' ? result.stable : null) : prior.stable ?? null,
+      elapsedMs: hasOwn(result,'elapsedMs') ? asNumber(result.elapsedMs) : asNumber(prior.elapsedMs),
+      timedOut: hasOwn(result,'timedOut') ? result.timedOut === true : prior.timedOut === true,
     };
+  }
+
+  // Archive display labels may be more precise than legacy stored status, but
+  // they never reclassify the lifecycle state used by actions/subscriptions.
+  function displayStatusFor(status, candidate) {
+    if ((status === 'error' && candidate === 'queue_timeout') ||
+        (status === 'cancelled' && candidate === 'review_rejected')) return candidate;
+    return status;
   }
 
   function explicitInteractionIdentity(payload) {
@@ -239,8 +260,11 @@
 
     const createdAt = hasOwn(value, 'createdAt')
       ? value.createdAt
-      : prior.createdAt || value.timestamp || null;
-    const createdAtMs = toTimestamp(createdAt, asNumber(value.createdAtMs, prior.createdAtMs || 0));
+      : prior.createdAt ?? value.timestamp ?? null;
+    const createdAtMs = hasOwn(value,'createdAtMs')
+      ? toTimestamp(asNumber(value.createdAtMs), toTimestamp(createdAt,null))
+      : hasOwn(value,'createdAt') || !previous
+        ? toTimestamp(createdAt,null) : prior.createdAtMs ?? toTimestamp(createdAt,null);
     const identity = explicitInteractionIdentity(value);
     const priorIdentity = prior.interactionRequestId || prior.interaction?.interactionRequestId || null;
     const interactionRequestId = pending || !isAttentionStatus(status) ? null
@@ -249,24 +273,24 @@
     const identityChanged = interactionRequestId !== priorIdentity;
     const resetResult = authoritative || identityChanged || (snapshotUpdate && status !== prior.status);
     const result = pending ? null : normalizeResult(value, resetResult ? null : prior.result || null);
-    const message = asString(
-      value.task || value.message || value.title || value.summary,
-      prior.message || null
-    );
+    const message = displayText(value.task, value.message, value.title, value.summary, prior.message);
     const error = pending ? null : hasOwn(value, 'error')
-      ? asString(value.error || asObject(value.error).message)
+      ? displayText(value.error, asObject(value.error).message)
       : resetResult ? null : prior.error || null;
 
     return {
       ...prior,
       taskId,
       status,
+      displayStatus: displayStatusFor(status, value.displayStatus ?? prior.displayStatus ?? prior.status),
+      fromHistory: value.fromHistory === true || (!snapshotUpdate && prior.fromHistory === true),
       message,
       createdAt,
       createdAtMs,
-      completedAt: hasOwn(value, 'completedAt') ? value.completedAt : prior.completedAt || null,
-      elapsed: asNumber(value.elapsed, prior.elapsed || null),
-      progress: asNumber(value.progress, prior.progress || null),
+      completedAt: hasOwn(value, 'completedAt') ? value.completedAt : prior.completedAt ?? null,
+      elapsed: hasOwn(value,'elapsed') ? asNumber(value.elapsed)
+        : hasOwn(value,'elapsedMs') ? asNumber(value.elapsedMs) : prior.elapsed ?? null,
+      progress: hasOwn(value,'progress') ? asNumber(value.progress) : prior.progress ?? null,
       result,
       error,
       statePersistencePending,
@@ -293,9 +317,9 @@
     if (!task) return null;
     return {
       ...task,
-      status: normalizeStatus(payload.status, task.status),
-      hasResult: payload.hasResult === true || Boolean(task.result),
-      stepCount: asNumber(payload.stepCount, 0),
+      fromHistory: true,
+      hasResult: hasOwn(payload,'hasResult') ? payload.hasResult === true : Boolean(task.result),
+      stepCount: asNumber(payload.stepCount, 0) ?? 0,
       sessionId: asString(payload.sessionId),
     };
   }
@@ -321,6 +345,9 @@
         items: [],
         pagination: null,
         loaded: false,
+        loading: false,
+        failed: false,
+        newerAvailable: false,
       },
       ui: {
         notices: [],
@@ -444,25 +471,31 @@
         delete tasks[taskId];
         return { ...state, tasks };
       }
+      case 'HISTORY_LOADING':
+        return { ...state, history: { ...state.history, loading: true, failed: false } };
+      case 'HISTORY_IDLE':
+        return { ...state, history: { ...state.history, loading: false } };
+      case 'HISTORY_FAILED':
+        return { ...state, history: { ...state.history, loading: false, failed: true } };
+      case 'HISTORY_DIRTY':
+        return { ...state, history: { ...state.history, newerAvailable: true } };
       case 'HISTORY': {
         const page = asObject(input.page);
         const incoming = (Array.isArray(page.tasks) ? page.tasks : [])
           .map(normalizeHistoryItem)
           .filter(Boolean);
-        const items =
-          input.append === true
-            ? Array.from(
-                new Map(
-                  [...state.history.items, ...incoming].map((item) => [item.taskId, item])
-                ).values()
-              )
-            : incoming;
+        const items = Array.from(new Map([
+          ...(input.append === true ? state.history.items : []), ...incoming,
+        ].map(item => [item.taskId,item])).values());
         return {
           ...state,
           history: {
             items,
             pagination: asObject(page.pagination),
             loaded: true,
+            loading: false,
+            failed: false,
+            newerAvailable: input.newerAvailable === true || (input.append === true && state.history.newerAvailable),
           },
         };
       }
@@ -588,32 +621,59 @@
     return state;
   }
 
+  function withHistoryDisplay(task, history) {
+    if (!task) return history || null;
+    if (!history) return task;
+    return {
+      ...task,
+      message: displayText(task.message, history.message),
+      context: normalizeContext({context:task.context},history.context),
+      displayStatus: displayStatusFor(task.status, task.fromHistory && task.displayStatus === task.status
+        ? history.displayStatus : task.displayStatus),
+    };
+  }
+
+  function historyDisplayTask(state, taskId) {
+    return withHistoryDisplay(state.tasks[taskId], state.history.items.find(item => item.taskId === taskId));
+  }
+
   function sortedTasks(state) {
-    return Object.values(asObject(state?.tasks)).sort((left, right) => {
+    const current = asObject(state?.tasks);
+    const history = new Map((state?.history?.items || []).map(item=>[item.taskId,item]));
+    const historyRank = new Map(Array.from(history.keys(), (id,index)=>[id,index]));
+    // Archive summaries do not become a second copy in the live task map.
+    // A live record always owns lifecycle state, even if a history row lags.
+    const tasks = Object.values(current).map(task=>withHistoryDisplay(task,history.get(task.taskId)));
+    for (const item of history.values()) {
+      if (!hasOwn(current,item.taskId) && isTerminalStatus(item.status) && !isPersistencePending(item)) tasks.push(item);
+    }
+    return tasks.sort((left, right) => {
       const priority = (STATUS_PRIORITY[left.status] ?? 99) - (STATUS_PRIORITY[right.status] ?? 99);
       if (priority !== 0) return priority;
-      if (isTerminalStatus(left.status)) return (right.createdAtMs || 0) - (left.createdAtMs || 0);
-      return (left.createdAtMs || 0) - (right.createdAtMs || 0);
+      const time = isTerminalStatus(left.status)
+        ? (right.createdAtMs ?? -Infinity) - (left.createdAtMs ?? -Infinity)
+        : (left.createdAtMs ?? Infinity) - (right.createdAtMs ?? Infinity);
+      if (time) return time;
+      if (historyRank.has(left.taskId) || historyRank.has(right.taskId)) {
+        return (historyRank.get(left.taskId) ?? Infinity)-(historyRank.get(right.taskId) ?? Infinity);
+      }
+      return left.taskId < right.taskId ? -1 : left.taskId > right.taskId ? 1 : 0;
     });
   }
 
-  function selectAttentionTasks(state) {
-    return sortedTasks(state).filter(
-      (task) => isAttentionStatus(task.status) && !isPersistencePending(task)
-    );
+  function selectTaskGroups(state) {
+    const attention = [], active = [], terminal = [];
+    for (const task of sortedTasks(state)) {
+      if (isTerminalStatus(task.status)) terminal.push(task);
+      else if (isAttentionStatus(task.status) && !isPersistencePending(task)) attention.push(task);
+      else if (isActiveStatus(task.status)) active.push(task);
+    }
+    return {attention, active, terminal};
   }
 
-  function selectActiveTasks(state) {
-    return sortedTasks(state).filter(
-      (task) =>
-        isActiveStatus(task.status) &&
-        (!isAttentionStatus(task.status) || isPersistencePending(task))
-    );
-  }
-
-  function selectTerminalTasks(state) {
-    return sortedTasks(state).filter((task) => isTerminalStatus(task.status));
-  }
+  function selectAttentionTasks(state) { return selectTaskGroups(state).attention; }
+  function selectActiveTasks(state) { return selectTaskGroups(state).active; }
+  function selectTerminalTasks(state) { return selectTaskGroups(state).terminal; }
 
   return {
     ACTIVE_STATUSES,
@@ -624,6 +684,8 @@
     TERMINAL_STATUSES,
     classifySocketEvent,
     createInitialState,
+    displayStatusFor,
+    historyDisplayTask,
     isActiveStatus,
     isAttentionStatus,
     isPersistencePending,
@@ -638,6 +700,7 @@
     selectActiveTasks,
     selectAttentionTasks,
     selectTerminalTasks,
+    selectTaskGroups,
     sortedTasks,
   };
 });

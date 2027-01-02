@@ -11,6 +11,7 @@ const checkpoints = require('../interaction-checkpoint');
 const { visibleInteractionMatches } = checkpoints;
 const {withUiTurnAdmission,ensureRequestActive,ensureGatewayActive}=require('../ui-turn-ownership');
 const { withoutTaskTrace } = require('../../shared/utils');
+const { historyResultPayload } = require('../../shared/task-history-read');
 const { cleanAssistantResultText } = require('../../cdp/dom-handlers/response-collection');
 
 /**
@@ -146,7 +147,7 @@ async function handleTaskStatus(req, res, ctx, taskId) {
     if (historyTask) {
       const responseTask = {
         ...historyTask,
-        result: historyTask.result ? { ...historyTask.result } : historyTask.result
+        result: historyResultPayload(historyTask.result)
       };
       const snapshot = String(responseTask.result?.text || '');
       if (/新任务[\s\S]{0,80}资源管理器|一切就绪，只等你动手/.test(snapshot)) {

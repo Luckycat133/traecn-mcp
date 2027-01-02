@@ -19,6 +19,7 @@
 
 const { URL } = require('url');
 const { parsePositiveInt, withoutTaskTrace } = require('../../shared/utils');
+const { HistoryCursorError } = require('../../shared/task-history-read');
 
 const ROUTES = [
   { method: 'GET', path: '/api/tasks/history', handler: '_handleTasksHistory', requiresAuth: true, requiresRateLimit: true, requiresBody: false },
@@ -37,10 +38,16 @@ function handleTasksHistory(req, res, ctx) {
   const endDate = parsedUrl.searchParams.get('endDate') || null;
   const sessionId = parsedUrl.searchParams.get('sessionId') || null;
 
-  const result = ctx.taskHistoryStore.getHistory({
-    page, limit, status, keyword, startDate, endDate, sessionId
-  });
-  ctx._json(req, res, result);
+  try {
+    const result = ctx.taskHistoryStore.getHistory({
+      page, limit, status, keyword, startDate, endDate, sessionId,
+      ...(parsedUrl.searchParams.has('cursor') ? { cursor: parsedUrl.searchParams.get('cursor') } : {}),
+    });
+    ctx._json(req, res, result);
+  } catch (error) {
+    if (!(error instanceof HistoryCursorError)) throw error;
+    return ctx._json(req, res, { error: error.code, message: error.message }, 400);
+  }
 }
 
 function handleTasksHistoryClear(req, res, ctx) {

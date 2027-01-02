@@ -21,8 +21,13 @@ function buildHistoryAndBatchPaths() {
           queryParam('status'),
           queryParam('keyword'),
           queryParam('sessionId'),
+          queryParam('startDate'),
+          queryParam('endDate'),
+          queryParam('cursor', {type:'string'}, {
+            description:'Optional stable creation-order continuation. Send an empty cursor on the first page and pagination.nextCursor with the same filters for subsequent pages; newer rows require a refresh.',
+          }),
         ],
-        responses: descResponses({ '200': 'Paginated task history' }),
+        responses: descResponses({ '200': 'Paginated task history, with nextCursor when requested', '400': 'Invalid history cursor; refresh and retry' }),
       }),
       delete: {
         summary: 'Clear task history',

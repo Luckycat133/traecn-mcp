@@ -42,7 +42,8 @@
         if (task.interactionResolutionPending) return task.interactionRecoveryRequired ? '交互确认待恢复' : '交互等待存储确认';
         return '等待保存状态';
       }
-      return STATUS_LABELS[task.status] || task.status;
+      const status = State.displayStatusFor(task.status,task.displayStatus);
+      return STATUS_LABELS[status] || status;
     }
 
     class ApiError extends Error {
@@ -255,17 +256,25 @@
 
     function formattedTime(value) {
       const timestamp = typeof value === 'number' ? value : Date.parse(value || '');
-      if (!Number.isFinite(timestamp)) return '时间未知';
+      const date = new Date(timestamp);
+      if (!Number.isFinite(date.getTime())) return '时间未知';
       try {
-        return new Date(timestamp).toLocaleString('zh-CN', {
+        return date.toLocaleString('zh-CN', {
+          year: 'numeric',
           month: '2-digit',
           day: '2-digit',
           hour: '2-digit',
           minute: '2-digit',
         });
       } catch {
-        return new Date(timestamp).toISOString();
+        return date.toISOString();
       }
+    }
+
+    function formattedDuration(value) {
+      if (!Number.isFinite(value) || value < 0) return '未知';
+      if (value < 1000) return `${value} ms`;
+      return `${(value / 1000).toFixed(2)} s`;
     }
 
     function basename(pathValue) {
@@ -291,6 +300,7 @@
       createTokenStore,
       encodeUtf8Base64Url,
       formattedTime,
+      formattedDuration,
       listFromModels,
       reconnectDelay,
       safeErrorMessage,

@@ -98,6 +98,7 @@
         this.startedAt = Date.now();
         this.historyPage = 1;
         this.historyRequest = null;
+        this.historyRevision = 0;
         this.taskDrafts = new Map();
         this.subscribedTaskIds = new Set();
         this.socketTaskSubscriptionLimit = null;
@@ -112,6 +113,9 @@
         this.sessionVersion += 1;
         this.hydrationAbort?.abort();
         this.hydrationAbort = null;
+        this.historyRequest?.abort.abort();
+        this.historyRequest = null;
+        this.state = State.reduceState(this.state,{type:'HISTORY_IDLE'});
         this.submissionInFlight = false;
         this.sessionAbort.abort();
         this.sessionAbort = new AbortController();
@@ -153,6 +157,7 @@
 
       lockProtected() {
         this.resetSession();
+        this.historyPage = 1;
         this.storage.clear();
         this.token = '';
         this.api.setToken('');
@@ -284,6 +289,7 @@
       disconnect() {
         this.disconnectedByUser = true;
         this.resetSession();
+        this.historyPage = 1;
         this.storage.clear();
         this.token = '';
         this.api.setToken('');
@@ -441,52 +447,78 @@
         });
       }
 
-      mergeHistoryTasks(items) {
-        const historyItems = Array.isArray(items) ? items : [];
-        for (const item of terminalHistoryTasks(historyItems)) {
-          if (this.state.tasks[item.taskId] || State.isPersistencePending(item)) continue;
-          this.state = State.reduceState(this.state, { type: 'UPSERT_TASK', task: item });
+      validateHistoryPage(payload, cursor, page) {
+        if (!payload || !Array.isArray(payload.tasks) ||
+            payload.tasks.some(item=>!item || typeof item.taskId !== 'string' || !item.taskId.trim() ||
+              typeof item.status !== 'string' || !item.status.trim())) {
+          throw new Error('Invalid history page');
         }
-        for (const item of historyItems) {
-          if (!item?.taskId || !this.state.tasks[item.taskId]) continue;
-          const current = this.state.tasks[item.taskId];
-          this.state = State.reduceState(this.state, {
-            type: 'UPSERT_TASK',
-            task: {
-              taskId: item.taskId,
-              task: current.message || item.task || item.message,
-              context: current.context,
-              stale: current.stale,
-              revision: current._revision,
-            },
-          });
+        const pagination = payload.pagination ?? {};
+        if (!pagination || typeof pagination !== 'object' || Array.isArray(pagination) ||
+            ('hasNext' in pagination && typeof pagination.hasNext !== 'boolean') ||
+            ('page' in pagination && pagination.page !== page)) {
+          throw new Error('Invalid history pagination');
         }
-        this.render();
+        const hasCursor = Object.hasOwn(pagination,'nextCursor');
+        if ((cursor && !hasCursor) || (hasCursor &&
+            (pagination.hasNext === true
+              ? typeof pagination.nextCursor !== 'string' || !pagination.nextCursor ||
+                pagination.nextCursor === cursor || payload.tasks.length === 0
+              : pagination.nextCursor !== null))) {
+          throw new Error('Invalid history continuation');
+        }
+        return { ...payload, pagination: { ...pagination, hasNext: pagination.hasNext === true } };
       }
 
       async loadHistory(page, append, { hydration = false, signal } = {}) {
         if (this.state.connection.auth !== 'ready' || signal?.aborted) return;
         const sessionVersion = this.sessionVersion;
-        if (append && (page !== this.historyPage + 1 ||
+        if (append && (page !== this.historyPage + 1 || !this.state.history.pagination?.hasNext ||
           this.historyRequest?.sessionVersion === sessionVersion)) return;
-        const request = { sessionVersion };
+        const cursor = append ? this.state.history.pagination?.nextCursor : '';
+        this.historyRequest?.abort.abort();
+        const abort = new AbortController();
+        const readSignal = signal ? AbortSignal.any([signal,abort.signal]) : abort.signal;
+        const request = { sessionVersion, append, abort, revision:this.historyRevision };
         this.historyRequest = request;
         const isCurrent = () => this.historyRequest === request &&
           this.sessionVersion === sessionVersion && this.state.connection.auth === 'ready' &&
-          !signal?.aborted;
+          !readSignal.aborted;
+        this.dispatch({type:'HISTORY_LOADING'});
         try {
-          const payload = await this.request(`/api/tasks/history?page=${page}&limit=20`, { signal });
+          // The first request opts into the stable cursor protocol. Older
+          // gateways ignore it and return legacy offset pagination, which we
+          // continue to support until that archive is explicitly refreshed.
+          const continuation = !append || cursor ? '&cursor='+encodeURIComponent(cursor || '') : '';
+          const payload = await this.request(`/api/tasks/history?page=${page}&limit=20${continuation}`, { signal:readSignal });
           if (!isCurrent()) return;
+          const valid = this.validateHistoryPage(payload, cursor, page);
           this.historyPage = page;
-          this.dispatch({ type: 'HISTORY', page: payload, append });
-          this.mergeHistoryTasks(payload?.tasks || []);
+          this.dispatch({ type: 'HISTORY', page: valid, append,
+            newerAvailable: request.revision !== this.historyRevision });
         } catch (error) {
           if (!isCurrent() || error instanceof SessionChangedError) return;
+          this.dispatch({type:'HISTORY_FAILED'});
           if (hydration) this.handleHydrationError('history', error);
           else this.notice('history-failed', 'warning', '历史加载失败', safeErrorMessage(error));
         } finally {
-          if (this.historyRequest === request) this.historyRequest = null;
+          if (this.historyRequest === request) {
+            this.historyRequest = null;
+            if (this.state.history.loading && this.sessionVersion === sessionVersion &&
+                this.state.connection.auth === 'ready') this.dispatch({type:'HISTORY_IDLE'});
+          }
         }
+      }
+
+      refreshHistoryAfterTask() {
+        this.historyRevision++;
+        // A background completion must not collapse a user's expanded
+        // archive or replace a continuation already in flight.
+        if (this.historyPage > 1 || this.historyRequest?.append) {
+          this.dispatch({type:'HISTORY_DIRTY'});
+          return;
+        }
+        return this.loadHistory(1,false);
       }
 
       realtimeCurrent(epoch = this.realtimeAbort) {
@@ -772,8 +804,11 @@
               history?.message ||
               prior?.message ||
               payload?.task ||
-              payload?.message,
-            context: draft?.context || prior?.context || history?.context,
+              (!payload.fromHistory ? payload?.message : null),
+            ...(payload.fromHistory ? {message:undefined,displayStatus:history?.displayStatus} : {}),
+            context: State.normalizeContext(payload,
+              State.normalizeContext({context:draft?.context},
+                State.normalizeContext({context:prior?.context},history?.context))),
           };
           const oldStatus = prior?.status;
           this.pendingTaskRefreshIds.delete(taskId);
@@ -784,7 +819,7 @@
             this.taskDrafts.delete(taskId);
             this.unsubscribeTask(taskId);
             this.subscribeKnownTasks();
-            if (!State.isTerminalStatus(oldStatus)) this.loadHistory(1, false);
+            if (!State.isTerminalStatus(oldStatus)) this.refreshHistoryAfterTask();
           } else if (State.isActiveStatus(newStatus)) {
             this.subscribeTask(taskId);
           }

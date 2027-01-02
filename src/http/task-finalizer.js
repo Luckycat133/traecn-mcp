@@ -13,6 +13,7 @@ const { interactionContentFingerprint } = require('./interaction-checkpoint');
 const { isAdoptedTask }=require('./adoption-context');
 const {hasOwnedNativeContext,verifyTaskNativeTurn,requiresSubmittedTurn,validNativeSubmission}=require('./submission-binding');
 const {captureUiOwner}=require('./ui-turn-ownership');
+const { creationTimestamp, historyTimestamp, measuredDuration, historyResultPayload } = require('../shared/task-history-read');
 
 async function finalizeBackgroundTask(ctx, taskId, task, status, payload = {}) {
   if (ctx._shutdownInProgress) return false;
@@ -403,31 +404,19 @@ async function continueReviewedTask(ctx, taskId, task, decision, notes = '') {
   };
 }
 
-function historyTimestamp(value) {
-  if (Number.isFinite(value)) return new Date(value).getTime();
-  // Stored dates are ISO timestamps. Avoid parsing bare numbers or local calendar dates.
-  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T.+(?:Z|[+-]\d{2}:?\d{2})$/.test(value)) {
-    return NaN;
-  }
-  const day = value.slice(0, 10);
-  const midnight = Date.parse(day + 'T00:00:00Z');
-  if (!Number.isFinite(midnight) || new Date(midnight).toISOString().slice(0, 10) !== day) return NaN;
-  return Date.parse(value);
-}
-
 function historyElapsed(record, status) {
   if (!['done', 'error', 'cancelled', 'queue_timeout', 'review_rejected'].includes(status)) {
-    return record.elapsedMs ||
-      (record.createdAtMs ? Math.max(0, Date.now() - record.createdAtMs) : null);
+    const createdAt = creationTimestamp(record);
+    return measuredDuration(record.elapsedMs) ??
+      (createdAt !== null ? Math.max(0, Date.now() - createdAt) : null);
   }
 
   // A terminal duration is fixed, including zero. Only infer it from recorded times.
-  if (Number.isFinite(record.elapsedMs) && record.elapsedMs >= 0) return record.elapsedMs;
-  const started = historyTimestamp(
-    Number.isFinite(record.createdAtMs) ? record.createdAtMs : record.createdAt
-  );
+  const recorded = measuredDuration(record.elapsedMs);
+  if (recorded !== null) return recorded;
+  const started = creationTimestamp(record);
   const ended = historyTimestamp(record.completedAt);
-  return Number.isFinite(started) && Number.isFinite(ended) && ended >= started ? ended - started : null;
+  return started !== null && Number.isFinite(ended) && ended >= started ? ended - started : null;
 }
 
 function historyTaskStatusResponse(record) {
@@ -446,7 +435,7 @@ function historyTaskStatusResponse(record) {
     taskId: record.taskId,
     status,
     historyStatus: record.status,
-    createdAt: record.createdAtMs || Date.parse(record.createdAt) || null,
+    createdAt: creationTimestamp(record),
     elapsed: historyElapsed(record, status),
     completedAt: record.completedAt || null,
     message: status === 'error' ? '执行出错（来自历史记录）' : '任务已从活跃队列移至历史记录',
@@ -460,18 +449,17 @@ function historyTaskStatusResponse(record) {
     response.result = null;
     return response;
   }
-  if (record.result) {
-    if (record.result.error) {
-      response.error = record.result.error;
-      if (record.result.code) response.errorCode = record.result.code;
-      if (typeof record.result.text === 'string' && record.result.text.trim()) {
-        response.result = record.result;
-      }
+  const result = historyResultPayload(record.result);
+  if (result) {
+    if (result.error) {
+      response.error = result.error;
+      if (result.code) response.errorCode = result.code;
+      if (typeof result.text === 'string' && result.text.trim()) response.result = result;
     } else {
-      response.result = record.result;
+      response.result = result;
     }
   }
-  if (Array.isArray(record.steps) && Array.isArray(record.steps) && record.steps.length > 0) {
+  if (Array.isArray(record.steps) && record.steps.length > 0) {
     const lastFailed = [...record.steps]
       .reverse()
       .find((step) => step.success === false || step.error);
@@ -483,7 +471,7 @@ function historyTaskStatusResponse(record) {
       error: lastStep.error || null,
       details: lastStep.details || {},
     };
-    if (lastFailed && !response.error) {
+    if (lastFailed && !response.error && ['error', 'queue_timeout'].includes(status)) {
       response.error = lastFailed.error || lastFailed.details?.error || null;
     }
   }

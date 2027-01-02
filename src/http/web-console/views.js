@@ -15,7 +15,7 @@
   function createTraecnConsoleViews(State, Transport) {
     'use strict';
 
-    const { STATUS_LABELS, basename, compactTaskMessage, formattedTime, taskStatusLabel } =
+    const { basename, compactTaskMessage, formattedTime, taskStatusLabel } =
       Transport;
 
     const CONSOLE_REF_IDS = Object.freeze([
@@ -243,9 +243,9 @@
       },
 
       renderTaskGroups() {
-        const attention = State.selectAttentionTasks(this.state);
-        const active = State.selectActiveTasks(this.state);
-        const terminal = State.selectTerminalTasks(this.state).slice(0, 8);
+        const groups = State.selectTaskGroups(this.state);
+        const { attention, active } = groups;
+        const terminal = groups.terminal.slice(0,8);
         this.refs['attention-section'].hidden = attention.length === 0;
         this.refs['attention-count'].textContent = String(attention.length);
         this.refs['active-count'].textContent = String(active.length);
@@ -401,36 +401,46 @@
 
       renderHistory() {
         const history = this.state.history;
+        const health = history.loading ? '加载中' : history.failed ? '更新失败'
+          : history.newerAvailable ? '有更新，请刷新' : '';
         this.refs['history-health'].textContent = history.loaded
-          ? `${history.items.length} 条已加载`
-          : '未加载';
+          ? `${history.items.length} 条已加载${health ? ' · '+health : ''}`
+          : health || '未加载';
         const list = this.refs['history-list'];
-        list.replaceChildren();
-        if (history.items.length === 0) {
-          list.append(
-            this.element(
-              'p',
-              'rail-empty',
-              history.loaded ? '没有持久化任务。' : '连接后加载最近任务。'
-            )
-          );
-        }
-        for (const item of history.items) {
-          const button = this.button('', 'history-item', (event) =>
-            this.openTaskDetail(item, event.currentTarget)
-          );
-          button.setAttribute('aria-label', `查看任务 ${item.taskId}`);
-          button.append(this.element('strong', '', compactTaskMessage(item)));
-          const meta = this.element('span', 'history-meta');
-          meta.append(
-            this.element('span', '', STATUS_LABELS[item.status] || item.status),
-            this.element('span', '', formattedTime(item.createdAt || item.createdAtMs))
-          );
-          button.append(meta);
-          list.append(button);
+        list.setAttribute('aria-busy',String(history.loading));
+        const emptyCopy = history.loading ? '正在加载历史。' : history.failed
+          ? '历史加载失败，请刷新重试。'
+          : history.loaded ? '没有持久化任务。' : '连接后加载最近任务。';
+        // Unrelated live task updates should not destroy the archive rows and
+        // lose the user's row focus or scroll position while browsing.
+        const previous = this.renderedHistoryItems;
+        if (previous !== history.items ||
+            (!history.items.length && this.renderedHistoryEmptyCopy !== emptyCopy)) {
+          const scrollTop = list.scrollTop;
+          const appended = previous?.length > 0 && history.items.length > previous.length &&
+            previous.every((item,index)=>item.taskId === history.items[index]?.taskId);
+          list.replaceChildren();
+          if (history.items.length === 0) list.append(this.element('p','rail-empty',emptyCopy));
+          for (const item of history.items) {
+            const button = this.button('', 'history-item', (event) =>
+              this.openTaskDetail(State.historyDisplayTask(this.state,item.taskId) || item,event.currentTarget)
+            );
+            button.setAttribute('aria-label', `查看任务 ${item.taskId}`);
+            button.append(this.element('strong', '', compactTaskMessage(item)));
+            const meta = this.element('span', 'history-meta');
+            meta.append(
+              this.element('span', '', taskStatusLabel(item)),
+              this.element('span', '', formattedTime(item.createdAtMs ?? item.createdAt))
+            );
+            button.append(meta);
+            list.append(button);
+          }
+          if (appended && Number.isFinite(scrollTop)) list.scrollTop = scrollTop;
+          this.renderedHistoryItems = history.items;
+          this.renderedHistoryEmptyCopy = emptyCopy;
         }
         const pagination = history.pagination || {};
-        this.refs['load-more-history'].disabled = !pagination.hasNext;
+        this.refs['load-more-history'].disabled = history.loading || !pagination.hasNext;
       },
 
       renderDefinitionList(node, entries) {

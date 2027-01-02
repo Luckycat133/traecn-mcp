@@ -373,3 +373,30 @@ attempt receipt before a new dispatch. Legacy Workbench behavior and old
 snapshots without the new evidence retain their existing compatibility policy;
 do not run an older gateway on active new receipt-bound work. The unchanged
 MCP v5 surface uses the same task identity and pending-state semantics.
+
+### Read-only task history and replay
+
+The durable archive owns historical rows; the web console derives its recently
+completed cards from the loaded archive plus exact live task observations. A
+historical summary fills missing presentation fields only: it cannot overwrite
+a live task's lifecycle, result or interaction. Refresh replaces the loaded
+archive, while background completion marks an expanded archive as having newer
+records instead of collapsing the user's pages.
+
+Existing `GET /api/tasks/history?page=1&limit=20` clients retain offset pagination
+and the stored status aliases. The console opts into keyset pagination with
+`cursor=` on the first request and passes `pagination.nextCursor` on the next,
+with the same filters. The opaque continuation identifies a creation position
+(timestamp, full-precision monotonic key and task ID), not a storage lock or
+authorization. It remains usable if the anchor row expires or the gateway
+restarts; newer rows are read on refresh. The matching total is current, not a
+frozen database count; a newly inserted older row can appear after the anchor.
+Invalid or mismatched continuations return 400. Older gateways omit the cursor
+field, in which case the console continues with the original page API.
+
+List and replay expose the coarse persisted status as before, with a more
+specific display-only outcome when the latest matching terminal step proves it
+(e.g. queue timeout or review rejected). Read projections preserve measured
+zero duration, distinguish unknown measurements and retain recorded text and
+replay steps verbatim. The cursor and summary do not change the archive schema,
+persistence, retention, execution status, or authorization.

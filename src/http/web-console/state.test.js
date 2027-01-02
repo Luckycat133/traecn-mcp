@@ -349,5 +349,85 @@ test('actual durable completion events classify as refresh hints', () => {
   }
 });
 
+
+test('read-only result text preserves leading layout and explicit empty updates', () => {
+  const original=stateApi.normalizeTask({taskId:'text',status:'done',task:'  Prompt\n',result:{text:'  indented\n\n',timedOut:true,elapsedMs:null}});
+  assert.equal(original.message,'  Prompt\n');
+  assert.equal(original.result.text,'  indented\n\n');
+  assert.equal(original.result.elapsedMs,null);
+  const patched=stateApi.normalizeTask({taskId:'text',result:{text:'',elapsedMs:0}},original);
+  assert.equal(patched.result.text,'');
+  assert.equal(patched.result.elapsedMs,0);
+  assert.equal(patched.result.timedOut,true);
+});
+test('nullable numeric display fields distinguish unknown and a measured zero',()=>{
+  let task=stateApi.normalizeTask({taskId:'time',status:'executing',elapsed:0,progress:0,createdAt:0});
+  task=stateApi.normalizeTask({taskId:'time'},task);
+  assert.equal(task.elapsed,0);
+  assert.equal(task.progress,0);
+  const unknown=stateApi.normalizeTask({taskId:'time',elapsed:null,progress:null},task);
+  assert.equal(unknown.elapsed,null);
+  assert.equal(unknown.progress,null);
+  assert.equal(stateApi.normalizeTask({taskId:'unknown'}).createdAtMs,null);
+});
+test('history normalization keeps supplied creation clock and recorded duration',()=>{
+  const task=stateApi.normalizeHistoryItem({taskId:'row',status:'completed',createdAt:'1970-01-01T00:00:01.000Z',createdAtMs:0,elapsedMs:0});
+  assert.equal(task.createdAtMs,0);
+  assert.equal(task.elapsed,0);
+  assert.equal(stateApi.normalizeHistoryItem({taskId:'unknown',status:'completed',elapsedMs:null}).elapsed,null);
+});
+test('history exact outcome is display-only and cannot change the coarse lifecycle status',()=>{
+  const row=stateApi.normalizeHistoryItem({taskId:'row',status:'failed',displayStatus:'queue_timeout'});
+  assert.equal(row.status,'error');
+  assert.equal(row.displayStatus,'queue_timeout');
+  const contradictory=stateApi.normalizeHistoryItem({taskId:'other',status:'completed',displayStatus:'queue_timeout'});
+  assert.equal(contradictory.displayStatus,'done');
+  const pending=stateApi.normalizeHistoryItem({taskId:'pending',status:'completed',statePersistencePending:true});
+  assert.equal(pending.status,'executing');
+});
+test('archive rows are derived results, not independent live task records',()=>{
+  let state=stateApi.reduceState(stateApi.createInitialState(),{type:'HISTORY',page:{tasks:[
+    {taskId:'archived',status:'completed',task:'Archive prompt'},
+    {taskId:'history-active',status:'running'},
+  ]}});
+  assert.deepEqual(Object.keys(state.tasks),[]);
+  assert.deepEqual(stateApi.selectTerminalTasks(state).map(t=>t.taskId),['archived']);
+  assert.deepEqual(stateApi.selectActiveTasks(state),[]);
+  state=stateApi.reduceState(state,{type:'HISTORY',page:{tasks:[]}});
+  assert.deepEqual(stateApi.selectTerminalTasks(state),[]);
+});
+test('archival summary only fills missing presentation fields in exact live tasks',()=>{
+  let state=stateApi.reduceState(stateApi.createInitialState(),{type:'UPSERT_TASK',task:{taskId:'live',status:'executing',context:{model:'Current'},result:{text:'in progress'}}});
+  state=stateApi.reduceState(state,{type:'HISTORY',page:{tasks:[{taskId:'live',status:'completed',task:'Original prompt',context:{workspace:'/example/project',model:'Historical'}}]}});
+  const live=stateApi.selectActiveTasks(state)[0];
+  assert.equal(live.status,'executing');
+  assert.equal(live.result.text,'in progress');
+  assert.equal(live.message,'Original prompt');
+  assert.equal(live.context.workspace,'/example/project');
+  assert.equal(live.context.model,'Current');
+  assert.deepEqual(stateApi.selectTerminalTasks(state),[]);
+});
+test('refreshing a page deduplicates archive summaries without losing server order',()=>{
+  const state=stateApi.reduceState(stateApi.createInitialState(),{type:'HISTORY',page:{tasks:[
+    {taskId:'one',status:'completed',task:'First'},
+    {taskId:'two',status:'completed'},
+    {taskId:'one',status:'completed',task:'Duplicate'},
+  ]}});
+  assert.deepEqual(state.history.items.map(i=>i.taskId),['one','two']);
+});
+
+
+test('equal-time archive cards keep the existing server order rather than inventing a new order',()=>{
+  const state=stateApi.reduceState(stateApi.createInitialState(),{type:'HISTORY',page:{tasks:[
+    {taskId:'z',status:'completed',createdAtMs:1000},
+    {taskId:'a',status:'completed',createdAtMs:1000},
+  ]}});
+  assert.deepEqual(stateApi.selectTerminalTasks(state).map(t=>t.taskId),['z','a']);
+});
+test('a structured result error preserves its message for ordinary display',()=>{
+  const task=stateApi.normalizeTask({taskId:'error',status:'error',error:{message:'  precise failure\n'}});
+  assert.equal(task.error,'  precise failure\n');
+});
+
 summary();
 if (runner.failed > 0) process.exitCode = 1;
