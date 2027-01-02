@@ -1,257 +1,122 @@
 'use strict';
 
-/**
- * review-gate handlers.
- *
- * Moved verbatim from src/cdp/dom-driver.js. Each method is now an
- * exported function with signature `function method(driver, ...args)`
- * taking the DomDriver instance as `driver`. Behavior is preserved 1:1.
- *
- * Covers: detection and resolution of the "全部保留 / 全部撤销" review
- * gate that Trae CN raises after applying AI edits. Resolution walks
- * through mouse → keyboard → synthetic-event fallback strategies
- * before clicking each "保留" button individually.
- *
- * The DomDriver retains thin delegating shims so existing
- * dom-driver.test.js cases that call `driver.checkTaskReviewGate()`
- * and `driver.resolveTaskReviewGate()` continue to work unchanged.
- */
+/* global document, window */ // Serialized page-side helpers only.
 
-const { sleep, safeJsValue } = require('../../shared/utils');
+const {sleep,safeJsValue}=require('../../shared/utils');
+const {activeSessionMatches}=require('./interaction-dom-binding');
 
-async function checkTaskReviewGate(driver) {
-  try {
-    const result = await driver.client.send('Runtime.evaluate', {
-      expression: `
-        (() => {
-          const controls = Array.from(document.querySelectorAll('button, a[role="button"], [role="button"]'));
-          const visibleControls = controls
-            .filter(el => el && el.offsetParent !== null)
-            .map(el => {
-              const text = (el.innerText || el.textContent || '').trim().replace(/\\s+/g, ' ');
-              const rect = el.getBoundingClientRect();
-              return {
-                text,
-                className: el.className || '',
-                aria: el.getAttribute('aria-label') || '',
-                x: rect.x + rect.width / 2,
-                y: rect.y + rect.height / 2,
-                width: rect.width,
-                height: rect.height
-              };
-            })
-            .filter(item => item.text);
-
-          const keepAll = visibleControls.find(item => item.text === '全部保留' || /^Keep All$/i.test(item.text));
-          const revertAll = visibleControls.find(item => item.text === '全部撤销' || /^Discard All$/i.test(item.text));
-          const bodyText = document.body ? (document.body.innerText || document.body.textContent || '') : '';
-          const reviewCountMatch = bodyText.match(/(\\d+)\\s*个文件待审查/);
-          const taskCompleted = bodyText.includes('任务完成') || bodyText.includes('Task completed');
-          const waitingToSend = bodyText.includes('等待发送');
-          const newChat = document.querySelector('[aria-label="新建会话"]');
-          const newChatDisabled = newChat ? /disabled/.test(newChat.className || '') : null;
-
-          return {
-            awaitingReview: !!(keepAll || revertAll),
-            taskCompleted,
-            waitingToSend,
-            reviewCount: reviewCountMatch ? Number(reviewCountMatch[1]) : null,
-            keepAll: keepAll || null,
-            revertAll: revertAll || null,
-            newChatDisabled,
-            visibleButtons: visibleControls
-              .filter(item => /保留|撤销|审查|Review|Keep|Discard/.test(item.text))
-              .slice(0, 10)
-          };
-        })()
-      `,
-      returnByValue: true
-    });
-    return result.result?.value || {
-      awaitingReview: false,
-      taskCompleted: false,
-      waitingToSend: false,
-      reviewCount: null,
-      keepAll: null,
-      revertAll: null,
-      newChatDisabled: null,
-      visibleButtons: []
-    };
-  } catch (e) {
-    return {
-      awaitingReview: false,
-      taskCompleted: false,
-      waitingToSend: false,
-      reviewCount: null,
-      keepAll: null,
-      revertAll: null,
-      newChatDisabled: null,
-      visibleButtons: [],
-      error: e.message
-    };
+/** One page-side observation supplies both the gate's evidence and the
+ * exact actionable element; no coordinate from a previous probe is clicked. */
+function inspectReviewGate(expectedSessionId,matchesSession,request=null) {
+  if(!matchesSession(expectedSessionId))return {awaitingReview:false,observationConfirmed:false,transient:true,error:'Active conversation changed'};
+  const textOf=value=>String(value || '').trim().replace(/\s+/g,' ');
+  const visible=node=>{
+    if(!node || node.offsetParent===null)return false;
+    const box=node.getBoundingClientRect();
+    const style=window.getComputedStyle(node);
+    return box.width>0 && box.height>0 && box.bottom>0 && box.top<window.innerHeight &&
+      style.display!=='none' && style.visibility!=='hidden';
+  };
+  const controls=Array.from(document.querySelectorAll('button, a[role="button"], [role="button"]')).filter(visible).map(node=>{
+    const box=node.getBoundingClientRect();
+    return {node,text:textOf(node.innerText || node.textContent),className:String(node.className || ''),aria:node.getAttribute('aria-label') || '',
+      enabled:!node.disabled && node.getAttribute('disabled')==null && node.getAttribute('aria-disabled')!=='true',
+      x:box.x+box.width/2,y:box.y+box.height/2,width:box.width,height:box.height};
+  }).filter(item=>item.text);
+  const keep=controls.filter(item=>item.text==='全部保留' || /^Keep All$/i.test(item.text));
+  const discard=controls.filter(item=>item.text==='全部撤销' || /^Discard All$/i.test(item.text));
+  const bodyText=document.body?(document.body.innerText || document.body.textContent || ''):'';
+  const reviewCountMatch=String(bodyText).match(/(\d+)\s*个文件待审查/);
+  const reviewCount=reviewCountMatch?Number(reviewCountMatch[1]):null;
+  const taskCompleted=String(bodyText).includes('任务完成')||String(bodyText).includes('Task completed');
+  const waitingToSend=String(bodyText).includes('等待发送');
+  const newChat=document.querySelector('[aria-label="新建会话"]');
+  const newChatDisabled=newChat?/disabled/.test(newChat.className || ''):null;
+  const receipt=item=>item?{text:item.text,className:item.className,aria:item.aria,enabled:item.enabled,
+    x:item.x,y:item.y,width:item.width,height:item.height}:null;
+  const fingerprint=JSON.stringify({reviewCount,keep:keep.map(item=>[item.text,item.aria,item.enabled]),
+    discard:discard.map(item=>[item.text,item.aria,item.enabled])});
+  const gate={awaitingReview:keep.length>0||discard.length>0,observationConfirmed:true,taskCompleted,waitingToSend,reviewCount,
+    keepAll:keep.length===1?receipt(keep[0]):null,revertAll:discard.length===1?receipt(discard[0]):null,newChatDisabled,
+    ambiguousGate:keep.length>1||discard.length>1,fingerprint,
+    visibleButtons:controls.filter(item=>/保留|撤销|审查|Review|Keep|Discard/.test(item.text)).slice(0,10).map(receipt)};
+  if(!request)return gate;
+  const candidates=request.action==='revert_all'?discard:keep;
+  if(!gate.awaitingReview || !request.fingerprint || request.fingerprint!==fingerprint ||
+      gate.ambiguousGate || candidates.length!==1 || !candidates[0].enabled) {
+    return {clicked:false,reason:'review_gate_changed_or_ambiguous',gate};
   }
+  const target=candidates[0],hit=document.elementFromPoint(target.x,target.y);
+  if(!hit || (hit!==target.node && !target.node.contains?.(hit)))return {clicked:false,reason:'review_control_obscured',gate};
+  // One synchronous verified click. Never resend Enter or synthetic fallback
+  // actions after a possibly accepted decision.
+  target.node.click();
+  return {clicked:true,buttonText:target.text};
 }
 
-async function resolveTaskReviewGate(driver, preferredAction = 'keep_all') {
-  const gate = await driver.checkTaskReviewGate();
-  if (!gate.awaitingReview) {
-    return { success: false, action: preferredAction, reason: 'no_review_gate' };
-  }
+function confirmedReviewGateObservation(gate) {
+  return Boolean(gate && typeof gate.awaitingReview==='boolean' && gate.observationConfirmed!==false &&
+    gate.transient!==true && !gate.error);
+}
+function sameGate(left,right) {
+  if(!confirmedReviewGateObservation(left)||!confirmedReviewGateObservation(right))return false;
+  if(left.fingerprint && right.fingerprint)return left.fingerprint===right.fingerprint;
+  return left.awaitingReview===right.awaitingReview && left.reviewCount===right.reviewCount &&
+    left.keepAll?.text===right.keepAll?.text && left.revertAll?.text===right.revertAll?.text;
+}
+function gateExpression(expectedSessionId,request=null) {
+  return '('+inspectReviewGate.toString()+')('+safeJsValue(expectedSessionId || null)+','+
+    activeSessionMatches.toString()+','+safeJsValue(request)+')';
+}
+function unknownGate(error) {
+  return {awaitingReview:false,observationConfirmed:false,transient:true,taskCompleted:false,waitingToSend:false,
+    reviewCount:null,keepAll:null,revertAll:null,newChatDisabled:null,visibleButtons:[],error};
+}
+async function checkTaskReviewGate(driver,options={}) {
+  try{
+    const reply=await driver.client.send('Runtime.evaluate',{expression:gateExpression(options.expectedSessionId),returnByValue:true});
+    const gate=reply?.result?.value;
+    return !reply?.exceptionDetails && confirmedReviewGateObservation(gate)?gate:
+      unknownGate(gate?.error || 'Native review controls could not be observed');
+  }catch(error){return unknownGate(error.message);}
+}
 
-  const target = ['discard_all', 'revert_all'].includes(preferredAction) ? gate.revertAll : gate.keepAll;
-  if (!target) {
-    return { success: false, action: preferredAction, reason: 'target_button_not_found', gate };
-  }
-
-  try {
-    const waitForResolution = async () => {
-      for (let attempt = 0; attempt < 12; attempt++) {
-        await sleep(Math.max(driver.config.postActionDelayMs, 250));
-        const after = await driver.checkTaskReviewGate();
-        if (!after.awaitingReview || after.newChatDisabled === false) {
-          return {
-            success: true,
-            action: preferredAction,
-            reviewCount: gate.reviewCount,
-            buttonText: target.text,
-            newChatDisabled: after.newChatDisabled
-          };
-        }
-      }
-      return null;
-    };
-
-    await driver.client.send('Input.dispatchMouseEvent', {
-      type: 'mousePressed',
-      x: target.x,
-      y: target.y,
-      button: 'left',
-      clickCount: 1
+async function resolveTaskReviewGate(driver,preferredAction='keep_all',options={}) {
+  const action=['discard_all','revert_all','discard'].includes(preferredAction)?'revert_all':'keep_all';
+  const canProceed=()=>options.shouldProceed?.()!==false;
+  let actionDispatched=false;
+  const failed=(reason,extra={})=>({success:false,action:preferredAction,reason,actionDispatched,...extra});
+  try{
+    if(!['keep_all','keep','discard_all','revert_all','discard'].includes(preferredAction))return failed('invalid_review_action');
+    if(!canProceed())return failed('review_action_abandoned');
+    const gate=await driver.checkTaskReviewGate({expectedSessionId:options.expectedSessionId});
+    if(!confirmedReviewGateObservation(gate))return failed('review_observation_unconfirmed');
+    if(options.expectedGate && !sameGate(gate,options.expectedGate))return failed('review_gate_changed');
+    if(!gate.awaitingReview)return failed('no_review_gate');
+    const target=action==='revert_all'?gate.revertAll:gate.keepAll;
+    if(gate.ambiguousGate || !target || target.enabled===false)return failed('target_button_not_confirmed',{gate});
+    if(!canProceed())return failed('review_action_abandoned');
+    actionDispatched=true;
+    const reply=await driver.client.send('Runtime.evaluate',{
+      expression:gateExpression(options.expectedSessionId,{action,fingerprint:gate.fingerprint || null}),returnByValue:true
     });
-    await driver.client.send('Input.dispatchMouseEvent', {
-      type: 'mouseReleased',
-      x: target.x,
-      y: target.y,
-      button: 'left',
-      clickCount: 1
-    });
-
-    const mouseResolution = await waitForResolution();
-    if (mouseResolution) return mouseResolution;
-
-    await driver.client.send('Runtime.evaluate', {
-      expression: `
-        (() => {
-          const buttons = Array.from(document.querySelectorAll('button, a[role="button"], [role="button"]'));
-          const target = buttons.find(el => (el.innerText || el.textContent || '').trim().replace(/\\s+/g, ' ') === ${safeJsValue(target.text)});
-          if (!target) return { ok: false };
-          target.focus();
-          return { ok: true };
-        })()
-      `,
-      returnByValue: true
-    });
-    await driver.client.send('Input.dispatchKeyEvent', {
-      type: 'keyDown',
-      key: 'Enter',
-      code: 'Enter',
-      windowsVirtualKeyCode: 13
-    });
-    await driver.client.send('Input.dispatchKeyEvent', {
-      type: 'keyUp',
-      key: 'Enter',
-      code: 'Enter',
-      windowsVirtualKeyCode: 13
-    });
-
-    const keyboardResolution = await waitForResolution();
-    if (keyboardResolution) return keyboardResolution;
-
-    await driver.client.send('Runtime.evaluate', {
-      expression: `
-        (() => {
-          const controls = Array.from(document.querySelectorAll('button, a[role="button"], [role="button"], .icd-btn, .icube-btn'));
-          const target = controls.find(el => {
-            const text = (el.innerText || el.textContent || '').trim().replace(/\\s+/g, ' ');
-            const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
-            const style = window.getComputedStyle(el);
-            return text === ${safeJsValue(target.text)}
-              && rect && rect.width > 0 && rect.height > 0
-              && style.display !== 'none'
-              && style.visibility !== 'hidden';
-          });
-          if (!target) return { ok: false, reason: 'target_not_found' };
-          target.scrollIntoView({ block: 'center', inline: 'center' });
-          target.focus();
-          const rect = target.getBoundingClientRect();
-          const opts = {
-            bubbles: true,
-            cancelable: true,
-            composed: true,
-            view: window,
-            clientX: rect.x + rect.width / 2,
-            clientY: rect.y + rect.height / 2,
-            button: 0,
-            buttons: 1
-          };
-          for (const type of ['pointerover', 'pointerenter', 'mouseover', 'mouseenter', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
-            const Ctor = type.startsWith('pointer') && window.PointerEvent ? PointerEvent : MouseEvent;
-            target.dispatchEvent(new Ctor(type, opts));
-          }
-          return { ok: true };
-        })()
-      `,
-      returnByValue: true
-    });
-
-    const syntheticResolution = await waitForResolution();
-    if (syntheticResolution) return syntheticResolution;
-
-    if (['keep_all', 'keep'].includes(preferredAction)) {
-      const individualResult = await driver.client.send('Runtime.evaluate', {
-        expression: `
-          (async () => {
-            const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-            let clicked = 0;
-            for (let attempt = 0; attempt < 20; attempt++) {
-              const buttons = Array.from(document.querySelectorAll('button, a[role="button"], [role="button"], .monaco-button, .icube-btn'));
-              const keep = buttons.find(el => {
-                const text = (el.innerText || el.textContent || '').trim().replace(/\\s+/g, ' ');
-                const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
-                return text === '保留' && rect && rect.width > 0 && rect.height > 0;
-              });
-              if (!keep) break;
-              keep.click();
-              clicked++;
-              await sleep(250);
-            }
-            return { clicked };
-          })()
-        `,
-        awaitPromise: true,
-        returnByValue: true
-      });
-      const individualResolution = await waitForResolution();
-      if (individualResolution) {
-        individualResolution.individualClicks = individualResult.result?.value?.clicked || 0;
-        return individualResolution;
-      }
+    const click=reply?.result?.value;
+    if(!reply?.exceptionDetails && click?.clicked===false) {
+      actionDispatched=false;return failed(click.reason || 'review_control_not_clicked');
     }
-
-    const finalGate = await driver.checkTaskReviewGate();
-    return {
-      success: false,
-      action: preferredAction,
-      reason: 'review_gate_persisted',
-      gate: finalGate,
-      buttonText: target.text
-    };
-  } catch (e) {
-    return { success: false, action: preferredAction, reason: 'error', error: e.message };
-  }
+    if(reply?.exceptionDetails || click?.clicked!==true)return failed('review_dispatch_unconfirmed');
+    for(let attempt=0;attempt<12;attempt++) {
+      await sleep(Math.max(driver.config?.postActionDelayMs || 0,250));
+      if(!canProceed())return failed('review_action_abandoned');
+      const after=await driver.checkTaskReviewGate({expectedSessionId:options.expectedSessionId});
+      if(!canProceed())return failed('review_action_abandoned');
+      if(!confirmedReviewGateObservation(after))continue;
+      if(after.awaitingReview===false)return {success:true,action:preferredAction,actionDispatched,reviewCount:gate.reviewCount,
+        buttonText:click.buttonText || target.text,newChatDisabled:after.newChatDisabled};
+      if(!sameGate(gate,after))return failed('review_gate_changed_after_dispatch',{gate:after});
+    }
+    return failed('review_gate_persisted',{buttonText:target.text});
+  }catch(error){return failed('error',{error:error.message});}
 }
 
-module.exports = {
-  checkTaskReviewGate,
-  resolveTaskReviewGate
-};
+module.exports={checkTaskReviewGate,resolveTaskReviewGate,confirmedReviewGateObservation};

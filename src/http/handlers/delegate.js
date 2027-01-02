@@ -8,6 +8,7 @@
  */
 
 const { parseBody } = require('../request-gate');
+const {createReviewGateAuthority}=require('../review-gate-checkpoint');
 const { legacyTaskBody, markIdempotencyEffect } = require('../response-idempotency');
 const { isGenericQueueProbeTask } = require('../../shared/utils');
 const discovery = require('../../cdp/discovery');
@@ -207,7 +208,7 @@ async function executeDirect(ctx, req, body, scope, owner, queueStatus, publish,
     markIdempotencyEffect(req);
     const native = Promise.resolve().then(()=>{
       check();
-      return owner.view.delegate(task.task,{check,onSubmitted,shouldStop});
+      return owner.view.delegate(task.task,{check,onSubmitted,shouldStop,reviewGateAuthority:createReviewGateAuthority(ctx,task,owner)});
     }).then(value=>({value}),error=>({error,failed:true}));
     const deadline = new Promise((resolve,reject)=>{
       timer=ctx._setTimeout(()=>resolve({timeout:true}),SYNC_TIMEOUT_MS,reject);

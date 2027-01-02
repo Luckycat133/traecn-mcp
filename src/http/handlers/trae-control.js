@@ -1,9 +1,10 @@
 'use strict';
 
 const { waitForGatewayDelay } = require('../task-lifecycle-guards');
-const { withOwnedUiTurn,captureUiOwner,ensureRequestActive,uiError }=require('../ui-turn-ownership');
+const { withOwnedUiTurn,withUiTurnAdmission,captureUiOwner,ensureRequestActive,uiError }=require('../ui-turn-ownership');
 const { confirmedQueueStatus,queueIsIdle,pendingQueueObservation,observedModel,sameModel }=require('../native-admission');
 const { operationDeadline,raceAbort }=require('../../shared/operation-deadline');
+const {confirmedReviewGateObservation}=require('../../cdp/dom-handlers/review-gate');
 
 const { parseBody } = require('../request-gate');
 const { buildConfirmationPlan } = require('../../shared/operation-confirmation');
@@ -12,7 +13,7 @@ const { readConfirmationCredential } = require('../gateway-http-guards');
 const { getEnvWithFallback } = require('../../shared/utils');
 const { discoverTarget, describeCDPSurface } = require('../../cdp/discovery');
 const { getQuickstartConfig, restartTraeCNWithDebug } = require('../../config/quickstart');
-const { rejectBadRequest, hasDriverCapability } = require('./helpers');
+const { rejectBadRequest } = require('./helpers');
 const { conversationId, parseConversationId, stableConversationTitle } = require('./unified-agent');
 const { runtimeDefault } = require('../../config/runtime-schema');
 const { claimDesktopTransition,assertTransitionActive,releaseDesktopTransition,retireAttachment,getProcessController }=require('../desktop-transition');
@@ -116,22 +117,17 @@ async function handleStopGeneration(req, res, ctx) {
       error: 'conversationId and a reason of 1-500 characters are required'
     }, 400);
   }
-  await ctx._ensureConnection();
-  const run = typeof ctx._withUiActionLock === 'function'
-    ? operation => ctx._withUiActionLock(operation)
-    : operation => operation();
-  return run(async () => {
-    const mode = typeof ctx.driver.detectMode === 'function'
-      ? (await ctx.driver.detectMode())?.mode
-      : null;
-    if (mode !== 'solo' || typeof ctx.driver.listSoloChats !== 'function') {
+  return withOwnedUiTurn(ctx,req,res,async owner=>{
+    const mode=typeof owner.view.detectMode==='function'?(await owner.call('detectMode'))?.mode:null;
+    if (mode !== 'solo' || typeof owner.view.listSoloChats !== 'function') {
       return ctx._json(req, res, {
         error: 'scoped_stop_requires_solo_conversation',
         message: 'Use traecn_cancel_task for gateway-tracked work; untracked stop requires a stable Solo conversation ID.'
       }, 409);
     }
-    const listed = await ctx.driver.listSoloChats();
-    const active = (listed.chats || []).find(chat => chat.active === true);
+    const listed=await owner.call('listSoloChats');
+    const activeRows=(listed.chats || []).filter(chat=>chat.active===true);
+    const active=activeRows.length===1?activeRows[0]:null;
     const activeConversationId = active ? conversationId(active) : null;
     const requested = parseConversationId(requestedConversationId);
     const matching = requested ? (listed.chats || []).filter(chat => requested.sessionId
@@ -156,8 +152,9 @@ async function handleStopGeneration(req, res, ctx) {
         activeConversationId
       }, 409);
     }
-    const result = hasDriverCapability(ctx, 'stopGeneration')
-      ? await ctx.driver.stopGeneration(active.sessionId)
+    ensureRequestActive(req,res);owner.check();
+    const result=typeof owner.view.stopGeneration==='function'
+      ? await owner.call('stopGeneration',active.sessionId)
       : { success: false, reason: 'driver_does_not_support_stop_generation' };
     if (ctx.auditLogger && typeof ctx.auditLogger.log === 'function') {
       ctx.auditLogger.log({
@@ -236,12 +233,12 @@ async function handleRestartTraeDebug(req, res, ctx) {
   }
 }
 
-async function handleReviewGateStatus(req, res, ctx) {
-  await ctx._ensureConnection();
-  const result = hasDriverCapability(ctx, 'checkTaskReviewGate')
-    ? await ctx.driver.checkTaskReviewGate()
-    : { awaitingReview: false, reason: 'driver_does_not_support_review_gate' };
-  ctx._json(req, res, result);
+async function handleReviewGateStatus(req,res,ctx) {
+  return withOwnedUiTurn(ctx,req,res,async owner=>{
+    if(typeof owner.view.checkTaskReviewGate!=='function')return ctx._json(req,res,{awaitingReview:false,reason:'driver_does_not_support_review_gate'});
+    const result=await owner.call('checkTaskReviewGate');
+    return ctx._json(req,res,result,confirmedReviewGateObservation(result)?200:503);
+  });
 }
 async function handleReviewGateResolve(req, res, ctx) {
   const body = await parseBody(req);
@@ -249,12 +246,25 @@ async function handleReviewGateResolve(req, res, ctx) {
   if (!['keep_all', 'revert_all', 'keep', 'discard'].includes(action)) {
     return ctx._json(req, res, { error: 'action must be keep_all or revert_all' }, 400);
   }
-  await ctx._ensureConnection();
-  const normalizedAction = action === 'keep' ? 'keep_all' : (action === 'discard' ? 'revert_all' : action);
-  const result = hasDriverCapability(ctx, 'resolveTaskReviewGate')
-    ? await ctx.driver.resolveTaskReviewGate(normalizedAction)
-    : { success: false, reason: 'driver_does_not_support_review_gate' };
-  ctx._json(req, res, result, result.success === false ? 409 : 200);
+  const normalizedAction=action==='keep'?'keep_all':action==='discard'?'revert_all':action;
+  return withUiTurnAdmission(ctx,req,res,async checkAdmission=>{
+    await ctx._ensureConnection();checkAdmission();
+    const owner=captureUiOwner(ctx);
+    try {
+      const {currentInteractionContext}=require('../interaction-checkpoint');
+      const check=()=>{owner.check();checkAdmission();};
+      const context=await currentInteractionContext(ctx,{driver:owner.view,check});
+      if(!ctx.mockBridge && ctx.traeTarget?.workspaceKind==='agent' && !context.activeSessionId) {
+        return ctx._json(req,res,{success:false,reason:'native_conversation_unconfirmed'},409);
+      }
+      check();
+      const result=typeof owner.view.resolveTaskReviewGate==='function'
+        ? await owner.call('resolveTaskReviewGate',normalizedAction,{
+          expectedSessionId:context.activeSessionId || undefined,shouldProceed:()=>{try{check();return true;}catch{return false;}}
+        }):{success:false,reason:'driver_does_not_support_review_gate'};
+      return ctx._json(req,res,result,result.success===true?200:409);
+    }finally{owner.dispose();}
+  });
 }
 async function handleDetectMode(req,res,ctx) {
   return withOwnedUiTurn(ctx,req,res,async owner=>{

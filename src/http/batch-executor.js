@@ -413,6 +413,7 @@ class BatchExecutor {
 
   backgroundResultRetryMode(result, task = null) {
     if (!result || result.needsApproval || result.interrupted) return null;
+    if(task?.reviewGateDecisionPending || result.interactionObservationPending || (result.reviewGatePending && result.stable!==true))return 'collect';
     const text = typeof result.text === 'string' ? result.text.trim() : '';
     if (result.modelError || this._isFailedResultText(text)) return 'resubmit';
     if (this._isEchoedTaskResult(result, task)) return 'collect';
@@ -435,7 +436,7 @@ class BatchExecutor {
   }
 
   _isReviewableTaskResult(result, task = null) {
-    if (!result || result.streaming || result.truncated || result.modelError || result.interrupted) {
+    if (!result || result.interactionObservationPending || result.streaming || result.truncated || result.modelError || result.interrupted) {
       return false;
     }
     if (result.reviewGatePending && result.stable !== true) return false;
@@ -451,6 +452,7 @@ class BatchExecutor {
     if (
       !result ||
       result.reviewGatePending ||
+      result.interactionObservationPending ||
       result.streaming ||
       result.truncated ||
       result.modelError ||

@@ -13,6 +13,7 @@ const {
 } = require('./completion-checks');
 const { safeErrorMessage } = require('./error-mapping');
 const checkpoints = require('./interaction-checkpoint');
+const {confirmedReviewGateObservation}=require('../cdp/dom-handlers/review-gate');
 const crypto = require('node:crypto');
 const { isGenericQueueProbeTask } = require('../shared/utils');
 const { DEFAULT_FALLBACK_MODELS } = require('../shared/models');
@@ -249,15 +250,20 @@ async function recoverAwaitingReviewFromGate(ctx, task, {driver=ctx.driver,check
   check?.();
   if (isInactiveBackgroundTask(ctx, task) || !driver || typeof driver.checkTaskReviewGate !== 'function') return null;
   try {
-    const gate = await driver.checkTaskReviewGate();
+    const nativeId=task.soloChat?.sessionId;
+    const gate=await driver.checkTaskReviewGate({expectedSessionId:nativeId});
     check?.();
-    if (isInactiveBackgroundTask(ctx, task) || !gate.awaitingReview || !gate.taskCompleted) return null;
+    if(isInactiveBackgroundTask(ctx,task) || !confirmedReviewGateObservation(gate) || !gate.awaitingReview || !gate.taskCompleted)return null;
 
     let panelText = '';
     if (typeof driver._captureIdePanelText === 'function') {
       panelText = await driver._captureIdePanelText();
     }
     check?.();
+    if(nativeId && typeof driver.getActiveSoloChat==='function') {
+      const active=await driver.getActiveSoloChat();check?.();
+      if(active?.active?.sessionId!==nativeId)return null;
+    }
     if (isInactiveBackgroundTask(ctx, task)) return null;
 
     const text = panelText || 'Trae 已生成结果，但当前停在内部审查闸口，等待审查决定。';
@@ -319,20 +325,18 @@ async function tryAutoApproveTaskDialog(ctx, taskId, task, result = {}, {driver=
   const originalStatus = task.status;
   const stillOwned = () => !isInactiveBackgroundTask(ctx, task) &&
     ctx.taskQueue.get(taskId) === task && task.status === originalStatus;
-  let dialog, context;
+  let dialog,context;
   try {
-    dialog = await driver.checkForApprovalDialog();
-    if (!stillOwned()) return true;
-    context = await checkpoints.currentInteractionContext(ctx,{driver,check});
-    if (!stillOwned()) return true;
-  } catch {
+    ({dialog,context}=await checkpoints.observeInteraction(ctx,{driver,check:()=>{check?.();}}));
+    if(!stillOwned())return true;
+  }catch{
     check?.();
     return false;
   }
   // Unattended approval must never run command interactions, regardless of
   // an adapter's auto-approval hint or a legacy action configured as "allow".
-  if (!dialog?.needsApproval || dialog.transient || dialog.isCommandExec ||
-      result.command || dialog.command || !checkpoints.contextMatches(task, context)) return false;
+  if (!checkpoints.confirmedDialogObservation(dialog) || !dialog.needsApproval ||
+      checkpoints.isCommandLike(dialog) || checkpoints.isCommandLike(result) || !checkpoints.contextMatches(task,context)) return false;
   const question = checkpoints.isQuestionDialog(dialog);
   if (question && (!checkpoints.visibleInteractionMatches({ result }, dialog) ||
       typeof driver.answerQuestionDialog !== 'function')) return false;
@@ -374,6 +378,12 @@ async function tryAutoApproveTaskDialog(ctx, taskId, task, result = {}, {driver=
   }
   try {
     check?.();
+    if(context.activeSessionId && (approvalResult?.success===true || approvalResult?.nextInteraction)) {
+      const after=await checkpoints.currentInteractionContext(ctx,{driver,check});
+      if(!checkpoints.sameInteractionContext(context,after)) {
+        approvalResult={success:false,actionDispatched:true,error:'Native automatic interaction outcome unavailable'};
+      }
+    }
     const settled = await checkpoints.settleInteraction(ctx, owner, marker, approvalResult);
     if (settled.success) return true;
     if (task.interactionResolutionPending) return true;
@@ -470,6 +480,13 @@ async function finalizeCollectedBackgroundResult(ctx, taskId, task, result, {dri
   if (isInactiveBackgroundTask(ctx, task)) {
     return;
   }
+  if(task.reviewGateDecisionPending) {
+    // A pending native decision cannot license resubmission or a terminal
+    // result. Keep the task available for original-conversation observation.
+    ctx._keepSubmittedTaskWaitingForOwnedResult(taskId,task,{...result,stable:false,reviewGatePending:true},
+      'Native review decision awaits original-conversation confirmation; do not repeat it automatically');
+    return;
+  }
   task.result = result;
 
   if (ctx._isQueuedTaskResult(result)) {
@@ -489,10 +506,14 @@ async function finalizeCollectedBackgroundResult(ctx, taskId, task, result, {dri
   } else if (result.needsApproval) {
     const currentDialog =
       typeof driver?.checkForApprovalDialog === 'function'
-        ? await driver.checkForApprovalDialog()
+        ? await driver.checkForApprovalDialog({expectedSessionId:task.soloChat?.sessionId})
         : { needsApproval: true };
     check?.();
     if (isInactiveBackgroundTask(ctx, task)) {
+      return;
+    }
+    if(!checkpoints.confirmedDialogObservation(currentDialog)) {
+      ctx._keepSubmittedTaskWaitingForOwnedResult(taskId,task,result,'Native approval observation is unconfirmed');
       return;
     }
     if (!currentDialog.needsApproval) {
@@ -502,6 +523,11 @@ async function finalizeCollectedBackgroundResult(ctx, taskId, task, result, {dri
         result,
         'ignored stale approval result because the visible interaction was already resolved'
       );
+      return;
+    }
+    if(typeof driver?.checkForApprovalDialog==='function' &&
+        !checkpoints.visibleInteractionMatches({result},currentDialog,{legacy:true})) {
+      ctx._keepSubmittedTaskWaitingForOwnedResult(taskId,task,result,'The collected approval prompt changed before publication');
       return;
     }
     if (await ctx._tryAutoApproveTaskDialog(taskId,task,result,{driver,check})) return;
@@ -594,10 +620,10 @@ async function finalizeCollectedBackgroundResult(ctx, taskId, task, result, {dri
 }
 
 async function finalizePersistedResultIfComplete(ctx, taskId, task) {
-  if (!task || !task.result) return false;
-  // An earlier prompt remains in the snapshot for traceability, but a
-  // confirmed native decision makes it stale. Collect a new owned turn.
-  if (task.status === 'executing' && task.answeredDialog && task.result.needsApproval) return false;
+  if(!task || !task.result || task.reviewGateDecisionPending)return false;
+  // A stored prompt is historical native evidence, not permission to
+  // inspect/approve the current desktop outside the owned collector.
+  if(task.result.needsApproval)return false;
   if (ctx._backgroundResultRetryMode(task.result, task)) return false;
   await ctx._finalizeCollectedBackgroundResult(taskId, task, task.result);
   return ctx._isTerminalTaskStatus(task.status);

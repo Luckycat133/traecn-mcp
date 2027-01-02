@@ -49,7 +49,12 @@ function fixture({ count = 1, strategy = 'sequential', maxConcurrency = 1, resul
   driver.delegate = async (...args) => { calls.delegate++; return delegate(...args); };
   driver.newChat = async () => { calls.newChat++; return true; };
   driver.collectResponse = async () => { calls.collect++; return result || { text: 'Offline fixture final report. Completed successfully. All tests passed. '.repeat(5), stable: true }; };
-  driver.checkForApprovalDialog = async () => result?.needsApproval ? result : { needsApproval: false };
+  // collectResponse intentionally projects away isCommandExec. The native
+  // dialog probe must supply that affirmative evidence, as real DomDriver
+  // does, rather than pretending a collected result is a native receipt.
+  driver.checkForApprovalDialog=async()=>result?.needsApproval
+    ? {...result,isCommandExec:typeof result.command==='string' && Boolean(result.command.trim())}
+    : {needsApproval:false};
   driver.stopGeneration = async () => { calls.stop++; return { success: true, method: 'offline-fixture-stop' }; };
   return { dir, history, events, queue, service, gateway, driver, tasks, batch, calls,
     poll: () => { assert.ok(interval, 'canonical background polling must be armed'); return interval(); },

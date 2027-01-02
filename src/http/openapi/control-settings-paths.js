@@ -122,7 +122,7 @@ function buildTraeAndPreflightPaths() {
         'Inspect whether Trae is blocked on its internal task review gate',
         'getTraeReviewGate',
         {
-          responses: descResponses({ '200': 'Review gate state' }),
+          responses: descResponses({ '200': 'Review gate state', '503': 'Native review gate observation is unconfirmed' }),
         }
       ),
       post: authedOp(
@@ -133,8 +133,8 @@ function buildTraeAndPreflightPaths() {
             action: { type: 'string', enum: ['keep_all', 'revert_all', 'keep', 'discard'] },
           }),
           responses: descResponses({
-            '200': 'Review gate resolved or not present',
-            '409': 'Review gate could not be resolved',
+            '200': 'The original native review gate was confirmed resolved',
+            '409': 'Review gate could not be resolved or original UI context changed',
           }),
         }
       ),
@@ -405,6 +405,11 @@ function buildSettingsAndDialogPaths() {
               commandRisk: { type: 'string', enum: ['low', 'high', 'unknown'], nullable: true },
               riskReasons: { type: 'array', items: { type: 'string' } },
               command: { type: 'string', nullable: true },
+            }),
+            '503':jsonObjectResponse('Native dialog observation is unconfirmed',{
+              hasDialog:{type:'boolean',nullable:true},
+              observationConfirmed:{type:'boolean'},
+              error:{type:'string'}
             }),
           },
         }),

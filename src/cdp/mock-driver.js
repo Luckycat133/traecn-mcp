@@ -220,6 +220,18 @@ class MockDriver extends DomDriver {
     };
   }
 
+  // The mock bridge has an explicitly simulated unrestricted workspace and
+  // no native review pane. Do not inherit real CDP probes on a null client
+  // and disguise their transport errors as a negative observation.
+  async checkRestrictedMode() {
+    return {restricted:false,trusted:false,panelOpen:false,trustButtonFound:false,manageButtonFound:false};
+  }
+
+  async checkTaskReviewGate() {
+    return {awaitingReview:false,observationConfirmed:true,taskCompleted:false,reviewCount:null,
+      keepAll:null,revertAll:null,newChatDisabled:false,visibleButtons:[]};
+  }
+
   get settings() {
     return this._settingsDriver;
   }

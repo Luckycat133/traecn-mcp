@@ -26,6 +26,10 @@ function taskStatusProjection(task, ctx = null) {
   for (const flag of PERSISTENCE_FLAGS) {
     if (task[flag]) projection[flag] = true;
   }
+  if(task.reviewGateDecisionPending){
+    projection.reviewGateDecisionPending=true;
+    if(task.reviewGateDecisionPending.phase!=='notDispatched')projection.reviewGateRecoveryRequired=true;
+  }
   if (ctx && batchExecutionBlocked(ctx,task)) projection.batchControlPending=true;
   if (task.interactionResolutionPending && !['applied', 'notDispatched'].includes(task.interactionResolutionPending.phase)) {
     projection.interactionRecoveryRequired = true;

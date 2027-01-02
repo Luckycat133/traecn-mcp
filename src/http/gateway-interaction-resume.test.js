@@ -208,7 +208,7 @@ function approvalBody(expectedCommand = command) {
       assert.strictEqual(res.status, 200);
       assert.deepStrictEqual(res.body.resumedTaskIds, ['current']);
       assert.deepStrictEqual(f.calls.decisions, [{ action: 'approve', options: { expectedCommand: command, expectedSessionId: 'native-current' } }]);
-      assert.strictEqual(f.calls.activeReads, 1);
+      assert.strictEqual(f.calls.activeReads, 3, 'verify native identity before/after dialog observation and after the successful decision');
       assert.strictEqual(newer.status, 'approval_required');
       assert.strictEqual(f.gateway.uiActionInFlight, 0);
     } finally { f.close(); }
@@ -284,7 +284,7 @@ function approvalBody(expectedCommand = command) {
       assert.deepStrictEqual(res.body.resumedTaskIds, ['current']);
       assert.strictEqual(sameSession.status, 'approval_required');
       assert.ok(f.calls.decisions.every(decision => decision.options?.expectedCommand === command));
-      assert.strictEqual(f.calls.activeReads, 2);
+      assert.strictEqual(f.calls.activeReads, 5, 'two observation pairs and one successful decision receipt');
     } finally { f.close(); }
   });
 
@@ -318,7 +318,7 @@ function approvalBody(expectedCommand = command) {
         await handleResolveInteraction(request({ action: 'answer', answer: 'Code only' }), res, f.gateway);
         assert.strictEqual(res.status, 200);
         assert.deepStrictEqual(res.body.resumedTaskIds, [current.taskId]);
-        assert.strictEqual(f.calls.activeReads, 1);
+        assert.strictEqual(f.calls.activeReads, 3, 'verify native identity before/after dialog observation and after the successful decision');
         assert.strictEqual(current.status, 'executing');
         assert.strictEqual(current.result.text, 'Retained review context');
         assert.strictEqual(other.status, 'approval_required');

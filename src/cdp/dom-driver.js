@@ -233,12 +233,12 @@ class DomDriver {
     return modeModule.findModeTabs(this);
   }
 
-  async checkTaskReviewGate() {
-    return reviewGateModule.checkTaskReviewGate(this);
+  async checkTaskReviewGate(options={}) {
+    return reviewGateModule.checkTaskReviewGate(this,options);
   }
 
-  async resolveTaskReviewGate(preferredAction = 'keep_all') {
-    return reviewGateModule.resolveTaskReviewGate(this, preferredAction);
+  async resolveTaskReviewGate(preferredAction='keep_all',options={}) {
+    return reviewGateModule.resolveTaskReviewGate(this,preferredAction,options);
   }
 
   // ── Message UX ─────────────────────────────────────────────────────────
@@ -327,8 +327,8 @@ class DomDriver {
    * Check for restricted mode and click the Trust button if found.
    * Returns the result of the operation.
    */
-  async clickRestrictedModeTrust() {
-    return restrictedModule.clickRestrictedModeTrust(this);
+  async clickRestrictedModeTrust(options={}) {
+    return restrictedModule.clickRestrictedModeTrust(this,options);
   }
 
   async switchAgent(agentName) {

@@ -7,6 +7,7 @@ const { hasDriverCapability } = require('./helpers');
 const { resolveInteractionBody } = require('./unified-agent');
 const checkpoints = require('../interaction-checkpoint');
 const { visibleInteractionMatches } = checkpoints;
+const {withUiTurnAdmission,ensureRequestActive,ensureGatewayActive}=require('../ui-turn-ownership');
 const { withoutTaskTrace } = require('../../shared/utils');
 const { cleanAssistantResultText } = require('../../cdp/dom-handlers/response-collection');
 
@@ -91,8 +92,8 @@ async function handleTaskInteraction(req, res, ctx, taskId) {
     return ctx._json(req, res, { error: 'answer is required for question interactions' }, 400);
   }
 
-  const resolve = async () => {
-    const task = ctx.taskQueue.get(taskId);
+  const resolve=async(checkAdmission)=>{
+    const task=ctx.taskQueue.get(taskId);
     if (!task) return ctx._json(req, res, { error: 'Task not found' }, 404);
     if (task.status !== 'approval_required' || checkpoints.blockedTask(task) || batchExecutionBlocked(ctx,task)) {
       return ctx._json(req, res, {
@@ -109,12 +110,10 @@ async function handleTaskInteraction(req, res, ctx, taskId) {
     }
 
     const owner = checkpoints.captureTask(ctx, taskId);
-    return resolveInteractionBody({ ...body, action }, req, res, ctx, { owner, taskId });
+    return resolveInteractionBody({...body,action},req,res,ctx,{owner,taskId,checkAdmission});
   };
 
-  return typeof ctx._withUiActionLock === 'function'
-    ? ctx._withUiActionLock(resolve)
-    : resolve();
+  return withUiTurnAdmission(ctx,req,res,resolve);
 }
 
 function applyTaskDetail(response, storedResult, detailLevel, allowTrace) {
@@ -343,8 +342,10 @@ async function handleTaskReview(req, res, ctx, taskId) {
     }, 400);
   }
 
-  const originalId = checkpoints.exactText(task.reviewInteractionRequestId || task.interactionRequestId);
-  const body = await parseBody(req);
+  const originalId=checkpoints.exactText(task.reviewInteractionRequestId || task.interactionRequestId);
+  const originalContent=checkpoints.interactionContentFingerprint('awaiting_review',task.result);
+  const body=await parseBody(req);
+  ensureGatewayActive(ctx);ensureRequestActive(req,res);
   const decision = checkpoints.exactText(body.decision).toLowerCase();
   const notes = typeof body.notes === 'string' ? body.notes : '';
   if (!['approve', 'continue', 'reject'].includes(decision)) {
@@ -355,10 +356,10 @@ async function handleTaskReview(req, res, ctx, taskId) {
   }
   const currentId = checkpoints.exactText(task.reviewInteractionRequestId || task.interactionRequestId);
   if (ctx.taskQueue.get(taskId) !== task || ctx._shutdownInProgress || task.cancelRequested ||
-      task.cancelPersistencePending || task.interactionResolutionPending || batchExecutionBlocked(ctx,task) ||
+      task.cancelPersistencePending || task.interactionResolutionPending || task.reviewGateDecisionPending || batchExecutionBlocked(ctx,task) ||
       (!task.statePersistencePending && task.status !== 'awaiting_review') ||
       (task.statePersistencePending && task.statePersistencePending.previousStatus !== 'awaiting_review') ||
-      currentId !== originalId || (Object.hasOwn(body, 'interactionRequestId') && checkpoints.exactText(body.interactionRequestId) !== currentId) ||
+      currentId !== originalId || checkpoints.interactionContentFingerprint('awaiting_review',task.result)!==originalContent || (Object.hasOwn(body, 'interactionRequestId') && checkpoints.exactText(body.interactionRequestId) !== currentId) ||
       !checkpoints.claimReview(task)) {
     return ctx._json(req, res, { error: 'task_interaction_conflict', message: 'The review checkpoint changed; refresh the task before deciding.' }, 409);
   }

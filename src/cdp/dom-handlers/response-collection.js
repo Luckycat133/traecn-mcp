@@ -18,6 +18,8 @@
 
 const { sleep, safeJsValue } = require('../../shared/utils');
 const { sanitizeActivityText, isTruncationSignal } = require('../driver-config');
+const {confirmedReviewGateObservation}=require('./review-gate');
+const confirmedApproval=dialog=>Boolean(dialog && typeof dialog.needsApproval==='boolean' && !dialog.transient && !dialog.error);
 const NATIVE_TURN_OWNERSHIP = Symbol('nativeTurnOwnership');
 
 function addNativeTurnOwnership(result, state) {
@@ -31,9 +33,12 @@ async function readCompletedNativeTurn(driver, options) {
   if (!options.expectedSessionId || !options.expectedTask || options.shouldStop?.()) return null;
   const state = await driver._pollResponseState(options);
   if (!state.taskComplete || !state.nativeFinalReply || !state.nativeTurnOwnership) return null;
-  if ((await driver.checkForApprovalDialog()).needsApproval || options.shouldStop?.()) return null;
-  const review = await driver.checkTaskReviewGate();
-  if ((review?.awaitingReview && review.reviewCount !== 0) || options.shouldStop?.()) return null;
+  const dialog=await driver.checkForApprovalDialog({expectedSessionId:options.expectedSessionId});
+  if(!confirmedApproval(dialog) || dialog.needsApproval || options.shouldStop?.())return null;
+  const review=await driver.checkTaskReviewGate({expectedSessionId:options.expectedSessionId});
+  if(!confirmedReviewGateObservation(review) || (review.awaitingReview && review.reviewCount!==0) || options.shouldStop?.())return null;
+  if(options.reviewGateAuthority && !await options.reviewGateAuthority.observe(review))return null;
+  if(options.shouldStop?.())return null;
   return addNativeTurnOwnership({
     text: state.taskText, stable: true, elapsedMs: 0,
     ...(state.traceText ? { traceText: state.traceText } : {})
@@ -236,10 +241,10 @@ async function collectResponse(driver, options = {}, clock = { now: Date.now, sl
   const requiresNativeSession = Boolean(options.expectedSessionId
     && driver.traeAdapter?.environment?.target?.workspaceKind === 'agent');
   if (shouldStop()) return stoppedResult('');
-  const dialog = requiresNativeSession ? null : await driver.checkForApprovalDialog();
+  const dialog=requiresNativeSession?null:await driver.checkForApprovalDialog({expectedSessionId:options.expectedSessionId});
   if (shouldStop()) return stoppedResult('');
-  if (dialog?.transient) driver._lastApprovalCheckAt = undefined;
-  if (dialog?.needsApproval) {
+  if(dialog && !confirmedApproval(dialog))driver._lastApprovalCheckAt=undefined;
+  if(confirmedApproval(dialog) && dialog.needsApproval) {
     return {
       text: '',
       stable: false,
@@ -272,7 +277,8 @@ async function collectResponse(driver, options = {}, clock = { now: Date.now, sl
   let inQueueSince = null;
   let truncationSince = null;
   const truncationTimeout = 20000;
-  let hasCheckedInitialSnapshot = false;
+  let hasCheckedInitialSnapshot=false;
+  let observationPending=false,unresolvedReview=false;
 
   const streamingBuffer = [];
   let collectingLogs = true;
@@ -356,31 +362,48 @@ async function collectResponse(driver, options = {}, clock = { now: Date.now, sl
         (driver._lastTaskText && driver._lastTaskText.includes(completionCandidate))
       );
       const hasTaskText = !!String(state.taskText || '').trim();
-      const reviewGate = state.awaitingAssistant ? null : await driver.checkTaskReviewGate();
+      const reviewGate=state.awaitingAssistant?null:await driver.checkTaskReviewGate({expectedSessionId:options.expectedSessionId});
+      observationPending=!state.awaitingAssistant && !confirmedReviewGateObservation(reviewGate);
+      unresolvedReview=confirmedReviewGateObservation(reviewGate) && reviewGate.awaitingReview && reviewGate.reviewCount!==0;
       if (shouldStop()) return stoppedResult(lastText);
-      if (reviewGate?.awaitingReview && !completionLooksStale && hasTaskText && state.taskComplete === true) {
-        const gateResolution = await driver.resolveTaskReviewGate(chooseReviewGateAction(state));
-        if (gateResolution?.success !== true) {
-          return addNativeTurnOwnership({
-            text: completionCandidate,
-            stable: false,
-            elapsedMs: now() - startTime,
-            timedOut: false,
-            needsApproval: false,
-            reviewGatePending: true
-          }, state);
+      const pendingReview=()=>addNativeTurnOwnership({text:completionCandidate,stable:false,
+        elapsedMs:now()-startTime,timedOut:false,needsApproval:false,reviewGatePending:true},state);
+      const reviewAuthority=options.reviewGateAuthority;
+      if(reviewGate && reviewAuthority && !await reviewAuthority.observe(reviewGate))return pendingReview();
+      if(shouldStop())return stoppedResult(lastText);
+      if(unresolvedReview && !completionLooksStale && hasTaskText && state.taskComplete===true) {
+        // Before the native gate decision, verify absence of a separate
+        // pending approval in the same conversation.
+        const gateDialog=await driver.checkForApprovalDialog({expectedSessionId:options.expectedSessionId});
+        if(shouldStop())return stoppedResult(lastText);
+        if(!confirmedApproval(gateDialog))return pendingReview();
+        if(gateDialog.needsApproval) {
+          return addNativeTurnOwnership({text:completionCandidate,stable:false,elapsedMs:now()-startTime,needsApproval:true,
+            question:gateDialog.question,dialogType:gateDialog.dialogType,
+            ...(gateDialog.questionIdentity?{questionIdentity:gateDialog.questionIdentity}:{}),options:gateDialog.options || [],
+            buttons:gateDialog.buttons || [],approvalDecision:gateDialog.approvalDecision || null,
+            commandRisk:gateDialog.commandRisk || null,riskReasons:gateDialog.riskReasons || [],command:gateDialog.command || null},state);
         }
+        const action=chooseReviewGateAction(state);
+        if(reviewAuthority && !reviewAuthority.prepare(reviewGate,action))return pendingReview();
+        const gateResolution=await driver.resolveTaskReviewGate(action,{
+          expectedSessionId:options.expectedSessionId,expectedGate:reviewGate,shouldProceed:()=>!shouldStop()
+        });
+        const settled=!reviewAuthority || reviewAuthority.settle(gateResolution);
+        if(gateResolution?.success!==true || !settled)return pendingReview();
+        unresolvedReview=false;
         await pause(Math.max(driver.config.postActionDelayMs * 2, 500));
-        if (shouldStop()) return stoppedResult(lastText);
+        if(shouldStop())return stoppedResult(lastText);
       }
       let currentText = completionCandidate;
       // Once the native turn is verified, release the UI lock promptly for its pending interaction.
       const approvalCheckInterval = driver.config.approvalPollIntervalMs || 3000;
-      if (requiresNativeSession || driver._lastApprovalCheckAt === undefined
+      if (requiresNativeSession || state.taskComplete===true || unresolvedReview || driver._lastApprovalCheckAt === undefined
         || (now() - driver._lastApprovalCheckAt) >= approvalCheckInterval) {
-        const approvalDialog = await driver.checkForApprovalDialog();
+        const approvalDialog=await driver.checkForApprovalDialog({expectedSessionId:options.expectedSessionId});
         if (shouldStop()) return stoppedResult(lastText);
-        if (approvalDialog.transient) {
+        if(!confirmedApproval(approvalDialog)) {
+          observationPending=true;
           // Failure to observe is not approval absence. Retry on the next
           // regular poll instead of throttling it as a successful check.
           driver._lastApprovalCheckAt = undefined;
@@ -431,6 +454,11 @@ async function collectResponse(driver, options = {}, clock = { now: Date.now, sl
         }
       }
 
+      if(observationPending || unresolvedReview) {
+        // Missing review/approval evidence cannot make a reply complete.
+        lastText=completionCandidate || lastText;stableCount=0;
+        await pause(pollInterval);continue;
+      }
       if (state.awaitingAssistant || (state.nativeFinalReply && completionLooksStale)) {
         await pause(pollInterval);
         continue;
@@ -572,7 +600,7 @@ async function collectResponse(driver, options = {}, clock = { now: Date.now, sl
     if (shouldStop()) return stoppedResult(lastText);
     const finalText = lastText || (!requiresNativeSession ? streamingBuffer.join(' ') : '');
     driver._pendingUserTask = '';
-    return { text: finalText, stable: false, elapsedMs: now() - startTime, timedOut: true };
+    return {text:finalText,stable:false,elapsedMs:now()-startTime,timedOut:true,...(observationPending?{interactionObservationPending:true}:{}),...(unresolvedReview?{reviewGatePending:true}:{})};
   } catch (err) {
     driver._pendingUserTask = '';
     throw err;

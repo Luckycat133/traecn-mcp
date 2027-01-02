@@ -113,37 +113,44 @@ function captureUiOwner(ctx) {
     isCurrent() { try { check(); return true; } catch { return false; } } };
 }
 
-/** Lock first, then connect. A queued HTTP disconnect only cancels admission;
- * once an operation has durably accepted work, the native turn still owns it. */
-async function withOwnedUiTurn(ctx, req, res, action) {
+/** Admission and connection ownership are separate. A durable local receipt
+ * may be retried without ever reconnecting to the desktop. Callers which do
+ * native work check the admission until their original dispatch boundary. */
+async function withUiTurnAdmission(ctx,req,res,action) {
   ensureGatewayActive(ctx);
-  ensureRequestActive(req, res);
-  const controller = new AbortController();
-  const abandon = () => controller.abort(uiError('REQUEST_ABANDONED',
-    'Request ended before its UI action was accepted.', 408));
-  req?.once?.('aborted', abandon);
-  res?.once?.('close', abandon);
-  const detach = () => {
-    req?.removeListener?.('aborted', abandon);
-    res?.removeListener?.('close', abandon);
+  ensureRequestActive(req,res);
+  const controller=new AbortController();
+  const abandon=()=>controller.abort(uiError('REQUEST_ABANDONED',
+    'Request ended before its UI action was accepted.',408));
+  req?.once?.('aborted',abandon);
+  res?.once?.('close',abandon);
+  const detach=()=>{
+    req?.removeListener?.('aborted',abandon);
+    res?.removeListener?.('close',abandon);
   };
+  const checkAdmission=()=>{
+    controller.signal.throwIfAborted();
+    ensureGatewayActive(ctx);
+    ensureRequestActive(req,res);
+  };
+  const run=async()=>{checkAdmission();return action(checkAdmission,detach);};
   try {
-    return await ctx._withUiActionLock(async () => {
-      controller.signal.throwIfAborted();
-      ensureGatewayActive(ctx);
-      ensureRequestActive(req, res);
-      await ctx._ensureConnection();
-      controller.signal.throwIfAborted();
-      ensureGatewayActive(ctx);
-      ensureRequestActive(req, res);
-      detach();
-      const owner = captureUiOwner(ctx);
-      try { owner.check(); return await action(owner); }
-      finally { owner.dispose(); }
-    }, { signal:controller.signal });
-  } finally {
-    detach();
-  }
+    return typeof ctx._withUiActionLock==='function'
+      ? await ctx._withUiActionLock(run,{signal:controller.signal}) : await run();
+  }finally{detach();}
 }
 
-module.exports = { uiError, ensureGatewayActive, ensureRequestActive, captureUiOwner, withOwnedUiTurn };
+/** Lock first, then connect. A queued HTTP disconnect only cancels admission;
+ * once an operation has durably accepted work, the native turn still owns it. */
+async function withOwnedUiTurn(ctx,req,res,action) {
+  return withUiTurnAdmission(ctx,req,res,async(checkAdmission,detach)=>{
+    await ctx._ensureConnection();
+    checkAdmission();
+    detach();
+    const owner=captureUiOwner(ctx);
+    try{owner.check();return await action(owner);}
+    finally{owner.dispose();}
+  });
+}
+
+module.exports = { uiError, ensureGatewayActive, ensureRequestActive, captureUiOwner, withUiTurnAdmission, withOwnedUiTurn };

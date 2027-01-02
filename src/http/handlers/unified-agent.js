@@ -7,7 +7,7 @@ const { readIdempotencyKey } = require('../response-idempotency');
 const { isGenericQueueProbeTask } = require('../../shared/utils');
 const { TraeCNAutomationError } = require('../../cdp/errors');
 const { isKnownStandaloneAgentVersion } = require('../../trae-adapters/registry');
-const { withOwnedUiTurn, ensureRequestActive } = require('../ui-turn-ownership');
+const { withOwnedUiTurn,withUiTurnAdmission,captureUiOwner,ensureRequestActive,ensureGatewayActive } = require('../ui-turn-ownership');
 const {exactWorkspaceProof}=require('../workspace-proof');
 
 const ROUTES = [
@@ -419,8 +419,12 @@ async function resolveInteractionBody(body, req, res, ctx, options = {}) {
 
   const explicit = Boolean(options.owner || options.taskId);
   let owner = options.owner || (options.taskId ? checkpoints.captureTask(ctx, options.taskId) : null);
-  let before = null;
+  let before=null;
+  let nativeOwner=options.nativeOwner;
+  const ownsNativeOwner=!nativeOwner;
+  const checkAdmission=options.checkAdmission || (()=>{ensureGatewayActive(ctx);ensureRequestActive(req,res);});
   try {
+    checkAdmission();
     if (explicit && !owner) throw checkpoints.conflict();
     if (owner?.task.interactionResolutionPending) {
       const retry = await checkpoints.retryPendingInteraction(ctx, owner, body);
@@ -438,19 +442,22 @@ async function resolveInteractionBody(body, req, res, ctx, options = {}) {
       }, 409);
     }
 
-    if (!explicit) before = new Map(Array.from(ctx.taskQueue || [], ([taskId, task]) =>
-      [taskId, task.status === 'approval_required' ? checkpoints.captureTask(ctx, taskId) : null]));
-    await ctx._ensureConnection();
-    verifyOwnership();
-    if (typeof ctx.driver?.checkForApprovalDialog !== 'function' || (action === 'answer' && typeof ctx.driver?.answerQuestionDialog !== 'function')) {
+    if(!explicit)before=options.beforeOwners || checkpoints.captureApprovalOwners(ctx);
+    if(!nativeOwner) {
+      await ctx._ensureConnection();
+      checkAdmission();verifyOwnership();
+      nativeOwner=captureUiOwner(ctx);
+    }
+    const checkNative=()=>{nativeOwner.check();checkAdmission();verifyOwnership();};
+    checkNative();
+    if (typeof nativeOwner.view.checkForApprovalDialog !== 'function' ||
+        (action === 'answer' ? typeof nativeOwner.view.answerQuestionDialog !== 'function' : typeof nativeOwner.view.approveDialog !== 'function')) {
       return ctx._json(req, res, { error: 'interaction_verification_unsupported' }, 501);
     }
-    const dialog = await ctx.driver.checkForApprovalDialog();
-    verifyOwnership();
+    const {dialog,context}=await checkpoints.observeInteraction(ctx,{driver:nativeOwner.view,check:checkNative},options.initialContext);
+    checkNative();
     if (options.initialDialog && checkpoints.interactionContentFingerprint('approval_required', options.initialDialog) !==
         checkpoints.interactionContentFingerprint('approval_required', dialog)) throw checkpoints.conflict();
-    const context = await checkpoints.currentInteractionContext(ctx);
-    verifyOwnership();
     if (!explicit) {
       const owners = checkpoints.selectCurrentOwners(ctx, dialog, context);
       if (owners.length > 1) throw checkpoints.conflict('Multiple tasks match this visible interaction; use an exact task checkpoint.');
@@ -473,7 +480,7 @@ async function resolveInteractionBody(body, req, res, ctx, options = {}) {
     const actualCommand = checkpoints.exactText(dialog?.command);
     if (options.legacyNonCommand && (checkpoints.isCommandLike(dialog) || questionDialog)) throw checkpoints.conflict();
     if (checkpoints.isCommandLike(dialog) && !commandDialog) throw checkpoints.conflict('The exact command could not be verified.');
-    if (!dialog?.needsApproval || dialog.transient) {
+    if (!checkpoints.confirmedDialogObservation(dialog) || !dialog.needsApproval) {
       return ctx._json(req, res, { error: 'exceptional_command_approval_not_found', message: 'No matching stable approval is pending.' }, 409);
     }
     const resource = owner ? `trae:task:${owner.taskId}` : 'trae:current-dialog';
@@ -514,17 +521,37 @@ async function resolveInteractionBody(body, req, res, ctx, options = {}) {
       ...(owner?.task.soloChat?.sessionId || context.activeSessionId
         ? { expectedSessionId: owner?.task.soloChat?.sessionId || context.activeSessionId } : {})
     };
-    const marker = owner ? checkpoints.prepareInteraction(ctx, owner, body, dialog, context) : null;
-    if (owner && !checkpoints.currentTask(ctx, owner, marker)) throw checkpoints.conflict();
-    if (owner) Object.defineProperty(nativeOptions, 'shouldProceed', { value: () => checkpoints.currentTask(ctx, owner, marker) });
-
-    let result;
+    checkNative();
+    const marker=owner?checkpoints.prepareInteraction(ctx,owner,body,dialog,context):null;
+    const checkDispatch=()=>{
+      nativeOwner.check();checkAdmission();
+      if(owner && !checkpoints.currentTask(ctx,owner,marker))throw checkpoints.conflict();
+      if(!owner && findTask(ctx.taskQueue?.values() || [],task=>task.status==='approval_required' &&
+          (checkpoints.blockedTask(task) || task.interactionResolutionPending ||
+            checkpoints.contextMatches(task,context) ||
+            (!context.activeSessionId && task.soloChat?.sessionId && checkpoints.visibleInteractionMatches(task,dialog,{legacy:true}))))) {
+        throw checkpoints.conflict('A managed task checkpoint changed before the untracked native decision.');
+      }
+    };
+    Object.defineProperty(nativeOptions,'shouldProceed',{value:()=>{
+      try{checkDispatch();return true;}catch{return false;}
+    }});
+    let result,invoked=false;
     try {
-      result = action === 'answer'
-        ? await ctx.driver.answerQuestionDialog(body.answer, nativeOptions)
-        : await ctx.driver.approveDialog(action, nativeOptions);
-    } catch {
-      result = { success: false, actionDispatched: true, error: 'Native interaction outcome unavailable' };
+      checkDispatch();invoked=true;
+      result=action==='answer'
+        ? await nativeOwner.call('answerQuestionDialog',body.answer,nativeOptions)
+        : await nativeOwner.call('approveDialog',action,nativeOptions);
+      // The actual driver checks its expected session during dispatch and
+      // confirmation; independently fence a successful legacy receipt too.
+      if(context.activeSessionId && (result?.success===true || result?.nextInteraction)) {
+        const after=await checkpoints.currentInteractionContext(ctx,{driver:nativeOwner.view,check:nativeOwner.check});
+        if(!checkpoints.sameInteractionContext(context,after))throw checkpoints.conflict();
+      }
+    }catch {
+      // The original action may have been accepted before transport loss.
+      // Never commit a stale success or repeat it on the replacement UI.
+      result={success:false,actionDispatched:invoked,error:'Native interaction outcome unavailable'};
     }
     if (action !== 'answer') audit(result?.success === true ? 'success' : 'failure', result?.error || null);
     if (owner) result = await checkpoints.settleInteraction(ctx, owner, marker, result);
@@ -542,15 +569,13 @@ async function resolveInteractionBody(body, req, res, ctx, options = {}) {
   } catch (error) {
     if (error.statusCode) return ctx._json(req, res, { error: error.code || error.message, message: error.message }, error.statusCode);
     throw error;
-  }
+  }finally{if(ownsNativeOwner)nativeOwner?.dispose();}
 }
 
 async function handleResolveInteraction(req, res, ctx) {
   const body = await parseBody(req);
-  const resolve = () => resolveInteractionBody(body, req, res, ctx);
-  return typeof ctx._withUiActionLock === 'function'
-    ? ctx._withUiActionLock(resolve)
-    : resolve();
+  return withUiTurnAdmission(ctx,req,res,checkAdmission=>
+    resolveInteractionBody(body,req,res,ctx,{checkAdmission}));
 }
 
 module.exports = {

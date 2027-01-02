@@ -485,7 +485,10 @@ async function delegate(driver, task, options = {}) {
   const beforeBody = await driver._captureBodyText();
   driver._preSendSnapshot = beforeBody;
 
-  const dialogBefore = await driver.checkForApprovalDialog();
+  const dialogBefore=await driver.checkForApprovalDialog();
+  if(!dialogBefore || typeof dialogBefore.needsApproval!=='boolean' || dialogBefore.transient || dialogBefore.error) {
+    return {text:'',stable:false,elapsedMs:0,interactionObservationPending:true,error:'Native approval observation is unconfirmed'};
+  }
   if (dialogBefore.needsApproval) {
     return { text: '', stable: false, elapsedMs: 0, needsApproval: true, question: dialogBefore.question, dialogType: dialogBefore.dialogType };
   }
@@ -495,7 +498,7 @@ async function delegate(driver, task, options = {}) {
   const expectedSessionId = await options.onSubmitted?.();
   if (options.shouldStop?.()) return {text:'',stable:false,interrupted:true};
   options.check?.();
-  const response = await driver.collectResponse({expectedTask:effectiveTask,expectedSessionId,shouldStop:options.shouldStop});
+  const response = await driver.collectResponse({expectedTask:effectiveTask,expectedSessionId,shouldStop:options.shouldStop,reviewGateAuthority:options.reviewGateAuthority});
 
   if (response && response.text) {
     driver._lastTaskText = response.text;

@@ -237,6 +237,16 @@ test('MockDriver constructor accepts custom responses', () => {
     assert.strictEqual(readiness.ready, false);
   });
 
+  await asyncTest('mock-only restricted and review observations are explicit and never call a missing native transport',async()=>{
+    const driver=new MockDriver();
+    const restricted=await driver.checkRestrictedMode(),review=await driver.checkTaskReviewGate();
+    assert.strictEqual(restricted.restricted,false);
+    assert.strictEqual(restricted.error,undefined);
+    assert.strictEqual(review.awaitingReview,false);
+    assert.strictEqual(review.observationConfirmed,true);
+    assert.strictEqual(review.error,undefined);
+  });
+
   summary();
   process.exit(r.failed > 0 ? 1 : 0);
 })();

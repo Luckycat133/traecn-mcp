@@ -3,10 +3,11 @@
 const crypto = require('node:crypto');
 const { HttpError } = require('./request-gate');
 const { batchExecutionBlocked } = require('./batch-state');
+const { captureUiOwner } = require('./ui-turn-ownership');
 
 const reviewClaims = new WeakSet();
 const ATTENTION_FLAGS = ['statePersistencePending', 'cancelPersistencePending',
-  'acceptancePersistencePending', 'submissionPending'];
+  'acceptancePersistencePending', 'submissionPending','reviewGateDecisionPending'];
 
 function exactText(value) {
   return typeof value === 'string' ? value.trim() : '';
@@ -35,8 +36,12 @@ function isCommandDialog(dialog) {
   return Boolean(dialog?.needsApproval && dialog.isCommandExec === true && exactText(dialog.command));
 }
 
+function confirmedDialogObservation(dialog) {
+  return Boolean(dialog && typeof dialog.needsApproval==='boolean' && dialog.transient!==true && !dialog.error);
+}
+
 function visibleInteractionMatches(task, dialog, { legacy = false } = {}) {
-  if (!dialog?.needsApproval || dialog.transient) return false;
+  if (!confirmedDialogObservation(dialog) || !dialog.needsApproval) return false;
   const result = task?.result || {};
   const expectedType = exactText(result.dialogType);
   const actualType = exactText(dialog.dialogType);
@@ -98,6 +103,11 @@ function captureTask(ctx, taskId) {
   return task ? { taskId, task, interactionId: exactText(task.interactionRequestId), fingerprint: fingerprint(task) } : null;
 }
 
+function captureApprovalOwners(ctx) {
+  return new Map(Array.from(ctx.taskQueue || [],([taskId,task])=>
+    [taskId,task.status==='approval_required'?captureTask(ctx,taskId):null]));
+}
+
 function validMarker(owner, marker) {
   const bound = exactText(owner?.task?.soloChat?.sessionId);
   return marker && exactText(marker.interactionRequestId) === owner.interactionId &&
@@ -123,10 +133,32 @@ async function currentInteractionContext(ctx, {driver=ctx.driver,check}={}) {
   const bound = Array.from(ctx.taskQueue?.values() || []).some(task => exactText(task.soloChat?.sessionId));
   const mode = typeof driver.detectMode === 'function' ? await driver.detectMode() : null;
   check?.();
-  if ((mode?.mode && mode.mode !== 'solo') || (mode?.mode !== 'solo' && !bound)) return {};
+  if ((mode?.mode && mode.mode !== 'solo') || (mode?.mode !== 'solo' && !bound)) return {mode:mode?.mode || null};
   const active = await driver.getActiveSoloChat();
   check?.();
-  return { activeSessionId: exactText(active?.active?.sessionId) || null };
+  return {mode:mode?.mode || active?.mode || null,activeSessionId:exactText(active?.active?.sessionId) || null};
+}
+
+function sameInteractionContext(left,right) {
+  return exactText(left?.activeSessionId)===exactText(right?.activeSessionId) &&
+    exactText(left?.mode)===exactText(right?.mode);
+}
+
+// A native dialog is evidence only for the same mounted conversation and
+// attachment before AND after the observation. The expectedSessionId is
+// also enforced at the DOM read/click boundary by the real driver.
+async function observeInteraction(ctx,{driver=ctx.driver,check=()=>{}}={},expectedContext) {
+  const context=await currentInteractionContext(ctx,{driver,check});
+  check();
+  if(expectedContext && !sameInteractionContext(expectedContext,context))throw conflict();
+  if(!ctx.mockBridge && ctx.traeTarget?.workspaceKind==='agent' && !context.activeSessionId) {
+    throw conflict('The original standalone Agent conversation could not be verified.');
+  }
+  const dialog=await driver.checkForApprovalDialog(context.activeSessionId?{expectedSessionId:context.activeSessionId}:undefined);
+  check();
+  const after=await currentInteractionContext(ctx,{driver,check});
+  if(!sameInteractionContext(context,after))throw conflict('The native conversation changed during dialog observation.');
+  return {dialog,context};
 }
 
 function contextMatches(task, context) {
@@ -294,8 +326,8 @@ async function confirmNextInteraction(ctx, owner, result) {
 async function settleInteraction(ctx, owner, marker, result) {
   if (!currentTask(ctx, owner, marker)) throw conflict();
   const next = result?.nextInteraction;
-  const verifiedNext = marker.action === 'answer' && next?.needsApproval === true &&
-    !next.transient && isQuestionDialog(next) && questionLabels(next).length &&
+  const verifiedNext = marker.action === 'answer' && result?.actionDispatched===true && confirmedDialogObservation(next) && next.needsApproval === true &&
+    isQuestionDialog(next) && questionLabels(next).length &&
     (displayText(next.question || next.text) !== marker.visibleQuestion ||
       exactText(next.questionIdentity) !== marker.visibleQuestionIdentity ||
       !sameLabels(questionLabels(next), marker.visibleOptions || []));
@@ -342,7 +374,7 @@ async function retryPendingInteraction(ctx, owner, body) {
 // announcing it, and retain recovery state if that write fails.
 function commitObservedResolution(ctx, taskId, task, action, result, dialog = {}) {
   const owner = captureTask(ctx, taskId);
-  if (!owner || owner.task !== task || !currentTask(ctx, owner) || result?.success === false) return false;
+  if (!owner || owner.task !== task || !currentTask(ctx, owner) || result?.success!==true) return false;
   const marker = {
     resolutionId: crypto.randomUUID(), interactionRequestId: owner.interactionId || null,
     action, answer: result.answer || null, command: dialog.command || null,
@@ -368,18 +400,20 @@ async function reconcilePendingInteraction(ctx, taskId, task, ensureConnected) {
     if (!nativeId || nativeId !== marker.expectedSessionId) return false;
     await ensureConnected();
     if (!currentTask(ctx, owner, marker)) return false;
-    const context = await currentInteractionContext(ctx);
-    if (!currentTask(ctx, owner, marker) || context.activeSessionId !== nativeId) return false;
-    const dialog = await ctx.driver?.checkForApprovalDialog?.({ expectedSessionId: nativeId });
-    if (!currentTask(ctx, owner, marker) || !dialog || dialog.transient || dialog.needsApproval !== false) return false;
-    const after = await currentInteractionContext(ctx);
-    if (!currentTask(ctx, owner, marker) || after.activeSessionId !== nativeId) return false;
-    marker.phase = 'applied';
-    marker.reconciled = true;
-    marker.outcome = { success:true, actionDispatched:false, recovered:true };
-    marker.answeredAt = Date.now();
-    commitApplied(ctx, owner, marker);
-    return true;
+    const nativeOwner=captureUiOwner(ctx);
+    try {
+      if(typeof nativeOwner.view.checkForApprovalDialog!=='function')return false;
+      const {dialog,context}=await observeInteraction(ctx,{driver:nativeOwner.view,check:nativeOwner.check});
+      nativeOwner.check();
+      if (!currentTask(ctx,owner,marker) || context.activeSessionId!==nativeId ||
+          !confirmedDialogObservation(dialog) || dialog.needsApproval!==false) return false;
+      marker.phase='applied';
+      marker.reconciled=true;
+      marker.outcome={success:true,actionDispatched:false,recovered:true};
+      marker.answeredAt=Date.now();
+      commitApplied(ctx,owner,marker);
+      return true;
+    }finally{nativeOwner.dispose();}
   };
   return typeof ctx._withUiActionLock === 'function' ? ctx._withUiActionLock(resolve) : resolve();
 }
@@ -393,8 +427,8 @@ function releaseReview(task) { reviewClaims.delete(task); }
 
 module.exports = {
   exactText, displayText, questionLabels, isQuestionDialog, isCommandDialog, isCommandLike,
-  visibleInteractionMatches, interactionContentFingerprint, blockedTask, captureTask, currentTask,
-  currentInteractionContext, contextMatches, selectCurrentOwners, conflict,
+  visibleInteractionMatches, interactionContentFingerprint, blockedTask, captureTask, captureApprovalOwners, currentTask,
+  currentInteractionContext, sameInteractionContext, observeInteraction, confirmedDialogObservation, contextMatches, selectCurrentOwners, conflict,
   prepareInteraction, settleInteraction, retryPendingInteraction, commitObservedResolution,
   reconcilePendingInteraction, mirrorResolved, claimReview, releaseReview
 };

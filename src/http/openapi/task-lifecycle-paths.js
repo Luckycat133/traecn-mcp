@@ -93,6 +93,8 @@ function buildQueueAndTaskLifecyclePaths() {
               batchControlPending: { type:'boolean', description:'Parent batch is cancelling or requires identity recovery; native actions and input controls are suppressed.' },
               interactionResolutionPending: { type: 'boolean', description: 'A native interaction has an unconfirmed durable outcome. No actionable interactionRequestId is exposed.' },
               interactionRecoveryRequired: { type: 'boolean', description: 'Native dispatch may have occurred. Inspect the original conversation; never replay the click.' },
+              reviewGateDecisionPending: {type:'boolean',description:'Automatic native file-review decision awaits its original durable receipt.'},
+              reviewGateRecoveryRequired: {type:'boolean',description:'The native review decision may have been applied; the collector observes the original conversation without another automatic click.'},
               interactionRequestId: { type: 'string', description: 'Exact current confirmed approval or review checkpoint.' },
               statePersistencePending: {
                 type: 'boolean',

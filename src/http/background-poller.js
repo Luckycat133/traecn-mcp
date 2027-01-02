@@ -11,6 +11,7 @@ const { batchExecutionBlocked } = require('./batch-state');
 const { captureUiOwner, uiError } = require('./ui-turn-ownership');
 const { confirmedQueueStatus,queueAllowsDispatch,pendingQueueObservation,observedModel,sameModel }=require('./native-admission');
 const { exactWorkspaceProof }=require('./workspace-proof');
+const {createReviewGateAuthority}=require('./review-gate-checkpoint');
 const { TraeCNAutomationError }=require('../cdp/errors');
 const { isInactiveBackgroundTask, hardQueueDeadlineExpired, hasStableSubmissionBinding, hasUncertainSubmission } = require('./task-lifecycle-guards');
 
@@ -95,6 +96,7 @@ async function collectSubmittedBackgroundTask(ctx, taskId, task) {
         result = await owner.view.collectResponse({
           expectedTask: task.task,
           expectedSessionId: task.soloChat?.sessionId,
+          reviewGateAuthority:createReviewGateAuthority(ctx,task,owner),
           shouldStop: () => !owner.isCurrent() || collectShouldStop(ctx, task),
         });
       } catch (error) {
@@ -417,6 +419,7 @@ async function processQueuedTask(ctx, taskId, task, ensureConnected) {
         const result = await owner.view.collectResponse({
           expectedTask: task.task,
           expectedSessionId: task.soloChat?.sessionId,
+          reviewGateAuthority:createReviewGateAuthority(ctx,task,owner),
           shouldStop: () => !owner.isCurrent() || collectShouldStop(ctx, task),
         });
         if (ctx._shutdownInProgress) return;

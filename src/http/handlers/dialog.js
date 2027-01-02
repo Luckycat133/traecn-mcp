@@ -9,6 +9,7 @@ const { parseBody } = require('../request-gate');
 const checkpoints = require('../interaction-checkpoint');
 const { normalizeConfirmationParams } = require('../../shared/confirmation-intent');
 const { batchExecutionBlocked } = require('../batch-state');
+const {withUiTurnAdmission,captureUiOwner}=require('../ui-turn-ownership');
 const {
   rejectBadRequest,
   rejectConfirmationIfRequired,
@@ -68,7 +69,7 @@ function resumeApprovalRequiredTasksAfterDialogAnswer(
   expectedTaskId = null,
   context = {}
 ) {
-  if (result.success === false) return [];
+  if(result.success!==true)return [];
   const candidates = Array.from(ctx.taskQueue.entries())
     .filter(
       ([taskId, task]) =>
@@ -104,7 +105,7 @@ function resumeApprovalRequiredTasksAfterInteraction(
   const normalizedCommand = String(dialog.command || '').trim();
   const dialogType = String(dialog.dialogType || dialog.type || '');
   if (
-    result.success === false ||
+    result.success!==true ||
     !normalizedCommand ||
     dialog.isCommandExec === false ||
     (dialogType && !COMMAND_DIALOG_TYPES.includes(dialogType))
@@ -162,140 +163,181 @@ function rejectStaleDialogScope(req, res, ctx) {
   }, 409);
 }
 
-async function handleDialogApprove(req, res, ctx) {
-  const body = await parseBody(req);
-  const intent = normalizeConfirmationParams('approve_dialog', body);
-  const { action } = intent;
+function interactionDecision(action) {
+  return ['deny','cancel','dismiss'].includes(action)?(action==='deny'?'deny':'dismiss'):'approve';
+}
+function legacyModalAction(action,dialog) {
+  return action==='auto'?(dialog.canAutoApprove?'trust':'allow'):
+    action==='approve'?'allow':action==='cancel'?'dismiss':action;
+}
+function trackedApprovalPresent(ctx) {
+  return Array.from(ctx.taskQueue?.values() || []).some(task=>task.status==='approval_required');
+}
+function trackedCheckpointBlocked(ctx) {
+  return Array.from(ctx.taskQueue?.values() || []).some(task=>
+    (task.status==='approval_required' && checkpoints.blockedTask(task)) || task.interactionResolutionPending);
+}
+function unavailableObservation(req,res,ctx) {
+  return ctx._json(req,res,{success:false,error:'dialog_observation_unconfirmed'},409);
+}
 
-  if (rejectConfirmationIfRequired(req, res, ctx, body, 'approve_dialog', body)) {
-    return;
-  }
+async function runObservedDialogTurn(ctx,checkAdmission,action) {
+  await ctx._ensureConnection();checkAdmission();
+  const nativeOwner=captureUiOwner(ctx);
+  const check=()=>{nativeOwner.check();checkAdmission();};
+  try {
+    const observed=await checkpoints.observeInteraction(ctx,{driver:nativeOwner.view,check});
+    check();
+    return await action({nativeOwner,check,...observed});
+  }finally{nativeOwner.dispose();}
+}
 
-  const resolve = async () => {
-    const { resolveInteractionBody } = require('./unified-agent');
-    const scope = scopedDialogOwner(ctx, intent);
-    if (scope === false) return rejectStaleDialogScope(req, res, ctx);
-    if (action === 'answer') {
-      if (!intent.answer) return rejectBadRequest(req, res, ctx, 'answer is required for dialog answer action');
-      return resolveInteractionBody(intent, req, res, ctx, scope || {});
-    }
-    if (action !== 'auto' && !EXPLICIT_DIALOG_ACTIONS.includes(action)) {
-      return rejectBadRequest(req, res, ctx, `Invalid action: ${action}`);
-    }
-    await ctx._ensureConnection();
-    const currentDialog = await ctx.driver.checkForApprovalDialog();
-    if (intent.expectedCommand && !checkpoints.isCommandDialog(currentDialog)) {
-      return rejectStaleDialogScope(req, res, ctx);
-    }
-    const currentRestricted = currentDialog.needsApproval ? null : await ctx.driver.checkRestrictedMode();
+// Untracked ordinary modal operations retain the legacy action vocabulary,
+// but their native click is scoped to the exact observed non-command modal.
+async function dispatchObservedModal(ctx,turn,action) {
+  const {nativeOwner,check,dialog,context}=turn;
+  check();
+  const options={
+    ...(context.activeSessionId?{expectedSessionId:context.activeSessionId}:{}),
+    expectedNonCommand:{dialogType:dialog.dialogType,question:checkpoints.exactText(dialog.question)},
+    shouldProceed:()=>{try{check();return !trackedCheckpointBlocked(ctx) && !trackedApprovalPresent(ctx);}catch{return false;}}
+  };
+  return nativeOwner.call('approveDialog',action,options);
+}
 
-    if (action === 'auto' && currentDialog.isCommandExec) {
-      return ctx._json(req, res, {
-        success: false, action: 'agent_review', dialogType: currentDialog.dialogType,
-        requiresAgentReview: true, command: currentDialog.command || null,
-        risk: currentDialog.commandRisk || 'unknown', reasonCodes: currentDialog.riskReasons || [],
+async function handleDialogApprove(req,res,ctx) {
+  const body=await parseBody(req);
+  const intent=normalizeConfirmationParams('approve_dialog',body);
+  const {action}=intent;
+  if(rejectConfirmationIfRequired(req,res,ctx,body,'approve_dialog',body))return;
+
+  return withUiTurnAdmission(ctx,req,res,async checkAdmission=>{
+    const {resolveInteractionBody}=require('./unified-agent');
+    const scope=scopedDialogOwner(ctx,intent);
+    if(scope===false)return rejectStaleDialogScope(req,res,ctx);
+    if(action==='answer') {
+      if(!intent.answer)return rejectBadRequest(req,res,ctx,'answer is required for dialog answer action');
+      return resolveInteractionBody(intent,req,res,ctx,{...scope,checkAdmission});
+    }
+    if(action!=='auto' && !EXPLICIT_DIALOG_ACTIONS.includes(action)) {
+      return rejectBadRequest(req,res,ctx,`Invalid action: ${action}`);
+    }
+    // A confirmed durable receipt can be retried locally even when the
+    // originating desktop connection is unavailable after an interrupted reply.
+    const pending=scope?.owner.task.interactionResolutionPending;
+    if(pending) {
+      const stored=scope.owner.task.result || {};
+      const exceptional=checkpoints.isCommandLike(stored)||checkpoints.isQuestionDialog(stored);
+      if(exceptional && action==='auto')return rejectStaleDialogScope(req,res,ctx);
+      const mapped=exceptional?interactionDecision(action):legacyModalAction(action,{
+        canAutoApprove:pending.action==='trust'
+      });
+      return resolveInteractionBody({...intent,action:mapped},req,res,ctx,{
+        ...scope,checkAdmission,legacyNonCommand:!exceptional
       });
     }
-    if (checkpoints.isCommandLike(currentDialog) || checkpoints.isQuestionDialog(currentDialog)) {
-      if (action === 'auto') {
-        return ctx._json(req, res, { success: false, error: 'A pending question requires an explicit answer' }, 409);
+    const beforeOwners=checkpoints.captureApprovalOwners(ctx);
+    return runObservedDialogTurn(ctx,checkAdmission,async turn=>{
+      const {nativeOwner,check,dialog:currentDialog,context}=turn;
+      if(!checkpoints.confirmedDialogObservation(currentDialog))return unavailableObservation(req,res,ctx);
+      const scoped={...scope,nativeOwner,checkAdmission,initialDialog:currentDialog,initialContext:context,beforeOwners};
+      if(intent.expectedCommand && !checkpoints.isCommandDialog(currentDialog))return rejectStaleDialogScope(req,res,ctx);
+      if(action==='auto' && checkpoints.isCommandLike(currentDialog)) {
+        return ctx._json(req,res,{success:false,action:'agent_review',dialogType:currentDialog.dialogType,
+          requiresAgentReview:true,command:currentDialog.command || null,risk:currentDialog.commandRisk || 'unknown',
+          reasonCodes:currentDialog.riskReasons || []});
       }
-      const decision = ['deny', 'cancel', 'dismiss'].includes(action)
-        ? (action === 'deny' ? 'deny' : 'dismiss') : 'approve';
-      return resolveInteractionBody({ ...intent, action: decision }, req, res, ctx, { ...scope, initialDialog: currentDialog });
-    }
-    const trackedApproval = Array.from(ctx.taskQueue?.values() || []).some(task => task.status === 'approval_required');
-    if ((scope || trackedApproval) && currentDialog.needsApproval) {
-      const nativeAction = action === 'auto' ? (currentDialog.canAutoApprove ? 'trust' : 'allow')
-        : action === 'approve' ? 'allow' : action === 'cancel' ? 'dismiss' : action;
-      return resolveInteractionBody({ ...intent, action: nativeAction }, req, res, ctx, { ...scope, legacyNonCommand: true, initialDialog: currentDialog });
-    }
-    if (scope) return rejectStaleDialogScope(req, res, ctx);
-    // A generic modal or restricted-mode control must not be used to bypass
-    // a known task checkpoint, including a pending durable native decision.
-    if (Array.from(ctx.taskQueue?.values() || []).some(task =>
-      task.status === 'approval_required' && checkpoints.blockedTask(task) ||
-      task.interactionResolutionPending)) {
-      return ctx._json(req, res, { error: 'task_interaction_conflict' }, 409);
-    }
-    if ((action === 'trust' || action === 'auto') && currentRestricted?.restricted) {
-      return ctx._json(req, res, formatRestrictedModeApproval('trust', await ctx.driver.clickRestrictedModeTrust()));
-    }
-    if (action === 'auto' && !currentDialog.needsApproval) {
-      return ctx._json(req, res, { success: false, error: 'No dialog found to approve' });
-    }
-    const nativeAction = action === 'auto' ? (currentDialog.canAutoApprove ? 'trust' : 'allow') : action;
-    let result = await ctx.driver.approveDialog(nativeAction);
-    if (!result.success && nativeAction === 'trust') {
-      const restrictedResult = await ctx.driver.clickRestrictedModeTrust();
-      if (restrictedResult.success) result = {
-        success: true, action: nativeAction, buttonClicked: restrictedResult.buttonText || 'Manage -> Trust',
-      };
-    }
-    return ctx._json(req, res, {
-      success: result.success, action: nativeAction, dialogType: currentDialog.dialogType,
-      buttonClicked: result.buttonClicked, error: result.error,
-    });
-  };
-  return typeof ctx._withUiActionLock === 'function' ? ctx._withUiActionLock(resolve) : resolve();
-}
-
-async function handleDialogDismiss(req, res, ctx) {
-  const body = await parseBody(req);
-  const intent = normalizeConfirmationParams('dismiss_dialog', body);
-  if (rejectConfirmationIfRequired(req, res, ctx, body, 'dismiss_dialog', body)) {
-    return;
-  }
-
-  const resolve = async () => {
-    const scope = scopedDialogOwner(ctx, intent);
-    if (scope === false) return rejectStaleDialogScope(req, res, ctx);
-    await ctx._ensureConnection();
-    const dialog = await ctx.driver.checkForApprovalDialog();
-    if (intent.expectedCommand && !checkpoints.isCommandDialog(dialog)) {
-      return rejectStaleDialogScope(req,res,ctx);
-    }
-    if (scope || checkpoints.isCommandLike(dialog) || checkpoints.isQuestionDialog(dialog) ||
-        Array.from(ctx.taskQueue?.values() || []).some(task => task.status === 'approval_required')) {
-      return require('./unified-agent').resolveInteractionBody(intent, req, res, ctx, { ...scope, initialDialog: dialog });
-    }
-    const result = await ctx.driver.approveDialog('dismiss');
-    return ctx._json(req, res, {
-      success: result.success, action: 'dismiss', buttonClicked: result.buttonClicked, error: result.error,
-    });
-  };
-  return typeof ctx._withUiActionLock === 'function' ? ctx._withUiActionLock(resolve) : resolve();
-}
-
-async function handleDialogStatus(req, res, ctx) {
-  await ctx._ensureConnection();
-  let dialog = await ctx.driver.checkForApprovalDialog();
-  if (!dialog.needsApproval) {
-    const restricted = await ctx.driver.checkRestrictedMode();
-    if (restricted?.restricted) {
-      dialog = restrictedModeToDialog(restricted);
-    }
-  }
-  return ctx._json(req, res, {
-    hasDialog: dialog.needsApproval,
-    dialogType: dialog.dialogType || null,
-    question: dialog.question || null,
-    buttons: dialog.buttons || [],
-    options: dialog.options || [],
-    answerAction:
-      dialog.dialogType === 'review_scope_question'
-        ? {
-            endpoint: '/api/dialog/approve',
-            method: 'POST',
-            body: { action: 'answer', answer: '<option label>' },
+      if(checkpoints.isCommandLike(currentDialog)||checkpoints.isQuestionDialog(currentDialog)) {
+        if(action==='auto')return ctx._json(req,res,{success:false,error:'A pending question requires an explicit answer'},409);
+        return resolveInteractionBody({...intent,action:interactionDecision(action)},req,res,ctx,scoped);
+      }
+      const trackedApproval=Array.from(ctx.taskQueue?.values() || []).some(task=>task.status==='approval_required');
+      if((scope||trackedApproval)&&currentDialog.needsApproval) {
+        return resolveInteractionBody({...intent,action:legacyModalAction(action,currentDialog)},req,res,ctx,
+          {...scoped,legacyNonCommand:true});
+      }
+      if(scope)return rejectStaleDialogScope(req,res,ctx);
+      if(trackedCheckpointBlocked(ctx))return ctx._json(req,res,{error:'task_interaction_conflict'},409);
+      if(!currentDialog.needsApproval) {
+        if(trackedApprovalPresent(ctx))return rejectStaleDialogScope(req,res,ctx);
+        if((action==='trust'||action==='auto') && typeof nativeOwner.view.checkRestrictedMode==='function') {
+          const restricted=await nativeOwner.call('checkRestrictedMode');check();
+          if(restricted?.restricted===true && !restricted.error && !restricted.transient) {
+            const fresh=await checkpoints.observeInteraction(ctx,{driver:nativeOwner.view,check},context);
+            if(!checkpoints.confirmedDialogObservation(fresh.dialog) || fresh.dialog.needsApproval || trackedCheckpointBlocked(ctx) || trackedApprovalPresent(ctx)) {
+              return unavailableObservation(req,res,ctx);
+            }
+            const result=await nativeOwner.call('clickRestrictedModeTrust',{
+              expectedSessionId:context.activeSessionId || undefined,expectedRestricted:restricted,
+              shouldProceed:()=>{try{check();return !trackedCheckpointBlocked(ctx) && !trackedApprovalPresent(ctx);}catch{return false;}}
+            });
+            return ctx._json(req,res,formatRestrictedModeApproval('trust',result));
           }
-        : null,
-    canAutoApprove: dialog.canAutoApprove || false,
-    approvalDecision: dialog.approvalDecision || null,
-    commandRisk: dialog.commandRisk || null,
-    riskReasons: dialog.riskReasons || [],
-    command: dialog.command || null,
+        }
+        return ctx._json(req,res,{success:false,error:'No dialog found to approve'});
+      }
+      const nativeAction=action==='auto'?(currentDialog.canAutoApprove?'trust':'allow'):action;
+      const result=await dispatchObservedModal(ctx,turn,nativeAction);
+      return ctx._json(req,res,{success:result.success===true,action:nativeAction,dialogType:currentDialog.dialogType,
+        buttonClicked:result.buttonClicked,error:result.error});
+    });
   });
+}
+
+async function handleDialogDismiss(req,res,ctx) {
+  const body=await parseBody(req);
+  const intent=normalizeConfirmationParams('dismiss_dialog',body);
+  if(rejectConfirmationIfRequired(req,res,ctx,body,'dismiss_dialog',body))return;
+  return withUiTurnAdmission(ctx,req,res,async checkAdmission=>{
+    const scope=scopedDialogOwner(ctx,intent);
+    if(scope===false)return rejectStaleDialogScope(req,res,ctx);
+    const {resolveInteractionBody}=require('./unified-agent');
+    if(scope?.owner.task.interactionResolutionPending) {
+      return resolveInteractionBody(intent,req,res,ctx,{...scope,checkAdmission});
+    }
+    const beforeOwners=checkpoints.captureApprovalOwners(ctx);
+    return runObservedDialogTurn(ctx,checkAdmission,async turn=>{
+      const {nativeOwner,dialog,context}=turn;
+      if(!checkpoints.confirmedDialogObservation(dialog))return unavailableObservation(req,res,ctx);
+      if(intent.expectedCommand && !checkpoints.isCommandDialog(dialog))return rejectStaleDialogScope(req,res,ctx);
+      if(scope||checkpoints.isCommandLike(dialog)||checkpoints.isQuestionDialog(dialog)||
+          Array.from(ctx.taskQueue?.values() || []).some(task=>task.status==='approval_required')) {
+        return resolveInteractionBody(intent,req,res,ctx,{...scope,nativeOwner,checkAdmission,initialDialog:dialog,initialContext:context,beforeOwners});
+      }
+      if(trackedCheckpointBlocked(ctx))return ctx._json(req,res,{error:'task_interaction_conflict'},409);
+      if(!dialog.needsApproval)return ctx._json(req,res,{success:false,action:'dismiss',error:'No dialog found to dismiss'});
+      const result=await dispatchObservedModal(ctx,turn,'dismiss');
+      return ctx._json(req,res,{success:result.success===true,action:'dismiss',buttonClicked:result.buttonClicked,error:result.error});
+    });
+  });
+}
+
+async function handleDialogStatus(req,res,ctx) {
+  return withUiTurnAdmission(ctx,req,res,checkAdmission=>runObservedDialogTurn(ctx,checkAdmission,async turn=>{
+    const {nativeOwner,check,context}=turn;
+    let dialog=turn.dialog;
+    if(!checkpoints.confirmedDialogObservation(dialog))return ctx._json(req,res,{
+      hasDialog:null,observationConfirmed:false,error:'dialog_observation_unconfirmed'
+    },503);
+    if(!dialog.needsApproval && typeof nativeOwner.view.checkRestrictedMode==='function') {
+      const restricted=await nativeOwner.call('checkRestrictedMode');check();
+      const after=await checkpoints.currentInteractionContext(ctx,{driver:nativeOwner.view,check});
+      if(!checkpoints.sameInteractionContext(context,after))throw checkpoints.conflict();
+      if(!restricted || typeof restricted.restricted!=='boolean' || restricted.error || restricted.transient)return ctx._json(req,res,{
+        hasDialog:null,observationConfirmed:false,error:'restricted_mode_observation_unconfirmed'
+      },503);
+      if(restricted?.restricted)dialog=restrictedModeToDialog(restricted);
+    }
+    return ctx._json(req,res,{
+      hasDialog:dialog.needsApproval,dialogType:dialog.dialogType || null,question:dialog.question || null,
+      buttons:dialog.buttons || [],options:dialog.options || [],
+      answerAction:dialog.dialogType==='review_scope_question'?{
+        endpoint:'/api/dialog/approve',method:'POST',body:{action:'answer',answer:'<option label>'}
+      }:null,
+      canAutoApprove:dialog.canAutoApprove || false,approvalDecision:dialog.approvalDecision || null,
+      commandRisk:dialog.commandRisk || null,riskReasons:dialog.riskReasons || [],command:dialog.command || null
+    });
+  }));
 }
 
 module.exports = {
