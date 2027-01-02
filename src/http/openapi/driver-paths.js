@@ -134,7 +134,7 @@ function buildDriverPaths() {
         description: 'Options bag for searchMarketplace/listViaCLI.',
         oneOf: [{ type: 'object' }, { type: 'string' }],
       },
-      max: { type: 'number', description: 'Maximum results returned by readVisible.' },
+      max: { type: 'number', description: 'Non-negative integer card cap (default 50) for readVisible; observedTotal/truncated describe rendered cards, not complete installed inventory.' },
       extensionId: {
         type: 'string',
         description: 'Extension identifier for installViaCLI/uninstallViaCLI.',

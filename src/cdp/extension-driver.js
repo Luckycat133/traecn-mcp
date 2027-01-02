@@ -3,6 +3,7 @@
 const { sleep } = require('../shared/utils');
 const { TraeCNAutomationError } = require('./errors');
 const { evaluate, evaluateJSON } = require('./browser-dom');
+const { inventoryCap, unavailable, unavailableCli, normalizeVisibleObservation, visibleObservationExpression, projectCliInventory } = require('./extension-observation');
 
 /**
  * ExtensionDriver — manage TraeCN / VS Code extensions.
@@ -63,7 +64,10 @@ class ExtensionDriver {
     if (typeof query !== 'string' || !query) {
       throw new TraeCNAutomationError('query is required', 'INVALID_INPUT', {});
     }
-    const maxResults = opts.maxResults || 50;
+    const maxResults = inventoryCap(opts.maxResults ?? 50);
+    if (maxResults === null) {
+      throw new TraeCNAutomationError('maxResults must be a non-negative integer', 'INVALID_INPUT', {});
+    }
     const timeoutMs = opts.timeoutMs || 15000;
 
     await this._viaPalette('workbench.view.extensions');
@@ -89,41 +93,25 @@ class ExtensionDriver {
 
     // Wait for results
     const start = Date.now();
-    let results = [];
+    let results = unavailable('extension list not observed');
     while (Date.now() - start < timeoutMs) {
       results = await this._readExtensionList(maxResults);
-      if (results.count > 0) break;
+      if (results.ok && (results.count > 0 || results.observedTotal > 0)) break;
       await sleep(400);
     }
-    return { ok: true, query, ...results };
+    return { ok: results.ok === true, query, ...results };
   }
 
   /**
    * Read the visible extensions list rows.
    */
   async _readExtensionList(max = 50) {
+    const limit = inventoryCap(max);
+    if (limit === null) return unavailable('max must be a non-negative integer');
     try {
-      return await evaluateJSON(
-        this.client,
-        `(max) => {
-          const view = document.querySelector('.extensions-viewlet');
-          if (!view) return { ok: false, count: 0, items: [] };
-          const rows = Array.from(view.querySelectorAll('.extension-list-item, [class*="extension-list-item"]'));
-          const out = rows.slice(0, max).map(row => {
-            const name = row.querySelector('.name')?.innerText?.trim() || '';
-            const id = row.querySelector('.identifier')?.innerText?.trim() || '';
-            const author = row.querySelector('.author')?.innerText?.trim() || '';
-            const desc = row.querySelector('.description')?.innerText?.trim() || '';
-            const version = row.querySelector('.version')?.innerText?.trim() || '';
-            const installed = !!row.querySelector('.extension-list-item__installed, [class*="installed"]');
-            return { name, id, author, desc: desc.slice(0, 200), version, installed };
-          });
-          return { ok: true, count: out.length, items: out };
-        }`,
-        [max]
-      );
+      return normalizeVisibleObservation(await evaluateJSON(this.client, visibleObservationExpression, [limit]));
     } catch {
-      return { ok: false, count: 0, items: [] };
+      return unavailable('extension list unavailable');
     }
   }
 
@@ -141,14 +129,13 @@ class ExtensionDriver {
    */
   async listViaCLI(opts = {}) {
     if (typeof this.exec !== 'function') {
-      return { ok: false, error: 'no exec dep; pass deps.exec to constructor for CLI fallback' };
+      return unavailableCli('no exec dep; pass deps.exec to constructor for CLI fallback');
     }
     try {
       const result = await this.exec('trae-cn', ['--list-extensions', '--show-versions'], { ...opts });
-      const lines = (result.stdout || '').split('\n').filter(Boolean);
-      return { ok: true, code: result.code, count: lines.length, items: lines };
+      return projectCliInventory(result);
     } catch (err) {
-      return { ok: false, error: err.message };
+      return unavailableCli(err.message);
     }
   }
 

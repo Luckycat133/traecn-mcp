@@ -492,6 +492,38 @@ the response uses Monaco's `lineNumber` and retains the explicit `line`
 alias. None of these projections moves the cursor, opens additional files,
 or changes action routing or gateway permissions.
 
+### Extension inventory observations
+
+The existing `readVisible` extension action reads logical, currently rendered
+cards in the visible Extensions view. Decorative child nodes, hidden cards and
+empty placeholders do not become extra entries. Names/identifiers, authors,
+versions and the original 200 UTF-16-unit description budget are preserved;
+description clipping stops at complete display graphemes. `count` remains the
+number returned; `observedTotal`, `truncated` and `scope: "visible-extensions"`
+describe the bounded renderer observation, not a complete installed inventory.
+The default maximum is still 50, with zero a valid cap. An absent view or an
+invalid snapshot is unavailable, not an observed empty list.
+
+Install-state fields remain read-only. Exact visible positive/negative state
+badges produce `installed: true/false` and `installationStatus:
+"installed"/"not-installed"`. Missing or contradictory badge evidence produces
+`installed: null` and `installationStatus: "unknown"`; a class containing the
+substring "installed" alone is not evidence. The same bounded projection is
+used by existing marketplace-result display, without changing its query
+entry, connection, or action routing.
+
+The optional, injected CLI inventory operation retains its existing invocation
+and string `items` array. It recognizes reported extension identifiers with
+optional version, removes blank lines/line terminators and repeated equivalent
+identifier/version entries, and preserves first spelling/order and distinct
+versions. A zero exit code with recognized inventory (including an empty list)
+produces `complete:true`. A nonzero/signal exit or unrecognized output produces
+`ok:false` and `complete:false`; any validated partial rows remain labeled
+incomplete, with counts of unrecognized and duplicate lines (not raw diagnostic
+text). An unavailable executor or malformed receipt cannot produce a successful
+empty inventory. These display changes neither enable the optional executor
+nor change installation, removal, enablement or authorization behavior.
+
 ### Public discovery catalog snapshots
 
 Static command, prompt, OpenAPI and MCP descriptors are module-owned catalog
