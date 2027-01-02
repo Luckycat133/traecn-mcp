@@ -16,6 +16,7 @@ const { hasCompletionChecks } = require('../src/http/completion-checks');
 const { createTraecnCliCleanup } = require('./traecn-cli-cleanup');
 const { createTraecnCliWait } = require('./traecn-cli-wait');
 const { createTraecnCliOps } = require('./traecn-cli-ops');
+const { formatBatchProgress } = require('../src/shared/batch-observation');
 
 const COLORS = {
   reset: '\x1b[0m',
@@ -144,15 +145,13 @@ function apiRequest(method, endpoint, body) {
 }
 
 function showProgress(current, total, label = '') {
-  const width = 30;
-  const filled = Math.round((current / total) * width);
-  const empty = width - filled;
-  const bar = '█'.repeat(filled) + '░'.repeat(empty);
-  const percent = Math.round((current / total) * 100);
-  process.stdout.write(`\r${color('cyan', label)} [${bar}] ${percent}% (${current}/${total})`);
-  if (current === total) {
-    process.stdout.write('\n');
+  const progress = formatBatchProgress(current, total);
+  if (!progress) {
+    process.stdout.write(`\r${color('cyan', label)} unavailable\n`);
+    return;
   }
+  process.stdout.write(`\r${color('cyan', label)} [${progress.bar}] ${progress.percent}% (${current}/${total})`);
+  if (progress.complete) process.stdout.write('\n');
 }
 
 function showHelp() {

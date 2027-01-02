@@ -524,6 +524,36 @@ text). An unavailable executor or malformed receipt cannot produce a successful
 empty inventory. These display changes neither enable the optional executor
 nor change installation, removal, enablement or authorization behavior.
 
+### Batch status and progress presentation
+
+The CLI's existing batch status read and post-submission observation share a
+read-only batch receipt projection. The server's batch ID, lifecycle status
+and original item IDs are unchanged. A complete list of unique item IDs must
+agree with its reported total, done and failed counts. Optional legacy
+cancelled, pending, outstanding and unconfirmed-stop counts can be derived from
+the full list when absent; supplied counts must agree. A terminal group cannot
+contain an unsettled item. Contradictory/malformed receipts are reported as
+unavailable instead of displaying misleading completion.
+
+The status view distinguishes executing slots (including a reserved or queued
+child) from approvals/reviews and reports pending, cancelled, settled and
+unconfirmed native stops separately. It retains the actual gateway state on
+each item when available, labels confirmation-pending/recovery/cancellation
+evidence, and distinguishes notification state from task execution. A group
+reported `completed` means settled; only all-done, confirmed, consistent
+receipts receive the successful Completed label. An unconfirmed item result
+is labeled provisional. Short result text is not padded with an ellipsis;
+long display snippets keep their 100-unit UTF-16 budget at grapheme boundaries,
+zero priority is visible and structured error messages are rendered as text.
+
+The submission-follow display counts done, failed and cancelled rows as
+settled, and keeps confirmation-pending/recovery distinct from success. The
+existing progress bar remains 30 units, with impossible or unavailable
+measurements not converted to fake percentages. The existing polling interval,
+gateway submission and cancellation actions, durable task logic and permissions
+are unchanged; the CLI does not claim success from an invalid or unconfirmed
+terminal receipt.
+
 ### Public discovery catalog snapshots
 
 Static command, prompt, OpenAPI and MCP descriptors are module-owned catalog

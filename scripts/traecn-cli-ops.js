@@ -3,11 +3,14 @@
 const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
+const { projectBatchObservation } = require('../src/shared/batch-observation');
+const { displayErrorText } = require('../src/shared/task-preview');
 
 function createTraecnCliOps(deps) {
   const {
     color, loadConfig, saveConfig,
     apiRequest, showProgress, parseJsonArg, buildProofCliArgs, CONFIG_FILE,
+    delay = ms => new Promise(resolve => setTimeout(resolve, ms)),
   } = deps;
 
 async function cmdCapabilities(args) {
@@ -241,24 +244,22 @@ async function cmdConfig(args) {
 
 async function readBatchStatus(batchId) {
   const response = await apiRequest('GET', `/api/tasks/batch/${encodeURIComponent(batchId)}`);
-  const batch = response.data;
-  if (response.status === 404) {
+  const batch = response?.data;
+  if (response?.status === 404) {
     throw new Error(`Batch ${batchId} not found`);
   }
-  if (response.status !== 200) {
-    throw new Error(batch?.error || `Reading batch status failed (HTTP ${response.status})`);
+  if (response?.status !== 200) {
+    const detail = Number.isInteger(response?.status) ? `HTTP ${response.status}` : 'invalid HTTP receipt';
+    throw new Error(displayErrorText(batch?.error) || `Reading batch status failed (${detail})`);
   }
   if (batch?.batchId !== batchId) {
     throw new Error(`Status not confirmed for batch ${batchId}`);
   }
-  const counts = [batch.totalCount, batch.completedCount, batch.failedCount];
-  if (!['running', 'completed', 'cancelled'].includes(batch.status) ||
-      !counts.every(count => Number.isSafeInteger(count) && count >= 0) ||
-      batch.completedCount + batch.failedCount > batch.totalCount ||
-      !Array.isArray(batch.tasks)) {
-    throw new Error(`Invalid batch status for ${batchId}`);
+  const observation = projectBatchObservation(batch);
+  if (!observation) {
+    throw new Error(`Invalid batch status for ${batchId}: item/count mismatch or invalid observation`);
   }
-  return batch;
+  return { ...batch, observation };
 }
 
 async function cmdBatch(args) {
@@ -330,31 +331,34 @@ async function cmdBatch(args) {
         console.log(color('dim', `Batch ID: ${result.data.batchId}`));
         console.log(color('dim', `Status: ${result.data.status}`));
 
-        let completed = 0;
         const total = tasks.length;
 
         while (true) {
-          await new Promise(r => setTimeout(r, 1000));
+          await delay(1000);
           const status = await readBatchStatus(result.data.batchId);
           if (status.totalCount !== total) {
             throw new Error(`Batch task count mismatch: submitted ${total}, received ${status.totalCount}`);
           }
-          completed = status.completedCount + status.failedCount;
-          showProgress(completed, total, 'Progress');
+          const { counts, confirmationPending, recoveryRequired, confirmedSuccess } = status.observation;
+          const progressLabel = recoveryRequired ? 'Settled (recovery required)' :
+            confirmationPending ? 'Settled (confirmation pending)' : 'Settled';
+          showProgress(counts.settled, total, progressLabel);
 
           if (status.status === 'completed' || status.status === 'cancelled') {
-            // "completed" means all tasks settled, not that all of them succeeded.
-            if (status.status === 'cancelled' || status.failedCount > 0 || (status.cancelledCount ?? 0) > 0) {
-              console.error(color('red', `Batch ${status.batchId} ${status.status}: ${status.completedCount}/${total} completed, ${status.failedCount} failed, ${status.cancelledCount ?? 0} cancelled`));
+            // The reported lifecycle status is unchanged. Settlement is not
+            // all-success, and unconfirmed evidence is not completion.
+            if (status.status === 'cancelled' || counts.failed > 0 || counts.cancelled > 0) {
+              const unresolved = [confirmationPending ? 'confirmation pending' : '', recoveryRequired ? 'recovery required' : '',
+                counts.unconfirmedStops ? `${counts.unconfirmedStops} native stops unconfirmed` : ''].filter(Boolean);
+              console.error(color('red', `Batch ${status.batchId} ${status.status}: ${counts.completed}/${total} completed, ${counts.failed} failed, ${counts.cancelled} cancelled${unresolved.length ? '; ' + unresolved.join(', ') : ''}`));
               process.exitCode = 1;
               return;
             }
-            if (status.completedCount !== total || status.tasks.length !== total ||
-                status.tasks.some(task => task?.status !== 'done')) {
-              throw new Error(`Batch ${status.batchId} terminal receipt mismatch; not all ${total} tasks are confirmed done`);
+            if (!confirmedSuccess) {
+              throw new Error(`Batch ${status.batchId} terminal receipt mismatch; confirmation pending or recovery/stop unconfirmed`);
             }
             console.log(color('green', '\n✓ Batch completed'));
-            console.log(color('dim', `Completed: ${status.completedCount}, Failed: ${status.failedCount}`));
+            console.log(color('dim', `Completed: ${counts.completed}, Failed: ${counts.failed}`));
             break;
           }
         }
@@ -379,27 +383,37 @@ async function cmdBatch(args) {
 
     try {
       const batch = await readBatchStatus(batchId);
+      const observed = batch.observation;
+      const { counts } = observed;
       console.log(`\n${color('bold', `═══ Batch ${batch.batchId} ═══`)}\n`);
-      console.log(`  ${color('cyan', 'Status:')}     ${batch.status === 'completed' ? color('green', '● Completed') : batch.status === 'cancelled' ? color('red', '● Cancelled') : color('yellow', '● ' + batch.status)}`);
-      console.log(`  ${color('cyan', 'Strategy:')}   ${batch.strategy}`);
-      console.log(`  ${color('cyan', 'Total:')}      ${batch.totalCount}`);
-      console.log(`  ${color('green', 'Completed:')} ${batch.completedCount}`);
-      console.log(`  ${color('red', 'Failed:')}      ${batch.failedCount}`);
-      console.log(`  ${color('yellow', 'Pending:')} ${batch.pendingCount || 0}`);
-      console.log(`  ${color('cyan', 'Running:')}    ${batch.executingCount || 0}`);
+      console.log(`  ${color('cyan', 'Status:')}     ${color(observed.tone, '● ' + observed.label)}`);
+      console.log(`  ${color('cyan', 'Strategy:')}   ${observed.strategy}`);
+      console.log(`  ${color('cyan', 'Total:')}      ${counts.total}`);
+      console.log(`  ${color('green', 'Completed:')} ${counts.completed}`);
+      console.log(`  ${color('red', 'Failed:')}      ${counts.failed}`);
+      console.log(`  ${color('red', 'Cancelled:')}   ${counts.cancelled}`);
+      console.log(`  ${color('yellow', 'Pending:')} ${counts.pending}`);
+      console.log(`  ${color('cyan', 'Executing slots:')}    ${counts.executing}`);
+      console.log(`  ${color('yellow', 'Awaiting approval:')} ${counts.approval}`);
+      console.log(`  ${color('yellow', 'Awaiting review:')} ${counts.review}`);
+      console.log(`  ${color('cyan', 'Outstanding:')} ${counts.outstanding}`);
+      console.log(`  ${color('cyan', 'Settled:')} ${counts.settled}/${counts.total}`);
+      console.log(`  ${color('yellow', 'Unconfirmed stops:')} ${counts.unconfirmedStops}`);
+      for (const notice of observed.notices) console.log(color('yellow', `  ${notice}`));
 
       console.log(`\n${color('bold', 'Tasks:')}`);
-      batch.tasks.forEach((task, _i) => {
-        const statusIcon = task.status === 'done' ? color('green', '✓') : task.status === 'error' ? color('red', '✗') : task.status === 'executing' ? color('yellow', '▶') : color('dim', '○');
-        const priorityLabel = task.priority ? color('dim', `[P${task.priority}]`) : '';
-        console.log(`  ${statusIcon} ${priorityLabel} ${task.taskId}`);
-        if (task.result && task.result.text) {
-          console.log(color('dim', `    → ${task.result.text.substring(0, 100)}...`));
+      for (const task of observed.tasks) {
+        const priorityLabel = task.priority === null ? '' : color('dim', `[P${task.priority}]`);
+        const gateway = task.gatewayStatus ? ` · gateway ${task.gatewayStatus}` : '';
+        const pending = task.confirmationPending ? ' (confirmation pending)' : '';
+        const stop = task.stopUnconfirmed ? ' (native stop unconfirmed)' : '';
+        console.log(`  ${color(task.tone, task.icon)} ${priorityLabel} ${task.taskId} · ${task.label}${gateway}${pending}${stop}`);
+        if (task.resultPreview) {
+          const prefix = task.confirmationPending ? 'Provisional result: ' : '';
+          console.log(color('dim', `    → ${prefix}${task.resultPreview}`));
         }
-        if (task.error) {
-          console.log(color('red', `    → Error: ${task.error}`));
-        }
-      });
+        if (task.error) console.log(color('red', `    → Error: ${task.error}`));
+      }
       console.log('');
     } catch (err) {
       console.error(color('red', `Request failed: ${err.message}`));
