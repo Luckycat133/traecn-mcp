@@ -279,7 +279,7 @@ asyncTest('collectResponse uses the captured finish summary and preserves its ac
   const { driver, assistant } = capturedResponseFixture();
   const result = await driver.collectResponse();
   assert.strictEqual(result.stable, true);
-  assert.strictEqual(result.text, capturedFinishSummary.replace(/\s+/g, ' ').trim());
+  assert.strictEqual(result.text, capturedFinishSummary);
   assert.ok(result.text.includes('v24.13.0'));
   assert.strictEqual(result.traceText, assistant.innerText.trim());
 });

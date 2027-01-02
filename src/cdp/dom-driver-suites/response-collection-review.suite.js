@@ -22,7 +22,7 @@ asyncTest('collectResponse resolves the current finish-card review without a bod
   assert.deepStrictEqual(actions, ['keep_all']);
   assert.strictEqual(result.stable, true);
   assert.strictEqual(reviewPending, false);
-  assert.strictEqual(result.text, capturedFinishSummary.replace(/\s+/g, ' ').trim());
+  assert.strictEqual(result.text, capturedFinishSummary);
   assert.strictEqual(result.traceText, assistant.innerText.trim());
 });
 
@@ -47,7 +47,7 @@ asyncTest('collectResponse keeps an unresolved finish-card review pending and re
     assert.strictEqual(pending.reviewGatePending, true);
     assert.strictEqual(pending.timedOut, false);
     assert.strictEqual(pending.traceText, undefined);
-    assert.strictEqual(pending.text, capturedFinishSummary.replace(/\s+/g, ' ').trim());
+    assert.strictEqual(pending.text, capturedFinishSummary);
     assert.deepStrictEqual(actions, ['keep_all']);
 
     const result = await driver.collectResponse();

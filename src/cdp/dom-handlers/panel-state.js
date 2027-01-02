@@ -289,6 +289,10 @@ function _extractLatestIdeAssistantState(panelState, skipText, options = {}) {
     isComplete: isComplete || (latestText.includes('完成') && !inProgress),
     hasResponse: (structurallyComplete && !!latestAssistant.finalText) || (!inProgress && latestText.length > 20),
     ...(panelState.standalone && structurallyComplete && latestAssistant.finalText ? { nativeFinalReply: true } : {}),
+    // This is presentation provenance only, not a native ownership or
+    // completion receipt. Legacy IDE finish cards also have exact text.
+    ...(structurallyComplete && latestAssistant.finalText && options.detailLevel !== 'trace'
+      ? { formattedFinalReply: true } : {}),
     // Keep the process and final summary from this one assistant snapshot.
     // Completion collection decides when they can be persisted for the task.
     ...(structurallyComplete && latestAssistant.finalText

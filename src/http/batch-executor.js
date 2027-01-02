@@ -1,5 +1,7 @@
 'use strict';
 
+const { resultComparisonText } = require('../shared/result-presentation');
+
 /**
  * BatchExecutor — owns batch group scheduling, concurrency slot clamping,
  * snapshot state synchronization, completion notifications, and per-result
@@ -418,7 +420,7 @@ class BatchExecutor {
   backgroundResultRetryMode(result, task = null) {
     if (!result || result.needsApproval || result.interrupted) return null;
     if(task?.reviewGateDecisionPending || result.interactionObservationPending || (result.reviewGatePending && result.stable!==true))return 'collect';
-    const text = typeof result.text === 'string' ? result.text.trim() : '';
+    const text = resultComparisonText(result).trim();
     // A standalone native result has a turn receipt, not a verified
     // provider-side failure/retry receipt. A textual model failure cannot
     // authorize another prompt into that conversation. Existing Workbench
@@ -452,8 +454,8 @@ class BatchExecutor {
     if (result.reviewGatePending && result.stable !== true) return false;
     if (result.stable !== true && result.timedOut !== true) return false;
     return (
-      (this._isReviewableResult(result) || this._hasStrongCompletionEvidence(result?.text)) &&
-      !this._isFailedResultText(result?.text || '') &&
+      (this._isReviewableResult(result) || this._hasStrongCompletionEvidence(resultComparisonText(result))) &&
+      !this._isFailedResultText(resultComparisonText(result)) &&
       !this._isEchoedTaskResult(result, task)
     );
   }
@@ -474,8 +476,8 @@ class BatchExecutor {
     }
     if (result.stable !== true && result.timedOut !== true) return false;
     return (
-      (this._isSuccessfulResult(result) || this._hasStrongCompletionEvidence(result?.text)) &&
-      !this._isFailedResultText(result?.text || '') &&
+      (this._isSuccessfulResult(result) || this._hasStrongCompletionEvidence(resultComparisonText(result))) &&
+      !this._isFailedResultText(resultComparisonText(result)) &&
       !this._isEchoedTaskResult(result, task)
     );
   }
@@ -497,7 +499,7 @@ class BatchExecutor {
   }
 
   _isEchoedTaskResult(result, task = null) {
-    const text = typeof result?.text === 'string' ? result.text : '';
+    const text = resultComparisonText(result);
     // An adoption label is not the sent prompt and cannot identify its echo.
     const taskText = isAdoptedTask(task) || requiresExactNativeResult(task) ? (result?.[NATIVE_TURN_OWNERSHIP]?.taskText || '')
       : typeof task?.task === 'string' ? task.task : '';

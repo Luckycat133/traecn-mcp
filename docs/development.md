@@ -483,3 +483,35 @@ Operation-level entries override the corresponding inherited path-level
 description; path metadata is not reported as another HTTP operation.
 These are read-only discovery descriptions, not new routes, permissions or
 confirmation rules; the full OpenAPI document remains the schema reference.
+
+### Assistant result presentation and comparison
+
+The legacy response collector observes two views of a response. The existing
+compact comparison view retains its whitespace normalization and previous
+control heuristics for stale/echo detection, review observation, polling,
+retry/completion classification and legacy ownership checks. It must not be
+used as a display transform. The presentation view preserves line breaks,
+indentation and literal text in the observed result. A selected structured
+finish-card or final markdown block is returned as captured, including role
+words and status-like labels appearing in its content; standalone native
+finish receipts and original trace evidence are unchanged.
+
+Unstructured legacy transcript cleanup is conservative: explicit role/thought
+envelopes and the known flat UI wrapper can be removed, but ordinary document
+length, general mentions of tools or thoughts, later report headings and
+quoted/fenced/indented examples do not prove a new final-report boundary.
+Interruption, cancellation, timeout and pending-interaction paths carry the
+presentation belonging to the same observed response, not the previous
+comparison string or a later poll.
+
+When presentation and comparison differ, the internal result stores the
+legacy comparison string alongside the formatted `text`, including in the
+active queue snapshot so a restart uses the same established decisions.
+Existing records without that field retain their earlier interpretation.
+User-facing result projections remove the internal comparison field (and
+ordinary responses still do not include the full execution trace). An
+explicit trace read returns the original stored trace. Historical read
+projection recognizes the known complete workbench-only placeholders without
+hiding an ordinary answer that quotes a welcome label; a separately captured
+final summary is not compacted again. None of these presentation changes
+grants a new native ownership or interaction receipt.

@@ -1,5 +1,7 @@
 'use strict';
 
+const { resultComparisonText } = require('../shared/result-presentation');
+
 /**
  * Background task normalization, fallback model probing, live snapshot
  * refreshes, review-gate recovery, dialog auto-approval, completion-check
@@ -288,7 +290,7 @@ async function recoverAwaitingReviewFromGate(ctx, task, {driver=ctx.driver,check
 }
 
 function keepSubmittedTaskWaitingInQueue(ctx, taskId, task, result = {}) {
-  const text = typeof result.text === 'string' ? result.text : '';
+  const text = resultComparisonText(result);
   const queuePosition = result.queuePosition || ctx._parseQueuePositionFromText(text);
   task.status = 'executing';
   delete task.interactionRequestId;
@@ -568,7 +570,7 @@ async function finalizeCollectedBackgroundResult(ctx, taskId, task, result, {dri
     task.answeredDialog?.action === 'deny' &&
     result.stable === true &&
     /\u547d\u4ee4\u5df2(?:\u53d6\u6d88|\u8df3\u8fc7)(?:\u6267\u884c)?|command[^\n]{0,300}(?:skipped|cancelled)/i.test(
-      String(result.text || '')
+      resultComparisonText(result)
     )
   ) {
     await ctx._finalizeBackgroundTask(taskId, task, 'cancelled', {

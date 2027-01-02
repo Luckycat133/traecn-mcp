@@ -1,5 +1,7 @@
 'use strict';
 
+const { resultComparisonText } = require('../shared/result-presentation');
+
 /**
  * Solo conversation target normalization, task-to-conversation ownership
  * verification, and active Solo chat capture/switching helpers.
@@ -148,7 +150,7 @@ function taskOwnershipSignals(task) {
 
 function resultBelongsToSubmittedTask(result, task) {
   if (!task || task.submittedToTrae !== true) return true;
-  const text = String(result?.text || '');
+  const text = resultComparisonText(result);
   if (!text.trim() && !isAdoptedTask(task) && !requiresSubmittedTurn(task)) return true;
   const native = result?.[NATIVE_TURN_OWNERSHIP];
   if(requiresSubmittedTurn(task)) {

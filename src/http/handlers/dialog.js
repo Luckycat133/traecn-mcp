@@ -1,5 +1,7 @@
 'use strict';
 
+const { resultComparisonText } = require('../../shared/result-presentation');
+
 /**
  * Dialog / approval HTTP handlers (`/api/dialog/*`) and shared
  * approval-task resumption helpers.
@@ -127,7 +129,7 @@ function resumeApprovalRequiredTasksAfterInteraction(
       if (taskDialogType && !COMMAND_DIALOG_TYPES.includes(taskDialogType)) return false;
       const storedCommand = String(task.result?.command || '').trim();
       if (storedCommand) return storedCommand === normalizedCommand;
-      const taskInteractionText = String(task.result?.question || task.result?.text || '').trim();
+      const taskInteractionText = String(task.result?.question || resultComparisonText(task.result)).trim();
       if (taskInteractionText === normalizedCommand) return true;
       const legacyRunQuestion = /^(?:运行|执行|run|execute)\s+([\s\S]+)$/i.exec(taskInteractionText);
       return Boolean(

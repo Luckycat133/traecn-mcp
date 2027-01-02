@@ -1,5 +1,7 @@
 'use strict';
 
+const { withResultComparison } = require('../../shared/result-presentation');
+
 /**
  * response-collection handlers.
  *
@@ -46,7 +48,21 @@ async function readCompletedNativeTurn(driver, options) {
   }, state);
 }
 
-const { hasCompletionMarker, chooseReviewGateAction, extractFinalAssistantResultText, cleanAssistantResultText } = require('./response-text');
+const { hasCompletionMarker, chooseReviewGateAction, extractFinalAssistantResultText, cleanAssistantResultText, legacyCompactAssistantResultText } = require('./response-text');
+
+// Comparison text retains the previous legacy heuristics verbatim. The
+// independently retained presentation text is never used to authorize a
+// review, infer completion, accept stale output, or lower polling thresholds.
+function responseProjection(value, provenance = {}) {
+  const source = String(value || '');
+  const control = provenance.nativeFinalReply
+    ? source
+    : legacyCompactAssistantResultText(sanitizeActivityText(source));
+  const text = provenance.nativeFinalReply || provenance.formattedFinalReply
+    ? source
+    : control ? cleanAssistantResultText(source,{legacyCompletedEnvelope:provenance.taskComplete===true}) || control : '';
+  return { control, text };
+}
 
 /**
  * Core polling method. Checks multiple response sources in priority order:
@@ -83,6 +99,7 @@ async function _pollResponseState(driver, options = {}) {
       awaitingAssistant: taskSourceResult.awaitingAssistant,
       nativeOwnershipPending: taskSourceResult.nativeOwnershipPending,
       nativeFinalReply: taskSourceResult.nativeFinalReply,
+      formattedFinalReply: taskSourceResult.formattedFinalReply,
       nativeTurnOwnership: taskSourceResult.nativeTurnOwnership,
       matchedUser: taskSourceResult.matchedUser,
       ...(taskSourceResult.traceText ? { traceText: taskSourceResult.traceText } : {})
@@ -188,6 +205,7 @@ async function _pollResponseState(driver, options = {}) {
     state.taskText = taskSourceResult.text;
     state.taskInProgress = taskSourceResult.inProgress;
     state.taskComplete = taskSourceResult.isComplete;
+    if (taskSourceResult.formattedFinalReply) state.formattedFinalReply = true;
     if (typeof taskSourceResult.traceText === 'string' && taskSourceResult.traceText.trim()) {
       state.traceText = taskSourceResult.traceText;
     }
@@ -229,7 +247,7 @@ async function collectResponse(driver, options = {}, clock = { now: Date.now, sl
   const now = () => clock.now();
   const startTime = now();
   const shouldStop = typeof options.shouldStop === 'function' ? options.shouldStop : () => false;
-  const stoppedResult = text => ({ text: text || '', stable: false, cancelled: true, elapsedMs: now() - startTime });
+  const stoppedResult = (text, control = text) => withResultComparison({ text: text || '', stable: false, cancelled: true, elapsedMs: now() - startTime }, control);
   const pause = async ms => {
     const deadline = now() + ms;
     while (!shouldStop()) {
@@ -275,6 +293,8 @@ async function collectResponse(driver, options = {}, clock = { now: Date.now, sl
   let stableCount = 0;
   let warmingUp = true;
   let lastText = '';
+  let lastResultText = '';
+  const remember = (control, text) => { lastText=control; lastResultText=text; };
   let initialText = null;
   let inQueueSince = null;
   let truncationSince = null;
@@ -334,32 +354,33 @@ async function collectResponse(driver, options = {}, clock = { now: Date.now, sl
     }
 
     while (now() - startTime < driver.config.timeoutMs) {
-      if (shouldStop()) return stoppedResult(lastText);
+      if (shouldStop()) return stoppedResult(lastResultText,lastText);
       const state = await driver._pollResponseState(pollOptions);
-      if (shouldStop()) return stoppedResult(lastText);
+      if (shouldStop()) return stoppedResult(lastResultText,lastText);
       if (state.nativeOwnershipPending) {
         if(options.exactExpectedTask===true)return {text:'',stable:false,elapsedMs:now()-startTime,interactionObservationPending:true};
-        lastText = '';
+        remember('', '');
         stableCount = 0;
         await pause(pollInterval);
         continue;
       }
       if (state.interrupted === true) {
-        return {
-          text: cleanAssistantResultText(sanitizeActivityText(state.taskText || '')),
+        const partial=responseProjection(state.taskText);
+        return withResultComparison({
+          text: partial.text,
           stable: false,
           interrupted: true,
           error: 'Trae task output was interrupted before completion',
           elapsedMs: now() - startTime
-        };
+        },partial.control);
       }
       if (state.awaitingAssistant) {
-        lastText = '';
+        remember('', '');
         stableCount = 0;
       }
-      const completionCandidate = state.nativeFinalReply
-        ? state.taskText
-        : cleanAssistantResultText(sanitizeActivityText(state.taskText || state.responseText || ''));
+      const completion = responseProjection(state.nativeFinalReply ? state.taskText : (state.taskText || state.responseText || ''), state);
+      const completionCandidate = completion.control;
+      const completionResult = completion.text;
       const completionLooksStale = completionCandidate && !state.matchedUser && (
         (driver._preSendSnapshot && driver._preSendSnapshot.includes(completionCandidate)) ||
         (driver._lastTaskText && driver._lastTaskText.includes(completionCandidate))
@@ -368,24 +389,24 @@ async function collectResponse(driver, options = {}, clock = { now: Date.now, sl
       const reviewGate=state.awaitingAssistant?null:await driver.checkTaskReviewGate(nativeOptions);
       observationPending=!state.awaitingAssistant && !confirmedReviewGateObservation(reviewGate);
       unresolvedReview=confirmedReviewGateObservation(reviewGate) && reviewGate.awaitingReview && reviewGate.reviewCount!==0;
-      if (shouldStop()) return stoppedResult(lastText);
-      const pendingReview=()=>addNativeTurnOwnership({text:completionCandidate,stable:false,
-        elapsedMs:now()-startTime,timedOut:false,needsApproval:false,reviewGatePending:true},state);
+      if (shouldStop()) return stoppedResult(lastResultText,lastText);
+      const pendingReview=()=>addNativeTurnOwnership(withResultComparison({text:completionResult,stable:false,
+        elapsedMs:now()-startTime,timedOut:false,needsApproval:false,reviewGatePending:true},completionCandidate),state);
       const reviewAuthority=options.reviewGateAuthority;
       if(reviewGate && reviewAuthority && !await reviewAuthority.observe(reviewGate))return pendingReview();
-      if(shouldStop())return stoppedResult(lastText);
+      if(shouldStop())return stoppedResult(lastResultText,lastText);
       if(unresolvedReview && !completionLooksStale && hasTaskText && state.taskComplete===true) {
         // Before the native gate decision, verify absence of a separate
         // pending approval in the same conversation.
         const gateDialog=await driver.checkForApprovalDialog(nativeOptions);
-        if(shouldStop())return stoppedResult(lastText);
+        if(shouldStop())return stoppedResult(lastResultText,lastText);
         if(!confirmedApproval(gateDialog))return pendingReview();
         if(gateDialog.needsApproval) {
-          return addNativeTurnOwnership({text:completionCandidate,stable:false,elapsedMs:now()-startTime,needsApproval:true,
+          return addNativeTurnOwnership(withResultComparison({text:completionResult,stable:false,elapsedMs:now()-startTime,needsApproval:true,
             question:gateDialog.question,dialogType:gateDialog.dialogType,
             ...(gateDialog.questionIdentity?{questionIdentity:gateDialog.questionIdentity}:{}),options:gateDialog.options || [],
             buttons:gateDialog.buttons || [],approvalDecision:gateDialog.approvalDecision || null,
-            commandRisk:gateDialog.commandRisk || null,riskReasons:gateDialog.riskReasons || [],command:gateDialog.command || null},state);
+            commandRisk:gateDialog.commandRisk || null,riskReasons:gateDialog.riskReasons || [],command:gateDialog.command || null},completionCandidate),state);
         }
         const action=chooseReviewGateAction(state);
         if(reviewAuthority && !reviewAuthority.prepare(reviewGate,action))return pendingReview();
@@ -396,15 +417,16 @@ async function collectResponse(driver, options = {}, clock = { now: Date.now, sl
         if(gateResolution?.success!==true || !settled)return pendingReview();
         unresolvedReview=false;
         await pause(Math.max(driver.config.postActionDelayMs * 2, 500));
-        if(shouldStop())return stoppedResult(lastText);
+        if(shouldStop())return stoppedResult(lastResultText,lastText);
       }
       let currentText = completionCandidate;
+      let currentResultText = completionResult;
       // Once the native turn is verified, release the UI lock promptly for its pending interaction.
       const approvalCheckInterval = driver.config.approvalPollIntervalMs || 3000;
       if (requiresNativeSession || state.taskComplete===true || unresolvedReview || driver._lastApprovalCheckAt === undefined
         || (now() - driver._lastApprovalCheckAt) >= approvalCheckInterval) {
         const approvalDialog=await driver.checkForApprovalDialog(nativeOptions);
-        if (shouldStop()) return stoppedResult(lastText);
+        if (shouldStop()) return stoppedResult(lastResultText,lastText);
         if(!confirmedApproval(approvalDialog)) {
           observationPending=true;
           // Failure to observe is not approval absence. Retry on the next
@@ -423,8 +445,8 @@ async function collectResponse(driver, options = {}, clock = { now: Date.now, sl
           if (approvalDuration >= approvalTimeoutMs) {
             driver._approvalDialogFirstSeenAt = undefined;
             driver._lastApprovalCheckAt = undefined;
-            return {
-              text: currentText || '',
+            return withResultComparison({
+              text: currentResultText || '',
               stable: false,
               elapsedMs: now() - startTime,
               needsApproval: true,
@@ -436,12 +458,12 @@ async function collectResponse(driver, options = {}, clock = { now: Date.now, sl
               riskReasons: approvalDialog.riskReasons || [],
               command: approvalDialog.command || null,
               approvalTimedOut: true
-            };
+            },currentText);
           }
           driver._approvalDialogFirstSeenAt = undefined;
           driver._lastApprovalCheckAt = undefined;
-          return {
-            text: currentText || '',
+          return withResultComparison({
+            text: currentResultText || '',
             stable: false,
             elapsedMs: now() - startTime,
             needsApproval: true,
@@ -453,13 +475,14 @@ async function collectResponse(driver, options = {}, clock = { now: Date.now, sl
             commandRisk: approvalDialog.commandRisk || null,
             riskReasons: approvalDialog.riskReasons || [],
             command: approvalDialog.command || null
-          };
+          },currentText);
         }
       }
 
       if(observationPending || unresolvedReview) {
         // Missing review/approval evidence cannot make a reply complete.
-        lastText=completionCandidate || lastText;stableCount=0;
+        if(completionCandidate)remember(completionCandidate,completionResult);
+        stableCount=0;
         await pause(pollInterval);continue;
       }
       if (state.awaitingAssistant || (state.nativeFinalReply && completionLooksStale)) {
@@ -468,24 +491,23 @@ async function collectResponse(driver, options = {}, clock = { now: Date.now, sl
       }
 
       if (!completionLooksStale && hasTaskText && state.taskComplete === true) {
-        const text = completionCandidate;
-        if (!state.nativeFinalReply && driver._isModelErrorResponseText(text)) {
-          return { text, stable: false, elapsedMs: now() - startTime, modelError: true, error: 'Trae model request failed' };
+        if (!state.nativeFinalReply && driver._isModelErrorResponseText(completionCandidate)) {
+          return withResultComparison({ text: completionResult, stable: false, elapsedMs: now() - startTime, modelError: true, error: 'Trae model request failed' },completionCandidate);
         }
-        if (text && (state.nativeFinalReply || !driver._isIncompleteResponseText(text))) {
-          return addNativeTurnOwnership({
-            text,
+        if (completionCandidate && (state.nativeFinalReply || !driver._isIncompleteResponseText(completionCandidate))) {
+          return addNativeTurnOwnership(withResultComparison({
+            text: completionResult,
             stable: true,
             elapsedMs: now() - startTime,
             ...(state.traceText ? { traceText: state.traceText } : {})
-          }, state);
+          },completionCandidate), state);
         }
       }
 
       if (options.exactExpectedTask === true) {
         // An adopted native turn cannot fall back to document-wide text or
         // a stable partial answer. Require its actual finish receipt.
-        lastText = completionCandidate || '';
+        remember(completionCandidate || '', completionResult || '');
         await pause(pollInterval);
         continue;
       }
@@ -499,10 +521,11 @@ async function collectResponse(driver, options = {}, clock = { now: Date.now, sl
       );
       if (currentLooksLikePromptEcho) {
         currentText = '';
+        currentResultText = '';
       }
 
       if (state.taskInProgress) {
-        lastText = currentText;
+        remember(currentText,currentResultText);
         stableCount = 0;
         await pause(pollInterval);
         continue;
@@ -513,22 +536,24 @@ async function collectResponse(driver, options = {}, clock = { now: Date.now, sl
         // scan, otherwise editor text can be mistaken for the assistant reply.
         const panelText = await driver._captureIdePanelText();
         if (panelText) {
-          currentText = cleanAssistantResultText(sanitizeActivityText(panelText));
+          const projection=responseProjection(panelText);
+          currentText=projection.control; currentResultText=projection.text;
         }
       }
 
       if ((!currentText || currentText.length <= 10 || driver._isIncompleteResponseText(currentText)) && !isIdeMode) {
         const contentScan = await driver._scanContentArea();
         if (contentScan && contentScan.areaFound && contentScan.text) {
-          currentText = cleanAssistantResultText(sanitizeActivityText(contentScan.text));
+          const projection=responseProjection(contentScan.text);
+          currentText=projection.control; currentResultText=projection.text;
         }
       }
 
       if (initialText === null && currentText) initialText = currentText;
 
       if (warmingUp) {
-        if (currentText !== initialText) { lastText = currentText; stableCount = 0; }
-        if (now() - startTime >= warmupMs) { warmingUp = false; lastText = currentText; }
+        if (currentText !== initialText) { remember(currentText,currentResultText); stableCount = 0; }
+        if (now() - startTime >= warmupMs) { warmingUp = false; remember(currentText,currentResultText); }
         await pause(pollInterval);
         continue;
       }
@@ -537,6 +562,7 @@ async function collectResponse(driver, options = {}, clock = { now: Date.now, sl
         hasCheckedInitialSnapshot = true;
         if (currentText && driver._preSendSnapshot.includes(currentText)) {
           currentText = '';
+          currentResultText = '';
         }
       }
 
@@ -556,7 +582,7 @@ async function collectResponse(driver, options = {}, clock = { now: Date.now, sl
         if (!inQueueSince) inQueueSince = now();
         // Wait indefinitely until queue clears - no timeout on queue
         // The point is to persist until the request goes through
-        lastText = currentText; await pause(queuePollInterval); continue;
+        remember(currentText,currentResultText); await pause(queuePollInterval); continue;
       }
 
       inQueueSince = null;
@@ -564,9 +590,9 @@ async function collectResponse(driver, options = {}, clock = { now: Date.now, sl
       if (isTruncationSignal(currentText)) {
         if (!truncationSince) truncationSince = now();
         if (now() - truncationSince > truncationTimeout) {
-          return { text: currentText, stable: false, elapsedMs: now() - startTime, truncated: true, timedOut: false };
+          return withResultComparison({ text: currentResultText, stable: false, elapsedMs: now() - startTime, truncated: true, timedOut: false },currentText);
         }
-        lastText = currentText; await pause(pollInterval); continue;
+        remember(currentText,currentResultText); await pause(pollInterval); continue;
       }
 
       truncationSince = null;
@@ -581,12 +607,12 @@ async function collectResponse(driver, options = {}, clock = { now: Date.now, sl
       if (isGrowing) {
         streamingGrowthFrames++;
         if (streamingGrowthFrames >= STREAMING_GROWTH_THRESHOLD && currentText.length >= 50) {
-          return {
-            text: currentText,
+          return withResultComparison({
+            text: currentResultText,
             stable: false,
             streaming: true,
             elapsedMs: now() - startTime
-          };
+          },currentText);
         }
       } else {
         streamingGrowthFrames = 0;
@@ -596,22 +622,23 @@ async function collectResponse(driver, options = {}, clock = { now: Date.now, sl
       if (isStable) {
         stableCount++;
         if (stableCount >= effectiveRequiredStable && driver._isModelErrorResponseText(currentText)) {
-          return { text: currentText, stable: false, elapsedMs: now() - startTime, modelError: true, error: 'Trae model request failed' };
+          return withResultComparison({ text: currentResultText, stable: false, elapsedMs: now() - startTime, modelError: true, error: 'Trae model request failed' },currentText);
         }
         if (stableCount >= effectiveRequiredStable && !driver._isIncompleteResponseText(currentText)) {
-          return { text: currentText, stable: true, elapsedMs: now() - startTime };
+          return withResultComparison({ text: currentResultText, stable: true, elapsedMs: now() - startTime },currentText);
         }
       } else {
         stableCount = 0;
       }
-      lastText = currentText;
+      remember(currentText,currentResultText);
       await pause(pollInterval);
     }
 
-    if (shouldStop()) return stoppedResult(lastText);
-    const finalText = lastText || (!requiresNativeSession ? streamingBuffer.join(' ') : '');
+    if (shouldStop()) return stoppedResult(lastResultText,lastText);
+    const legacyFinalText = lastText || (!requiresNativeSession ? streamingBuffer.join(' ') : '');
+    const finalText = lastResultText || legacyFinalText;
     driver._pendingUserTask = '';
-    return {text:finalText,stable:false,elapsedMs:now()-startTime,timedOut:true,...(observationPending?{interactionObservationPending:true}:{}),...(unresolvedReview?{reviewGatePending:true}:{})};
+    return withResultComparison({text:finalText,stable:false,elapsedMs:now()-startTime,timedOut:true,...(observationPending?{interactionObservationPending:true}:{}),...(unresolvedReview?{reviewGatePending:true}:{})},legacyFinalText);
   } catch (err) {
     driver._pendingUserTask = '';
     throw err;

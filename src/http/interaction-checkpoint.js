@@ -1,5 +1,7 @@
 'use strict';
 
+const { resultComparisonText } = require('../shared/result-presentation');
+
 const crypto = require('node:crypto');
 const { HttpError } = require('./request-gate');
 const { batchExecutionBlocked } = require('./batch-state');
@@ -55,13 +57,13 @@ function visibleInteractionMatches(task, dialog, { legacy = false } = {}) {
     // A legacy current-dialog command may be associated only with an exact
     // explicit run question, never a substring or quoted log.
     if (!legacy) return false;
-    const text = exactText(result.question || result.text);
+    const text = exactText(result.question || resultComparisonText(result));
     const match = /^(?:运行|执行|run|execute)\s+([\s\S]+)$/i.exec(text);
     return text === actualCommand || Boolean(match &&
       [actualCommand, actualCommand + '?', actualCommand + '？'].includes(match[1].trim()));
   }
   if (isCommandLike(dialog) || !expectedType || !actualType) return false;
-  const expectedQuestion = displayText(result.question || result.text);
+  const expectedQuestion = displayText(result.question || resultComparisonText(result));
   if (!expectedQuestion || expectedQuestion !== displayText(dialog.question || dialog.text)) return false;
   if (!isQuestionDialog(dialog)) return true;
   if (exactText(result.questionIdentity) && exactText(result.questionIdentity) !== exactText(dialog.questionIdentity)) return false;
@@ -80,7 +82,7 @@ function interactionContentFingerprint(status, result = {}) {
     timedOut: result.timedOut === true
   }) : JSON.stringify({
     command: exactText(result.command), type: exactText(result.dialogType),
-    question: displayText(result.question || result.text),
+    question: displayText(result.question || resultComparisonText(result)),
     questionIdentity: exactText(result.questionIdentity), options: questionLabels(result)
   });
 }

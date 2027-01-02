@@ -1,5 +1,7 @@
 'use strict';
 
+const { LEGACY_COMPARISON_TEXT } = require('./result-presentation');
+
 const crypto = require('crypto');
 const { readRuntimeEnv } = require('../config/runtime-schema');
 
@@ -117,9 +119,10 @@ const { sanitizeLog, SENSITIVE_LOG_KEYS } = require('./log-sanitizer');
 
 function withoutTaskTrace(result) {
   if (!result || typeof result !== 'object'
-    || !Object.prototype.hasOwnProperty.call(result, 'traceText')) return result;
+    || (!Object.hasOwn(result, 'traceText') && !Object.hasOwn(result, LEGACY_COMPARISON_TEXT))) return result;
   const finalResult = { ...result };
   delete finalResult.traceText;
+  delete finalResult[LEGACY_COMPARISON_TEXT];
   return finalResult;
 }
 

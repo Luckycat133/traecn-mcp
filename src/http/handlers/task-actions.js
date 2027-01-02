@@ -1,5 +1,7 @@
 'use strict';
 
+const { hasResultComparison } = require('../../shared/result-presentation');
+
 const { parseBody } = require('../request-gate');
 const { batchExecutionBlocked } = require('../batch-state');
 const { taskStatusProjection } = require('../task-state-projection');
@@ -12,7 +14,7 @@ const { visibleInteractionMatches } = checkpoints;
 const {withUiTurnAdmission,ensureRequestActive,ensureGatewayActive}=require('../ui-turn-ownership');
 const { withoutTaskTrace } = require('../../shared/utils');
 const { historyResultPayload } = require('../../shared/task-history-read');
-const { cleanAssistantResultText } = require('../../cdp/dom-handlers/response-collection');
+const { cleanAssistantResultText, extractFinalAssistantResultText, isLegacyWorkbenchPlaceholder } = require('../../cdp/dom-handlers/response-text');
 
 /**
  * task-actions handlers.
@@ -150,12 +152,17 @@ async function handleTaskStatus(req, res, ctx, taskId) {
         result: historyResultPayload(historyTask.result)
       };
       const snapshot = String(responseTask.result?.text || '');
-      if (/新任务[\s\S]{0,80}资源管理器|一切就绪，只等你动手/.test(snapshot)) {
+      // A distinct retained trace is evidence of a separately captured final
+      // summary. Do not reinterpret that summary as chrome or a transcript.
+      const trace = historyTask.result?.traceText;
+      const separateTrace = typeof trace==='string' && trace.trim() && trace!==snapshot;
+      const alreadyProjected = separateTrace || hasResultComparison(historyTask.result);
+      if (!alreadyProjected && isLegacyWorkbenchPlaceholder(snapshot)) {
         responseTask.result = {
           code: 'TASK_RESULT_UNAVAILABLE',
           error: 'Agent response is no longer available in the bound TraeCN conversation'
         };
-      } else if (/思考过程[\s\S]+\n[ \t]*完成总结(?=[ \t]*(?:[:：]|\n|$))/.test(snapshot)) {
+      } else if (!alreadyProjected && extractFinalAssistantResultText(snapshot)!==snapshot.trim()) {
         responseTask.result.text = cleanAssistantResultText(snapshot);
       }
       const response = ctx._historyTaskStatusResponse(responseTask);

@@ -1,5 +1,7 @@
 'use strict';
 
+const { resultComparisonText } = require('../../shared/result-presentation');
+
 /* global document */
 
 /**
@@ -508,12 +510,13 @@ async function delegate(driver, task, options = {}) {
   options.check?.();
   const response = await driver.collectResponse({expectedTask:receipt?.promptText || effectiveTask,expectedSessionId,...(isStandaloneAgent(driver) && receipt?.version===1?{exactExpectedTask:true}:{}),shouldStop:options.shouldStop,reviewGateAuthority:options.reviewGateAuthority});
 
-  if (response && response.text) {
-    driver._lastTaskText = response.text;
+  const comparison = resultComparisonText(response);
+  if (comparison) {
+    driver._lastTaskText = comparison;
   }
   driver._pendingUserTask = '';
 
-  if (response.timedOut && !response.text) {
+  if (response.timedOut && !comparison) {
     throw TraeCNAutomationError.responseTimeout(driver.config.timeoutMs);
   }
 

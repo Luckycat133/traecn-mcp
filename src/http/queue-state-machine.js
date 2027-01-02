@@ -1,5 +1,7 @@
 'use strict';
 
+const { resultComparisonText } = require('../shared/result-presentation');
+
 const { defaultQuestionDialogAnswer } = require('../shared/interaction-choice');
 
 /**
@@ -104,7 +106,7 @@ class QueueStateMachine {
     ) {
       return false;
     }
-    const text = typeof result.text === 'string' ? result.text.trim() : '';
+    const text = resultComparisonText(result).trim();
     if (!text) return false;
     if (text.length < 80) return false;
     if (this._isWorkbenchChromeResultText(text)) return false;
@@ -132,7 +134,7 @@ class QueueStateMachine {
     ) {
       return false;
     }
-    const text = typeof result.text === 'string' ? result.text.trim() : '';
+    const text = resultComparisonText(result).trim();
     if (
       !this._hasMeaningfulResultText(text) ||
       this._isWorkbenchChromeResultText(text) ||
@@ -162,7 +164,7 @@ class QueueStateMachine {
   isQueuedTaskResult(result) {
     if (!result || result.needsApproval || result.modelError) return false;
     if (result.queued === true) return true;
-    const text = typeof result.text === 'string' ? result.text : '';
+    const text = resultComparisonText(result);
     return result.timedOut === true && result.stable !== true && this.looksLikeQueueNotice(text);
   }
 
