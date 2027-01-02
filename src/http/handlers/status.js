@@ -11,6 +11,7 @@
 const { globalMetrics } = require('../../shared/metrics');
 const { buildCapabilities } = require('../../capabilities');
 const { listCommands } = require('../../client/command-set');
+const {withOwnedUiTurn}=require('../ui-turn-ownership');
 
 const ROUTES = [
   { method: 'GET', path: '/api/status', handler: '_handleStatus', requiresAuth: false, requiresRateLimit: true, requiresBody: false },
@@ -29,10 +30,7 @@ function handleCapabilities(req, res, ctx) {
 }
 
 function handleReadiness(req, res, ctx) {
-  return ctx
-    ._ensureConnection()
-    .then(() => ctx.driver.checkReadiness())
-    .then((readiness) => ctx._json(req, res, readiness));
+  return withOwnedUiTurn(ctx,req,res,async owner=>ctx._json(req,res,await owner.call('checkReadiness')));
 }
 
 function handleMetrics(req, res, ctx) {

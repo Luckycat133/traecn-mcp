@@ -16,6 +16,7 @@ const { withOwnedUiTurn, ensureGatewayActive, ensureRequestActive, uiError } = r
 const { resolveLegacySession, verifyLegacySession } = require('../legacy-session-scope');
 const { safeErrorMessage } = require('../error-mapping');
 const { isInactiveBackgroundTask, hasStableSubmissionBinding } = require('../task-lifecycle-guards');
+const { confirmedQueueStatus,pendingQueueObservation,queueAllowsDispatch }=require('../native-admission');
 
 const ROUTES = [
   { method: 'POST', path: '/api/tasks/delegate', handler: '_handleDelegateAsync', idempotency: 'legacy-task', requiresAuth: true, requiresRateLimit: true, requiresBody: true },
@@ -308,12 +309,13 @@ async function executeLegacyTurn(req,res,ctx,body,scope,owner,publish,publishErr
 
   let queueStatus=typeof owner.view.checkQueueStatus==='function'
     ? await owner.call('checkQueueStatus')
-    : {queued:false,running:false,canSubmit:true};
+    : {queueStatusConfirmed:false,canSubmit:false};
+  queueStatus=pendingQueueObservation(queueStatus);
   let queueVisible=queueStatus.queued===true;
-  let queueBlocked=queueStatus.running===true || (queueVisible && queueStatus.canSubmit!==true);
-  let shouldBackgroundWait=queueStatus.running===true || (waitForQueue && queueVisible);
+  let queueBlocked=!queueAllowsDispatch(queueStatus);
+  let shouldBackgroundWait=queueBlocked || (waitForQueue && queueVisible);
   let modelProbe, probeTask;
-  if ((shouldBackgroundWait || queueBlocked) && fallbackModels.length>0) {
+  if (confirmedQueueStatus(queueStatus) && (shouldBackgroundWait || queueBlocked) && fallbackModels.length>0) {
     probeTask={taskId:'probe_'+Date.now(),fallbackModels,modelProbeIntervalMs,nextModelProbeAt:Date.now(),
       modelProbeResults:[],currentModel:queueStatus.currentModel || null,
       queueState:queueStatus.running?'running':queueVisible?'queued':null};
@@ -324,8 +326,8 @@ async function executeLegacyTurn(req,res,ctx,body,scope,owner,publish,publishErr
     if (modelProbe.queueStatus) {
       queueStatus=modelProbe.queueStatus;
       queueVisible=queueStatus.queued===true;
-      queueBlocked=queueStatus.running===true || (queueVisible && queueStatus.canSubmit!==true);
-      shouldBackgroundWait=queueStatus.running===true || (waitForQueue && queueVisible && queueStatus.canSubmit!==true);
+      queueBlocked=!queueAllowsDispatch(queueStatus);
+      shouldBackgroundWait=queueBlocked || (waitForQueue && queueVisible && queueStatus.canSubmit!==true);
     }
     if (modelProbe.attempted===true && !modelProbe.selectedModel) {
       queueStatus={...queueStatus,canSubmit:false,queued:true,queueMessage:'Fallback model selection was not confirmed'};
@@ -346,7 +348,7 @@ async function executeLegacyTurn(req,res,ctx,body,scope,owner,publish,publishErr
   if (shouldBackgroundWait || queueBlocked) {
     if (!waitForQueue && !(queueVisible && queueStatus.canSubmit===true && !queueStatus.running)) {
       return response({
-        status:queueVisible?'queued':'running',queueDetails:queueDetails(queueStatus,queueVisible?'queued':'running'),
+        status:queueStatus.running===true?'running':'queued',queueDetails:queueDetails(queueStatus,queueStatus.running===true?'running':'queued'),
         message:`${queueStatus.running?'Trae 正在执行其他任务':'模型排队中'}${eta}，请稍后重试或设置 waitForQueue=true 自动等待`,
         model:queueStatus.currentModel,
       },202);

@@ -17,6 +17,7 @@ function makeContext(overrides = {}) {
     mockBridge: false,
     _selectedWorkspacePath: null,
     _ensureConnection: async () => {},
+    _withUiActionLock: Gateway.prototype._withUiActionLock,
     _json(_req, res, data, statusCode = 200) {
       res.statusCode = statusCode;
       res._body = JSON.stringify(data);
@@ -61,31 +62,25 @@ asyncTest('mock workspace context is deterministic and bypasses the DOM driver',
 
 asyncTest('live workspace is verified only through exact canonical path evidence', async () => {
   const { req, res } = makeReqRes({}, '/api/workspace', 'GET');
-  let assertionPath = null;
+  let reads=0;
   const ctx = makeContext({
     _selectedWorkspacePath: '/workspace/TRAECNclaw',
     driver: {
-      getWorkspaceContext: async () => ({
+      getWorkspaceContext: async () => {reads++;return {
         folderName: 'TRAECNclaw',
         rootPath: '/workspace/TRAECNclaw',
         title: '设置 — TRAECNclaw',
         hasExplorer: true,
         profilePath: '/private/profile/should-not-leak',
         rawDom: '<main>private</main>',
-      }),
+      };},
     },
-    _assertProjectWorkspace: async (requestedPath) => {
-      assertionPath = requestedPath;
-      return {
-        requestedPath: '/workspace/TRAECNclaw',
-        currentPath: '/workspace/TRAECNclaw',
-      };
-    },
+    _assertProjectWorkspace: async()=>{assert.fail('do not verify from a different workspace snapshot');},
   });
 
   await handleWorkspaceContext(req, res, ctx);
   const body = JSON.parse(res._body);
-  assert.strictEqual(assertionPath, '/workspace/TRAECNclaw');
+  assert.strictEqual(reads,1,'verification uses exactly the returned native snapshot');
   assert.strictEqual(body.verified, true);
   assert.strictEqual(body.rootPath, '/workspace/TRAECNclaw');
   assert.strictEqual(body.selectedPath, '/workspace/TRAECNclaw');

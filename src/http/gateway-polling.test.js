@@ -210,7 +210,7 @@ function fixture(count = 100) {
     f.gateway._captureTaskSoloChat = async () => {};
     f.gateway.driver = {
       checkQueueStatus: async () => ({ running: false, queued: false, canSubmit: true }),
-      newChat: async () => {},
+      newChat: async () => true,
       sendMessage: async () => { sends++; },
       collectResponse: async () => ({ text: 'synthetic', stable: true })
     };
@@ -255,7 +255,7 @@ function fixture(count = 100) {
     Date.now = () => now;
     task.deadline = now + 100;
     task.maxDeadline = now + 100;
-    f.gateway.driver.newChat = async () => { now += 200; };
+    f.gateway.driver.newChat = async () => { now += 200; return true; };
     f.gateway._finalizeBackgroundTask = async (_id, item, status) => { item.status = status; f.calls.finalizes++; };
     try {
       f.gateway._ensureBackgroundPolling();

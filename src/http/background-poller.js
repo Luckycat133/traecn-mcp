@@ -9,6 +9,9 @@ const { safeErrorMessage } = require('./error-mapping');
 const { reconcilePendingInteraction } = require('./interaction-checkpoint');
 const { batchExecutionBlocked } = require('./batch-state');
 const { captureUiOwner, uiError } = require('./ui-turn-ownership');
+const { confirmedQueueStatus,queueAllowsDispatch,pendingQueueObservation,observedModel,sameModel }=require('./native-admission');
+const { exactWorkspaceProof }=require('./workspace-proof');
+const { TraeCNAutomationError }=require('../cdp/errors');
 const { isInactiveBackgroundTask, hardQueueDeadlineExpired, hasStableSubmissionBinding, hasUncertainSubmission } = require('./task-lifecycle-guards');
 
 const DEFAULT_BACKGROUND_POLL_INTERVAL_MS = 15000;
@@ -22,6 +25,11 @@ async function collectSubmittedBackgroundTask(ctx, taskId, task) {
     const owner=captureUiOwner(ctx);
     try {
       const expectedSessionId = task.soloChat?.sessionId;
+      // Older Workbench tasks may carry a title/index (or the sole current
+      // composer), but standalone Agent collection needs a native binding.
+      if(!ctx.mockBridge && ctx.traeTarget?.workspaceKind==='agent' && !expectedSessionId) {
+        throw uiError('NATIVE_CONVERSATION_UNCONFIRMED','The submitted standalone Agent task has no stable conversation binding.');
+      }
       const mounted =
         ctx.traeTarget?.workspaceKind === 'agent' &&
         expectedSessionId &&
@@ -30,8 +38,9 @@ async function collectSubmittedBackgroundTask(ctx, taskId, task) {
           : null;
       if (isInactiveBackgroundTask(ctx, task)) return task.result;
       if (mounted?.sessionId !== expectedSessionId || !expectedSessionId) {
-        await ctx._switchToTaskSoloChat(task, 'collect_result',{driver:owner.view,check:owner.check});
+        const selected=await ctx._switchToTaskSoloChat(task, 'collect_result',{driver:owner.view,check:owner.check});
         owner.check();
+        if(selected?.success===false)throw TraeCNAutomationError.soloChatSwitchFailed('submitted native conversation was not confirmed');
       }
       if (isInactiveBackgroundTask(ctx, task)) return task.result;
       if (typeof owner.view.getActiveSoloChat === 'function') {
@@ -57,8 +66,9 @@ async function collectSubmittedBackgroundTask(ctx, taskId, task) {
           return { text: '', stable: false, elapsedMs: 0, running: true };
         }
       }
-      const queueStatus = await owner.call('checkQueueStatus');
+      const observed = await owner.call('checkQueueStatus');
       if (isInactiveBackgroundTask(ctx, task)) return task.result;
+      const queueStatus=pendingQueueObservation(observed);
       ctx._updateQueuedTaskSnapshot(task, queueStatus);
       ctx._syncTaskHistoryMirror(task);
       ctx._persistActiveQueue();
@@ -125,17 +135,18 @@ async function collectSubmittedBackgroundTask(ctx, taskId, task) {
   });
 }
 
-async function handleTaskExecutionError(ctx, taskId, task, err, logKind) {
+async function handleTaskExecutionError(ctx, taskId, task, err, logKind, owner) {
   if (ctx._shutdownInProgress) return 'break';
   if (isInactiveBackgroundTask(ctx, task)) return 'continue';
   console.error(`[Queue] ${logKind}`, taskId, 'error:', err.message);
-  if (logKind !== 'Submitted task recovery' && !hasUncertainSubmission(task) && /review gate/i.test(err.message || '')) {
-    const recoveredResult = await ctx._recoverAwaitingReviewFromGate(task);
+  if (logKind !== 'Submitted task recovery' && task.submittedToTrae===true && !hasUncertainSubmission(task) &&
+      (!owner || owner.isCurrent()) && /review gate/i.test(err.message || '')) {
+    const recoveredResult = await ctx._recoverAwaitingReviewFromGate(task,owner?{driver:owner.view,check:owner.check}:undefined);
     if (ctx._shutdownInProgress) return 'break';
     if (isInactiveBackgroundTask(ctx, task)) return 'continue';
     if (recoveredResult) {
       task.result = recoveredResult;
-      await ctx._finalizeCollectedBackgroundResult(taskId, task, recoveredResult);
+      await ctx._finalizeCollectedBackgroundResult(taskId, task, recoveredResult,owner?{driver:owner.view,check:owner.check}:undefined);
       return 'continue';
     }
   }
@@ -197,174 +208,239 @@ async function processQueuedTask(ctx, taskId, task, ensureConnected) {
     if (isInactiveBackgroundTask(ctx, task)) return;
     if (hardQueueDeadlineExpired(task)) return expireQueuedTask(ctx, taskId, task);
 
-    let readyForDispatch = false;
-    try {
-      // A prior write failure should not create an empty native conversation
-      // at every poll while durable storage remains unavailable.
-      if (ctx.taskQueueService.getPersistenceHealth?.()?.durabilityDegraded &&
-          ctx._persistActiveQueue() !== true) return;
-      await ensureConnected();
-      if (isInactiveBackgroundTask(ctx, task)) return;
-      if (hardQueueDeadlineExpired(task)) return expireQueuedTask(ctx, taskId, task);
-      // A false preparation result means no model was selected yet. A queue
-      // banner disappearing on the next probe is not proof of preparation.
-      const prepared = await ctx._prepareQueuedTask(task);
-      if (isInactiveBackgroundTask(ctx, task)) return;
-      if (hardQueueDeadlineExpired(task)) return expireQueuedTask(ctx, taskId, task);
-      let queueStatus = await ctx.driver.checkQueueStatus();
-      if (isInactiveBackgroundTask(ctx, task)) return;
-      ctx._updateQueuedTaskSnapshot(task, queueStatus);
-      let fallbackPrepared = false;
-      let fallbackUnconfirmed = false;
-      if ((queueStatus.queued || queueStatus.running) &&
-          Array.isArray(task.fallbackModels) && task.fallbackModels.length > 0) {
-        if (hardQueueDeadlineExpired(task)) return expireQueuedTask(ctx, taskId, task);
-        const probe = await ctx._probeFallbackModels(task);
-        if (isInactiveBackgroundTask(ctx, task)) return;
-        fallbackUnconfirmed = probe.attempted === true && !probe.selectedModel;
-        if (probe.queueStatus) {
-          queueStatus = probe.queueStatus;
-          ctx._updateQueuedTaskSnapshot(task, queueStatus);
-          // A successful explicit fallback selected an authorized model in
-          // this same lock. Workspace/mode preparation already preceded it.
-          fallbackPrepared = Boolean(probe.selectedModel);
-        }
-      }
-
-      if (hardQueueDeadlineExpired(task) ||
-          (softQueueDeadlineExpired(task) && !ctx._maybeExtendQueuedTaskDeadline(task, queueStatus))) {
-        return expireQueuedTask(ctx, taskId, task);
-      }
-      if (fallbackUnconfirmed || (prepared === false && !fallbackPrepared) ||
-          queueStatus.running || (queueStatus.queued && queueStatus.canSubmit !== true)) {
-        persistQueuedSnapshot(ctx, taskId, task);
-        return;
-      }
-
-      readyForDispatch = true;
-      // We are still only locally queued until the durable dispatch checkpoint.
-      if (task.soloChat) {
-        await ctx._switchToTaskSoloChat(task, 'send_task');
-      } else if (task.newConversation !== false) {
-        await ctx.driver.newChat();
-      }
-      if (isInactiveBackgroundTask(ctx, task)) return;
-      if (hardQueueDeadlineExpired(task) || softQueueDeadlineExpired(task)) {
-        return expireQueuedTask(ctx, taskId, task);
-      }
-      await ctx._ensureRequestedWorkspace(task.projectPath);
-      if (isInactiveBackgroundTask(ctx, task)) return;
-      if (hardQueueDeadlineExpired(task) || softQueueDeadlineExpired(task)) {
-        return expireQueuedTask(ctx, taskId, task);
-      }
-    } catch (error) {
-      if (isInactiveBackgroundTask(ctx, task)) return;
-      if (hardQueueDeadlineExpired(task) || softQueueDeadlineExpired(task)) {
-        return expireQueuedTask(ctx, taskId, task);
-      }
-      if (readyForDispatch) await handleTaskExecutionError(ctx, taskId, task, error, 'Task preparation');
-      else console.error('[Queue] polling preparation error:', safeErrorMessage(error));
-      return;
-    }
-
-    // Persist *before* calling sendMessage. If the process stops between the
-    // native dispatch and its acknowledgement, restoration must never
-    // interpret this executing task as an unsent task and submit it again.
-    task.status = 'executing';
-    task.submissionPending = true;
-    let saved = false;
-    try {
-      saved = ctx._persistActiveQueue() === true;
-    } catch (error) {
-      console.error('[Queue] dispatch checkpoint failed:', safeErrorMessage(error));
-    }
-    if (!saved) {
-      // No native dispatch occurred. A post-rename storage failure can leave
-      // the conservative pending marker on disk; a later successful write
-      // may safely replace it, but no send is allowed without confirmation.
-      task.status = 'queued';
-      delete task.submissionPending;
-      return;
-    }
-
-    try {
-      ctx._syncTaskHistoryMirror(task);
-      ctx.wsHandler?.notifyTaskStatusChange(taskId, task);
-    } catch (error) {
-      task.status = 'queued';
-      delete task.submissionPending;
-      await handleTaskExecutionError(ctx, taskId, task, error, 'Dispatch preparation');
-      return;
-    }
-    if (isInactiveBackgroundTask(ctx, task)) return;
-    // fsync and synchronous projections can themselves consume the last
-    // part of the explicit wait budget. No native dispatch has happened.
-    if (hardQueueDeadlineExpired(task) || softQueueDeadlineExpired(task)) {
-      task.status = 'queued';
-      delete task.submissionPending;
-      return expireQueuedTask(ctx, taskId, task);
-    }
+    let readyForDispatch=false;
+    let owner;
+    const stopped=()=>isInactiveBackgroundTask(ctx,task);
+    const check=()=>{owner.check();if(stopped())throw uiError('TASK_INACTIVE','The task is no longer active.');};
     try {
       try {
-        await ctx.driver.sendMessage(task.task,{expectedSessionId:task.soloChat?.sessionId,check:()=>{
-          if(isInactiveBackgroundTask(ctx,task))throw uiError('TASK_INACTIVE','The task is no longer active.');
-        }});
-      } catch (error) {
-        if (!ctx._shutdownInProgress && error?.details?.submissionDispatched !== true) {
-          // The driver explicitly distinguishes errors after its dispatch
-          // boundary. Only a pre-dispatch failure can remove the marker and
-          // take the normal retry path.
-          delete task.submissionPending;
-        }
-        throw error;
-      }
-      if (ctx._shutdownInProgress) return;
-      task.submittedToTrae = true;
-      task.submittedAt = Date.now();
-      if (isInactiveBackgroundTask(ctx, task)) {
-        if (task.cancelPersistencePending || task.statePersistencePending) {
-          // Preserve the late acknowledgement for durable cancellation
-          // recovery, but never stop before cancellation is committed.
-          ctx._persistActiveQueue();
-        } else if (task.status === 'cancelled' && typeof ctx.driver.stopGeneration === 'function') {
-          await ctx.driver.stopGeneration(task.soloChat?.sessionId);
-        }
-        return;
-      }
-      // An acknowledgement without a durable conversation binding must not
-      // become an unbound collector after a restart. Retain the pending
-      // marker while capturing a new chat, and clear it only when the
-      // acknowledgement/binding checkpoint has been confirmed.
-      if (!hasStableSubmissionBinding(task)) {
-        if (ctx._persistActiveQueue() !== true) return;
-        await ctx._captureTaskSoloChat(task);
+        // A prior write failure should not create an empty native conversation
+        // at every poll while durable storage remains unavailable.
+        if (ctx.taskQueueService.getPersistenceHealth?.()?.durabilityDegraded &&
+            ctx._persistActiveQueue() !== true) return;
+        await ensureConnected();
         if (isInactiveBackgroundTask(ctx, task)) return;
-      }
-      if (!persistSubmissionConfirmation(ctx, task)) return;
-      ctx._syncTaskHistoryMirror(task);
-      const result = await ctx.driver.collectResponse({
-        expectedTask: task.task,
-        expectedSessionId: task.soloChat?.sessionId,
-        shouldStop: () => collectShouldStop(ctx, task),
-      });
-      if (ctx._shutdownInProgress) return;
-      if (isInactiveBackgroundTask(ctx, task)) {
-        if (task.cancelPersistencePending || task.statePersistencePending || !ctx._isTerminalTaskStatus(task.status)) return;
-        ctx.taskHistoryStore.recordStep(taskId, 'collected_result_ignored', {
-          success: true,
-          details: {
-            status: task.status,
-            reason: 'task already reached a terminal state before collectResponse returned',
-          },
-        });
-        ctx._syncTaskHistoryMirror(task);
-        ctx._persistActiveQueue();
+        if (hardQueueDeadlineExpired(task)) return expireQueuedTask(ctx, taskId, task);
+        // A false preparation result means no model was selected yet. A queue
+        // banner disappearing on the next probe is not proof of preparation.
+        owner=captureUiOwner(ctx);
+        const preparation={owner,onOwner:next=>{owner.dispose();owner=next;}};
+        const prepared=await ctx._prepareQueuedTask(task,preparation);
+        if(stopped())return;
+        owner.check();
+        if(hardQueueDeadlineExpired(task))return expireQueuedTask(ctx,taskId,task);
+        let queueStatus=await owner.call('checkQueueStatus');
+        if(stopped())return;
+        if(!confirmedQueueStatus(queueStatus)) {
+          if(hardQueueDeadlineExpired(task) || softQueueDeadlineExpired(task))return expireQueuedTask(ctx,taskId,task);
+          ctx._updateQueuedTaskSnapshot(task,pendingQueueObservation(queueStatus));
+          persistQueuedSnapshot(ctx,taskId,task);return;
+        }
+        if (isInactiveBackgroundTask(ctx, task)) return;
+        ctx._updateQueuedTaskSnapshot(task, queueStatus);
+        let fallbackPrepared = false;
+        let fallbackUnconfirmed = false;
+        let selectedModel=preparation.model || task.desiredModel || null;
+        if ((queueStatus.queued || queueStatus.running) &&
+            Array.isArray(task.fallbackModels) && task.fallbackModels.length > 0) {
+          if (hardQueueDeadlineExpired(task)) return expireQueuedTask(ctx, taskId, task);
+          const probe = await ctx._probeFallbackModels(task,{driver:owner.view,check:owner.check});
+          owner.check();
+          if (isInactiveBackgroundTask(ctx, task)) return;
+          fallbackUnconfirmed = probe.attempted === true && !probe.selectedModel;
+          if (probe.queueStatus) {
+            queueStatus = probe.queueStatus;
+            ctx._updateQueuedTaskSnapshot(task, queueStatus);
+            // A successful explicit fallback selected an authorized model in
+            // this same lock. Workspace/mode preparation already preceded it.
+            fallbackPrepared = Boolean(probe.selectedModel);
+            if(fallbackPrepared)selectedModel=probe.selectedModel;
+          }
+        }
+
+        if (hardQueueDeadlineExpired(task) ||
+            (softQueueDeadlineExpired(task) && !ctx._maybeExtendQueuedTaskDeadline(task, queueStatus))) {
+          return expireQueuedTask(ctx, taskId, task);
+        }
+        if (fallbackUnconfirmed || (prepared === false && !fallbackPrepared) ||
+            !queueAllowsDispatch(queueStatus)) {
+          persistQueuedSnapshot(ctx, taskId, task);
+          return;
+        }
+
+        readyForDispatch = true;
+        // We are still only locally queued until the durable dispatch checkpoint.
+        if(task.soloChat) {
+          const selected=await ctx._switchToTaskSoloChat(task,'send_task',{driver:owner.view,check:owner.check});owner.check();
+          if(selected?.success===false)throw TraeCNAutomationError.soloChatSwitchFailed('requested native conversation was not confirmed');
+        }else if(task.newConversation!==false && !preparation.draftPrepared) {
+          const opened=await owner.call('newChat');
+          if(opened!==true && opened?.success!==true && !stopped() && !hardQueueDeadlineExpired(task) && !softQueueDeadlineExpired(task)) {
+            throw TraeCNAutomationError.freshChatFailed('native draft was not confirmed');
+          }
+        }
+        if(stopped())return;
+        if(hardQueueDeadlineExpired(task) || softQueueDeadlineExpired(task))return expireQueuedTask(ctx,taskId,task);
+        // Never reopen a workspace after a native conversation/model was
+        // selected. Revalidate the exact project on the original attachment.
+        if(task.projectPath) {
+          const proof=await ctx._assertProjectWorkspace(task.projectPath,{driver:owner.view,check:owner.check,requireExact:true});
+          if(!ctx.mockBridge && !exactWorkspaceProof(proof))throw TraeCNAutomationError.workspaceContextUnavailable(task.projectPath);
+        }
+        check();
+        if(task.desiredMode && typeof owner.view.detectMode==='function' && (await owner.call('detectMode'))?.mode!==task.desiredMode) {
+          throw uiError('UI_CONTEXT_CHANGED','The native conversation changed the requested mode.');
+        }
+        check();
+        if(selectedModel) {
+          const observed=await observedModel(owner.view,null,owner.check);check();
+          if(!observed.confirmed)throw uiError('MODEL_CONTEXT_CHANGED','The prepared model could not be confirmed.');
+          if(observed.model && !sameModel(selectedModel,observed.model)) {
+            const switched=ctx._normalizeModelSwitchResult(await owner.call('switchModel',selectedModel));check();
+            if(switched?.success!==true)throw uiError('MODEL_CONTEXT_CHANGED','The requested model could not be restored after conversation selection.');
+            selectedModel=switched.model || selectedModel;task.currentModel=selectedModel;
+          }
+        }
+        if(task.projectPath) {
+          const proof=await ctx._assertProjectWorkspace(task.projectPath,{driver:owner.view,check:owner.check,requireExact:true});
+          if(!ctx.mockBridge && !exactWorkspaceProof(proof))throw TraeCNAutomationError.workspaceContextUnavailable(task.projectPath);
+        }
+        check();
+        if(task.soloChat?.sessionId && typeof owner.view.getActiveSoloChat==='function' &&
+            (await owner.call('getActiveSoloChat'))?.active?.sessionId!==task.soloChat.sessionId) {
+          throw uiError('NATIVE_CONVERSATION_UNCONFIRMED','The requested native conversation is not active.');
+        }
+        check();
+        // A new conversation, workspace or model can change native queue
+        // readiness. Reobserve the final selection before the dispatch fence.
+        queueStatus=await owner.call('checkQueueStatus');check();
+        const observed=selectedModel?await observedModel(owner.view,queueStatus,owner.check):null;check();
+        if(hardQueueDeadlineExpired(task) || softQueueDeadlineExpired(task))return expireQueuedTask(ctx,taskId,task);
+        const wrongModel=observed && (!observed.confirmed || (observed.model && !sameModel(selectedModel,observed.model)));
+        if(!queueAllowsDispatch(queueStatus) || wrongModel) {
+          ctx._updateQueuedTaskSnapshot(task,pendingQueueObservation(wrongModel?{...queueStatus,queueStatusConfirmed:false}:queueStatus));
+          persistQueuedSnapshot(ctx,taskId,task);return;
+        }
+        ctx._updateQueuedTaskSnapshot(task,queueStatus);
+      } catch (error) {
+        if (isInactiveBackgroundTask(ctx, task)) return;
+        if (hardQueueDeadlineExpired(task) || softQueueDeadlineExpired(task)) {
+          return expireQueuedTask(ctx, taskId, task);
+        }
+        if (readyForDispatch) await handleTaskExecutionError(ctx, taskId, task, error, 'Task preparation',owner);
+        else console.error('[Queue] polling preparation error:', safeErrorMessage(error));
         return;
       }
-      await ctx._finalizeCollectedBackgroundResult(taskId, task, result);
-    } catch (error) {
-      await handleTaskExecutionError(ctx, taskId, task, error, 'Task execution');
-    }
+
+      // Persist *before* calling sendMessage. If the process stops between the
+      // native dispatch and its acknowledgement, restoration must never
+      // interpret this executing task as an unsent task and submit it again.
+      task.status = 'executing';
+      task.submissionPending = true;
+      let saved = false;
+      try {
+        saved = ctx._persistActiveQueue() === true;
+      } catch (error) {
+        console.error('[Queue] dispatch checkpoint failed:', safeErrorMessage(error));
+      }
+      if (!saved) {
+        // No native dispatch occurred. A post-rename storage failure can leave
+        // the conservative pending marker on disk; a later successful write
+        // may safely replace it, but no send is allowed without confirmation.
+        task.status = 'queued';
+        delete task.submissionPending;
+        return;
+      }
+
+      try {
+        ctx._syncTaskHistoryMirror(task);
+        ctx.wsHandler?.notifyTaskStatusChange(taskId, task);
+      } catch (error) {
+        task.status = 'queued';
+        delete task.submissionPending;
+        await handleTaskExecutionError(ctx, taskId, task, error, 'Dispatch preparation',owner);
+        return;
+      }
+      if (isInactiveBackgroundTask(ctx, task)) return;
+      // fsync and synchronous projections can themselves consume the last
+      // part of the explicit wait budget. No native dispatch has happened.
+      if (hardQueueDeadlineExpired(task) || softQueueDeadlineExpired(task)) {
+        task.status = 'queued';
+        delete task.submissionPending;
+        return expireQueuedTask(ctx, taskId, task);
+      }
+      try {
+        try {owner.check();}catch(error){delete task.submissionPending;task.status='queued';throw error;}
+        try {
+          await owner.call('sendMessage',task.task,{expectedSessionId:task.soloChat?.sessionId,check});
+        } catch (error) {
+          if (!ctx._shutdownInProgress && owner.isCurrent() && error?.code!=='UI_CONTEXT_CHANGED' && error?.details?.submissionDispatched !== true) {
+            // The driver explicitly distinguishes errors after its dispatch
+            // boundary. Only a pre-dispatch failure can remove the marker and
+            // take the normal retry path.
+            delete task.submissionPending;
+          }
+          throw error;
+        }
+        if (ctx._shutdownInProgress) return;
+        task.submittedToTrae = true;
+        task.submittedAt = Date.now();
+        if (isInactiveBackgroundTask(ctx, task)) {
+          if (task.cancelPersistencePending || task.statePersistencePending) {
+            // Preserve the late acknowledgement for durable cancellation
+            // recovery, but never stop before cancellation is committed.
+            ctx._persistActiveQueue();
+          } else if (task.status === 'cancelled' && owner.isCurrent() && typeof owner.view.stopGeneration === 'function' &&
+              (ctx.mockBridge || ctx.traeTarget?.workspaceKind!=='agent' || hasStableSubmissionBinding(task))) {
+            await owner.call('stopGeneration',task.soloChat?.sessionId);
+          }
+          return;
+        }
+        // An acknowledgement without a durable conversation binding must not
+        // become an unbound collector after a restart. Retain the pending
+        // marker while capturing a new chat, and clear it only when the
+        // acknowledgement/binding checkpoint has been confirmed.
+        if (ctx._persistActiveQueue()!==true)return;
+        if(!hasStableSubmissionBinding(task)) {
+          await ctx._captureTaskSoloChat(task,{driver:owner.view,check:owner.check});
+          if(stopped())return;owner.check();
+        }else if(typeof owner.view.getActiveSoloChat==='function' &&
+            (await owner.call('getActiveSoloChat'))?.active?.sessionId!==task.soloChat.sessionId) {
+          throw uiError('NATIVE_CONVERSATION_UNCONFIRMED','The original acknowledged native conversation is no longer active.');
+        }
+        if(stopped())return;
+        if(!ctx.mockBridge && ctx.traeTarget?.workspaceKind==='agent' && !hasStableSubmissionBinding(task)) {
+          throw uiError('NATIVE_CONVERSATION_UNCONFIRMED','The acknowledged standalone Agent conversation could not be bound.');
+        }
+        if (!persistSubmissionConfirmation(ctx, task)) return;
+        ctx._syncTaskHistoryMirror(task);
+        const result = await owner.view.collectResponse({
+          expectedTask: task.task,
+          expectedSessionId: task.soloChat?.sessionId,
+          shouldStop: () => !owner.isCurrent() || collectShouldStop(ctx, task),
+        });
+        if (ctx._shutdownInProgress) return;
+        owner.check();
+        if (isInactiveBackgroundTask(ctx, task)) {
+          if (task.cancelPersistencePending || task.statePersistencePending || !ctx._isTerminalTaskStatus(task.status)) return;
+          ctx.taskHistoryStore.recordStep(taskId, 'collected_result_ignored', {
+            success: true,
+            details: {
+              status: task.status,
+              reason: 'task already reached a terminal state before collectResponse returned',
+            },
+          });
+          ctx._syncTaskHistoryMirror(task);
+          ctx._persistActiveQueue();
+          return;
+        }
+        await ctx._finalizeCollectedBackgroundResult(taskId, task, result,{driver:owner.view,check:owner.check});
+      } catch (error) {
+        let executionError=error;
+        if(owner && !owner.isCurrent() && !ctx._shutdownInProgress) {try{owner.check();}catch(retired){executionError=retired;}}
+        await handleTaskExecutionError(ctx,taskId,task,executionError,'Task execution',owner);
+      }
+    }finally{owner?.dispose();}
   });
 }
 

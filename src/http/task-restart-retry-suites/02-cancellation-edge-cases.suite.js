@@ -36,6 +36,7 @@ const { TaskOrchestrator } = require('../task-orchestrator');
 const { TaskEventStore } = require('../../shared/task-event-store');
 const { TaskHistoryStore } = require('../../shared/task-history');
 const { Gateway } = require('../gateway');
+const { normalizeSoloChatTarget } = require('../solo-ownership');
 const { CompletionSignal } = require('../completion-signal');
 const { BatchExecutor } = require('../batch-executor');
 
@@ -90,7 +91,7 @@ function newOrchestrator({ taskHistoryStore, taskQueueService, taskQueue, now = 
     normalizeFallbackModels: () => [],
     modelProbeIntervalMs: value => new BatchExecutor().modelProbeIntervalMs(value),
     normalizeAutoApproveDialog: (value) => value || null,
-    normalizeSoloChatTarget: (value) => value || null,
+    normalizeSoloChatTarget,
     syncTaskHistoryMirror: () => {},
     isTerminalStatus,
     now
@@ -561,7 +562,7 @@ asyncTest('late submission cannot stop generation before pending cancellation pe
   gateway._prepareQueuedTask = async () => {};
   gateway.driver = {
     checkQueueStatus: async () => ({ queued: false, running: false }),
-    newChat: async () => {},
+    newChat: async () => true,
     sendMessage: () => { startSending(); return sending; },
     stopGeneration: async () => { stopCalls++; return { success: true }; },
     collectResponse: async () => { collectCalls++; return { text: 'late work', stable: true }; }

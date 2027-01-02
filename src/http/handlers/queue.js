@@ -13,6 +13,8 @@
  */
 
 const { taskStatusProjection } = require('../task-state-projection');
+const {captureUiOwner}=require('../ui-turn-ownership');
+const {pendingQueueObservation}=require('../native-admission');
 
 const ROUTES = [
     {
@@ -35,8 +37,11 @@ const ROUTES = [
 
 async function handleQueueStatus(req, res, ctx) {
   await ctx._ensureConnection();
-  const status = ctx._applyRecentQueueSnapshot(await ctx.driver.checkQueueStatus());
-  ctx._json(req, res, status);
+  const owner=captureUiOwner(ctx);
+  try {
+    const status=ctx._applyRecentQueueSnapshot(pendingQueueObservation(await owner.call('checkQueueStatus')));
+    return ctx._json(req,res,status);
+  }finally{owner.dispose();}
 }
 function handleQueueStatusList(req, res, ctx) {
   const tasks = Array.from(ctx.taskQueue.entries())

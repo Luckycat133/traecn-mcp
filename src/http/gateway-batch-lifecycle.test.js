@@ -47,7 +47,7 @@ function fixture({ count = 1, strategy = 'sequential', maxConcurrency = 1, resul
     syncTaskHistoryMirror: task => gateway._syncTaskHistoryMirror(task), isTerminalStatus: terminal });
   const delegate = driver.delegate.bind(driver);
   driver.delegate = async (...args) => { calls.delegate++; return delegate(...args); };
-  driver.newChat = async () => { calls.newChat++; };
+  driver.newChat = async () => { calls.newChat++; return true; };
   driver.collectResponse = async () => { calls.collect++; return result || { text: 'Offline fixture final report. Completed successfully. All tests passed. '.repeat(5), stable: true }; };
   driver.checkForApprovalDialog = async () => result?.needsApproval ? result : { needsApproval: false };
   driver.stopGeneration = async () => { calls.stop++; return { success: true, method: 'offline-fixture-stop' }; };

@@ -2,6 +2,7 @@
 
 const { claimDesktopTransition, assertTransitionActive, releaseDesktopTransition }=require('../desktop-transition');
 const { waitForGatewayDelay } = require('../task-lifecycle-guards');
+const { raceAbort } = require('../../shared/operation-deadline');
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -9,6 +10,8 @@ const packageInfo = require('../../../package.json');
 const { parseBody } = require('../request-gate');
 const { rejectBadRequest } = require('./helpers');
 const { readRuntimeEnv } = require('../../config/runtime-schema');
+const {withOwnedUiTurn,captureUiOwner}=require('../ui-turn-ownership');
+const {assertWorkspaceSnapshot,exactWorkspaceProof}=require('../workspace-proof');
 
 /**
  * project handlers.
@@ -71,40 +74,20 @@ async function handleWorkspaceContext(req, res, ctx) {
   }
 
   try {
-    await ctx._ensureConnection();
-    if (!ctx.driver || typeof ctx.driver.getWorkspaceContext !== 'function') {
-      return ctx._json(req, res, {
-        error: 'Workspace context is not supported by the active adapter',
-        code: 'WORKSPACE_CONTEXT_UNSUPPORTED',
-        folderName: null,
-        rootPath: null,
-        selectedPath: cleanString(ctx._selectedWorkspacePath, 4096),
-        title: null,
-        hasExplorer: false,
-        verified: false
-      }, 501);
-    }
-
-    const workspace = await ctx.driver.getWorkspaceContext();
-    const rootPath = cleanString(workspace?.rootPath, 4096);
-    const selectedPath = cleanString(ctx._selectedWorkspacePath, 4096);
-    let verified = false;
-    if (rootPath && selectedPath && typeof ctx._assertProjectWorkspace === 'function') {
-      try {
-        const assertion = await ctx._assertProjectWorkspace(selectedPath);
-        verified = Boolean(assertion?.currentPath && assertion.currentPath === assertion.requestedPath);
-      } catch {
-        verified = false;
-      }
-    }
-
-    return ctx._json(req, res, {
-      folderName: cleanString(workspace?.folderName, 512),
-      rootPath,
-      selectedPath,
-      title: cleanString(workspace?.title, 512),
-      hasExplorer: workspace?.hasExplorer === true,
-      verified
+    return await withOwnedUiTurn(ctx,req,res,async owner=>{
+      const selectedPath=cleanString(ctx._selectedWorkspacePath,4096);
+      if(typeof owner.view.getWorkspaceContext!=='function')return ctx._json(req,res,{
+        error:'Workspace context is not supported by the active adapter',code:'WORKSPACE_CONTEXT_UNSUPPORTED',
+        folderName:null,rootPath:null,selectedPath,title:null,hasExplorer:false,verified:false,
+      },501);
+      const workspace=await owner.call('getWorkspaceContext');
+      const rootPath=cleanString(workspace?.rootPath,4096);
+      let verified=false;
+      // The returned root and its verification are one observation. A
+      // second DOM read could describe a different workspace in the same page.
+      if(rootPath && selectedPath)try{verified=exactWorkspaceProof(assertWorkspaceSnapshot(selectedPath,workspace,{requireExact:true}));}catch{/* unverified */}
+      return ctx._json(req,res,{folderName:cleanString(workspace?.folderName,512),rootPath,selectedPath,
+        title:cleanString(workspace?.title,512),hasExplorer:workspace?.hasExplorer===true,verified});
     });
   } catch {
     return ctx._json(req, res, {
@@ -120,7 +103,7 @@ async function handleWorkspaceContext(req, res, ctx) {
   }
 }
 
-async function openAgentProject(req, res, ctx, projectPath, { findTraeCNBinary, openProjectInExistingWindow, timeoutMs,lease }) {
+async function openAgentProject(req, res, ctx, projectPath, { findTraeCNBinary, openProjectInExistingWindow, timeoutMs,lease,owner }) {
   let requested;
   try {
     if (typeof projectPath !== 'string' || !path.isAbsolute(projectPath)) throw new Error('absolute path required');
@@ -129,54 +112,63 @@ async function openAgentProject(req, res, ctx, projectPath, { findTraeCNBinary, 
   } catch {
     return rejectBadRequest(req, res, ctx, 'projectPath must be an existing absolute directory');
   }
-  return ctx._withUiActionLock(async () => {
+  assertTransitionActive(ctx,lease);
+  if (ctx.traeTarget?.workspaceKind !== 'agent') {
+    return ctx._json(req, res, { success: false, code: 'WORKSPACE_CONTEXT_CHANGED', error: 'TraeCN Agent is no longer the active target.' }, 409);
+  }
+  owner.check();
+  let selected=await owner.call('selectAgentWorkspace',requested);
+  assertTransitionActive(ctx,lease);
+  if (selected?.reason === 'agent_workspace_not_found') {
+    const binPath = findTraeCNBinary();
+    if (!binPath) return ctx._json(req, res, { success: false, error: 'TraeCN binary not found.' }, 404);
+    await openProjectInExistingWindow({ binPath, projectPath: requested, timeoutMs,signal:lease.controller.signal });
     assertTransitionActive(ctx,lease);
-    if (ctx.traeTarget?.workspaceKind !== 'agent') {
-      return ctx._json(req, res, { success: false, code: 'WORKSPACE_CONTEXT_CHANGED', error: 'TraeCN Agent is no longer the active target.' }, 409);
-    }
-    const driver = ctx.driver;
-    let selected = await driver.selectAgentWorkspace(requested);
-    assertTransitionActive(ctx,lease);
-    if (selected.reason === 'agent_workspace_not_found') {
-      const binPath = findTraeCNBinary();
-      if (!binPath) return ctx._json(req, res, { success: false, error: 'TraeCN binary not found.' }, 404);
-      await openProjectInExistingWindow({ binPath, projectPath: requested, timeoutMs,signal:lease.controller.signal });
+    owner.check();
+    await owner.view.client?.send('Page.bringToFront').catch(()=>{});owner.check();
+    for (let attempt = 0; attempt < 3 && selected?.reason === 'agent_workspace_not_found'; attempt++) {
+      await waitForGatewayDelay(ctx, 400);
       assertTransitionActive(ctx,lease);
-      await ctx.client.send('Page.bringToFront').catch(() => {});
-      for (let attempt = 0; attempt < 3 && selected.reason === 'agent_workspace_not_found'; attempt++) {
-        await waitForGatewayDelay(ctx, 400);
-        assertTransitionActive(ctx,lease);
-        selected = await driver.selectAgentWorkspace(requested);
-      }
+      selected=await owner.call('selectAgentWorkspace',requested);
     }
-    assertTransitionActive(ctx,lease);
-    if (!selected.success || selected.projectPath !== requested) {
-      return ctx._json(req, res, {
-        success: false, code: 'WORKSPACE_CONTEXT_UNAVAILABLE',
-        error: selected.reason === 'agent_workspace_draft_required'
-          ? 'Open an empty Agent draft before changing its workspace.'
-          : 'TraeCN Agent did not confirm the requested workspace.',
-        reason: selected.reason
-      }, 409);
-    }
-    ctx._selectedWorkspacePath = requested;
+  }
+  assertTransitionActive(ctx,lease);owner.check();
+  if (!selected?.success || selected.projectPath !== requested) {
     return ctx._json(req, res, {
-      success: true, alreadyRunning: true, projectPath: requested,
-      verifiedWorkspace: { folderName: path.basename(requested), rootPath: requested }
-    });
+      success: false, code: 'WORKSPACE_CONTEXT_UNAVAILABLE',
+      error: selected?.reason === 'agent_workspace_draft_required'
+        ? 'Open an empty Agent draft before changing its workspace.'
+        : 'TraeCN Agent did not confirm the requested workspace.',
+      reason: selected?.reason
+    }, 409);
+  }
+  ctx._selectedWorkspacePath = requested;
+  return ctx._json(req, res, {
+    success: true, alreadyRunning: true, projectPath: requested,
+    verifiedWorkspace: { folderName: path.basename(requested), rootPath: requested }
   });
 }
 
 async function handleOpenProject(req, res, ctx) {
   const body = await parseBody(req);
-  if (!body.projectPath) {
+  if (typeof body.projectPath!=='string' || !body.projectPath.trim()) {
     return rejectBadRequest(req, res, ctx, 'projectPath is required');
   }
 
   let lease;
   try{lease=claimDesktopTransition(ctx,'project');}
   catch(error){return ctx._json(req,res,{success:false,error:error.message,code:error.code},error.statusCode||409);}
-  try{return await openProjectOwned(req,res,ctx,body,lease);}
+  try{return await ctx._withUiActionLock(async()=>{
+    try{return await openProjectOwned(req,res,ctx,body,lease);}
+    finally{
+      // A detached launch is not cancellable once dispatched. Keep the same
+      // UI turn until its pending native receipt settles (or shutdown).
+      while(lease.nativeSettlements.size && !lease.controller.signal.aborted) {
+        try{await raceAbort(Promise.all([...lease.nativeSettlements]),lease.controller.signal);}
+        catch{break;}
+      }
+    }
+  });}
   finally{releaseDesktopTransition(ctx,lease);}
 }
 
@@ -202,41 +194,52 @@ async function openProjectOwned(req,res,ctx,body,lease) {
     const alreadyRunning = isTraeCNRunning();
 
     if (alreadyRunning && !newInstance) {
+      let agentSurface=false;
       try {
         await ctx._ensureConnection();
         assertTransitionActive(ctx,lease);
-        if (ctx.traeTarget?.workspaceKind === 'agent' &&
-            (await ctx.driver.inspectWorkspaceBlockers()).loginVisible) {
-          return ctx._json(req, res, {
-            success: false,
-            error: 'Sign in to TraeCN Agent before selecting a workspace.',
-            code: 'LOGIN_REQUIRED'
-          }, 409);
-        }
-        if (ctx.traeTarget?.workspaceKind === 'agent' && typeof ctx.driver.selectAgentWorkspace === 'function') {
-          return openAgentProject(req, res, ctx, projectPath, {
-            findTraeCNBinary, openProjectInExistingWindow, timeoutMs: body.timeoutMs,lease
-          });
-        }
-        const current = await ctx._assertProjectWorkspace(projectPath);
-        if (current?.currentPath && current.currentPath === current.requestedPath) {
-          ctx._selectedWorkspacePath = projectPath;
-          ctx._json(req, res, {
-            success: true,
-            alreadyRunning: true,
-            alreadyOpen: true,
-            reusedWindow: false,
-            projectPath,
-            verifiedWorkspace: {
-              folderName: current.currentFolder,
-              rootPath: current.currentPath
-            },
-            cdp: { host: cdpHost, port: cdpPort }
-          }, 200);
-          return;
-        }
-      } catch {
+        const owner=captureUiOwner(ctx);
+        agentSurface=ctx.traeTarget?.workspaceKind==='agent';
+        try {
+          if (agentSurface &&
+              (await owner.call('inspectWorkspaceBlockers')).loginVisible) {
+            return ctx._json(req, res, {
+              success: false,
+              error: 'Sign in to TraeCN Agent before selecting a workspace.',
+              code: 'LOGIN_REQUIRED'
+            }, 409);
+          }
+          if (agentSurface && typeof owner.view.selectAgentWorkspace !== 'function') {
+            return ctx._json(req,res,{success:false,code:'WORKSPACE_CONTEXT_UNAVAILABLE',error:'The active Agent does not provide workspace selection.'},409);
+          }
+          if (agentSurface) {
+            return await openAgentProject(req,res,ctx,projectPath,{
+              findTraeCNBinary,openProjectInExistingWindow,timeoutMs:body.timeoutMs,lease,owner
+            });
+          }
+          const current=await ctx._assertProjectWorkspace(projectPath,{driver:owner.view,check:owner.check,requireExact:true});
+          owner.check();assertTransitionActive(ctx,lease);
+          if(exactWorkspaceProof(current)) {
+            ctx._selectedWorkspacePath = projectPath;
+            ctx._json(req, res, {
+              success: true,
+              alreadyRunning: true,
+              alreadyOpen: true,
+              reusedWindow: false,
+              projectPath,
+              verifiedWorkspace: {
+                folderName: current.currentFolder,
+                rootPath: current.currentPath
+              },
+              cdp: { host: cdpHost, port: cdpPort }
+            }, 200);
+            return;
+          }
+        }finally{owner.dispose();}
+      } catch(error) {
         assertTransitionActive(ctx,lease);
+        if(error?.code==='UI_CONTEXT_CHANGED' || error?.code==='TRAE_TRANSITION_IN_PROGRESS')throw error;
+        if(agentSurface)return ctx._json(req,res,{success:false,code:'WORKSPACE_CONTEXT_UNAVAILABLE',error:'TraeCN Agent workspace selection could not be verified.'},503);
         // A mismatch or temporarily unavailable CDP surface means the requested
         // workspace still needs to be opened. The post-switch verification below
         // remains authoritative.
@@ -271,8 +274,11 @@ async function openProjectOwned(req,res,ctx,body,lease) {
         try {
           await ctx._ensureConnection();
           assertTransitionActive(ctx,lease);
-          const verified = await ctx._assertProjectWorkspace(projectPath);
-          if (!verified?.currentPath || verified.currentPath !== verified.requestedPath) {
+          const owner=captureUiOwner(ctx);
+          let verified;
+          try{verified=await ctx._assertProjectWorkspace(projectPath,{driver:owner.view,check:owner.check,requireExact:true});owner.check();assertTransitionActive(ctx,lease);}
+          finally{owner.dispose();}
+          if (!exactWorkspaceProof(verified)) {
             const error = new Error('TraeCN workspace root path is unavailable for exact verification');
             error.code = 'WORKSPACE_CONTEXT_UNAVAILABLE';
             throw error;
@@ -384,11 +390,12 @@ async function openProjectOwned(req,res,ctx,body,lease) {
     }
   } catch (err) {
     if(ctx._shutdownInProgress || lease.controller.signal.aborted) return ctx._json(req,res,{success:false,projectPath,error:'Gateway is shutting down',code:'CDP_DISCONNECTED'},503);
-    result = { success: false, projectPath, error: err.message };
+    if(err?.code==='UI_CONTEXT_CHANGED' || err?.code==='TRAE_TRANSITION_IN_PROGRESS')return ctx._json(req,res,{success:false,projectPath,error:err.message,code:err.code},409);
+    result={success:false,projectPath,error:err.message};
   }
-
-  if (!ctx._shutdownInProgress && result && result.success === true) ctx._selectedWorkspacePath = projectPath;
-  ctx._json(req, res, result);
+  // Starting a process is only a launch receipt, not proof that this gateway
+  // owns that workspace; do not overwrite its previous exact selection.
+  ctx._json(req,res,result);
 }
 async function handleUpdateSelf(req, res, ctx) {
   const body = await parseBody(req);

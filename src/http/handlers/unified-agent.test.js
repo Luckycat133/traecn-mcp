@@ -493,7 +493,7 @@ async function verifyModelListingAfterShutdown(ctx) {
   const snapshotCtx = {
     ...ctx,
     _selectedWorkspacePath: '/tmp/selected',
-    _assertProjectWorkspace: async path => ({ rootPath: path }),
+    _assertProjectWorkspace: async path => ({requestedPath:path,currentPath:path}),
     _createQueuedTask: body => {
       snapshotCalls.push(body);
       return { ...task, taskId: 'task_snapshot_1' };

@@ -30,8 +30,8 @@ function hasUncertainSubmission(task) {
     (task.submittedToTrae !== true || !hasStableSubmissionBinding(task));
 }
 
-function waitForGatewayDelay(ctx, delay) {
-  if (typeof ctx._waitForDelay === 'function') return ctx._waitForDelay(delay);
+function waitForGatewayDelay(ctx, delay, options) {
+  if (typeof ctx._waitForDelay === 'function') return ctx._waitForDelay(delay, options);
   return new Promise(resolve => typeof ctx._setTimeout === 'function'
     ? ctx._setTimeout(resolve, delay) : setTimeout(resolve, delay));
 }

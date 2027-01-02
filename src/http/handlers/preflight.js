@@ -9,6 +9,8 @@ const { getConfig } = require('../../cdp/dom-driver');
 const { buildConfirmationPlan } = require('../../shared/operation-confirmation');
 const { listCommands } = require('../../client/command-set');
 const { rejectBadRequest } = require('./helpers');
+const { withOwnedUiTurn }=require('../ui-turn-ownership');
+const { confirmedQueueStatus,queueAllowsDispatch,pendingQueueObservation }=require('../native-admission');
 
 const ROUTES = [
   { method: 'POST', path: '/api/confirm/plan', handler: '_handleConfirmPlan', requiresAuth: true, requiresRateLimit: true, requiresBody: true },
@@ -73,7 +75,9 @@ function compactQueue(queue = {}) {
   return {
     queued: queue.queued === true,
     running: queue.running === true,
-    canSubmit: queue.canSubmit === true,
+    canSubmit: confirmedQueueStatus(queue) && queue.canSubmit === true,
+    ...(!confirmedQueueStatus(queue)?{queueStatusConfirmed:false}:{}),
+    ...(!queueAllowsDispatch(queue)?{admissionBlocked:true}:{}),
     currentModel: queue.currentModel || null,
     queuePosition: queue.queuePosition || queue.position || null,
     queueEstimatedWait: queue.queueEstimatedWait || null,
@@ -128,9 +132,11 @@ function computePreflightNextAction({ connected, surface, readiness, queue, dial
   if (readiness?.blocker === 'login_required') return 'login_traecn';
   if (readiness?.blocker === 'trust_workspace') return 'approve_dialog';
   if (readiness?.blocker === 'open_task_panel') return 'open_task_panel';
-  if (queue?.queued && queue?.canSubmit) return 'delegate_async';
+  if (!confirmedQueueStatus(queue) || queue?.queueStatusConfirmed===false || dialog?.ok===false) return 'wait_queue_or_switch_model';
+  if (queue?.queued && queue?.canSubmit && !queue?.running && readiness?.ready===true) return 'delegate_async';
   if (queue?.queued) return 'wait_queue_or_switch_model';
   if (queue?.running) return 'poll_or_wait';
+  if (queue?.admissionBlocked===true) return 'wait_queue_or_switch_model';
   if (!readiness?.ready) return 'focus_or_login_traecn';
   return 'delegate_async';
 }
@@ -156,53 +162,38 @@ async function handlePreflight(req, res, ctx) {
         forceConfirm: body.forceConfirm === true,
       })
     : null;
-  let status = await ctx._statusSnapshot();
-  const connectionProbe = await ctx._probe('connection', async () => {
-    await ctx._ensureConnection();
-    return true;
-  });
-
-  const connected = connectionProbe.ok;
-  if (connected) {
-    status = await ctx._statusSnapshot();
+  let status;
+  let connectionProbe,readinessProbe,queueProbe,dialogProbe;
+  try {
+    await withOwnedUiTurn(ctx,req,res,async owner=>{
+      connectionProbe={name:'connection',ok:true,value:true};
+      status=await ctx._statusSnapshot();owner.check();
+      readinessProbe=await ctx._probe('readiness',()=>owner.call('checkReadiness'));owner.check();
+      queueProbe=await ctx._probe('queue',()=>owner.call('checkQueueStatus'));owner.check();
+      dialogProbe=await ctx._probe('dialog',async()=>{
+        const value=await owner.call('checkForApprovalDialog');
+        if(!value || typeof value.needsApproval!=='boolean' || value.transient===true || value.error) {
+          throw Object.assign(new Error('Native dialog observation is unconfirmed'),{code:'DIALOG_OBSERVATION_UNCONFIRMED'});
+        }
+        return value;
+      });owner.check();
+    });
+  }catch(error){
+    connectionProbe={name:'connection',ok:false,error:error.message,code:error.code || 'PROBE_FAILED'};
+    const failed=name=>({name,ok:false,error:connectionProbe.error,code:connectionProbe.code});
+    readinessProbe=failed('readiness');queueProbe=failed('queue');dialogProbe=failed('dialog');
   }
-  const failedProbe = (name) => ({
-    name,
-    ok: false,
-    error: connectionProbe.error,
-    code: connectionProbe.code,
-  });
-  const readinessProbe = connected
-    ? await ctx._probe('readiness', () => ctx.driver.checkReadiness())
-    : failedProbe('readiness');
-  const queueProbe = connected
-    ? await ctx._probe('queue', () => ctx.driver.checkQueueStatus())
-    : failedProbe('queue');
-  const dialogProbe = connected
-    ? await ctx._probe('dialog', () => ctx.driver.checkForApprovalDialog())
-    : failedProbe('dialog');
-
-  const readiness = readinessProbe.ok ? ctx._compactReadiness(readinessProbe.value) : null;
-  const queue = queueProbe.ok
-    ? ctx._compactQueue(ctx._applyRecentQueueSnapshot(queueProbe.value))
-    : null;
-  const dialog = dialogProbe.ok
-    ? ctx._compactDialog({
-        hasDialog: dialogProbe.value.needsApproval,
-        dialogType: dialogProbe.value.dialogType,
-        question: dialogProbe.value.question,
-        buttons: dialogProbe.value.buttons,
-        canAutoApprove: dialogProbe.value.canAutoApprove,
-      })
-    : null;
-
-  const queueAllowsSubmit = !queue?.queued || queue?.canSubmit === true;
-  const canDelegate =
-    connected &&
-    readiness?.ready === true &&
-    queueAllowsSubmit &&
-    !queue?.running &&
-    !dialog?.hasDialog;
+  if(!status)status=await ctx._statusSnapshot();
+  const connected=connectionProbe.ok;
+  const readiness=readinessProbe.ok?ctx._compactReadiness(readinessProbe.value):null;
+  const queueStatus=queueProbe.ok ? ctx._applyRecentQueueSnapshot(pendingQueueObservation(queueProbe.value)):null;
+  const queue=queueStatus?ctx._compactQueue(queueStatus):null;
+  const dialog=dialogProbe.ok?ctx._compactDialog({
+    hasDialog:dialogProbe.value.needsApproval,dialogType:dialogProbe.value.dialogType,
+    question:dialogProbe.value.question,buttons:dialogProbe.value.buttons,
+    canAutoApprove:dialogProbe.value.canAutoApprove,
+  }):{ok:false,error:dialogProbe.error,code:dialogProbe.code};
+  const canDelegate=connected && readiness?.ready===true && queueAllowsDispatch(queueStatus) && dialogProbe.ok && !dialog.hasDialog;
   const nextAction = ctx._preflightNextAction({
     connected,
     surface: status.surface,
@@ -230,7 +221,7 @@ async function handlePreflight(req, res, ctx) {
     status,
     readiness: readiness || { ok: false, error: readinessProbe.error, code: readinessProbe.code },
     queue: queue || { ok: false, error: queueProbe.error, code: queueProbe.code },
-    dialog: dialog || { ok: false, error: dialogProbe.error, code: dialogProbe.code },
+    dialog,
     localQueue: ctx._queueRuntimeSummary(),
     commandPlan,
     capabilities: {
@@ -244,10 +235,9 @@ async function handlePreflight(req, res, ctx) {
 
 async function handleDebugAutomation(req, res, ctx) {
   const config = getConfig();
-  await ctx._ensureConnection();
-  const readiness = await ctx.driver.checkReadiness();
-
-  return ctx._json(req, res, {
+  return withOwnedUiTurn(ctx,req,res,async owner=>{
+  const readiness=await owner.call('checkReadiness');
+  return ctx._json(req,res,{
     config: {
       composerSelectors: config.composerSelectors,
       sendButtonSelectors: config.sendButtonSelectors,
@@ -264,6 +254,7 @@ async function handleDebugAutomation(req, res, ctx) {
     },
     readiness,
     mode: readiness.mode || null,
+  });
   });
 }
 

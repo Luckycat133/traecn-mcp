@@ -64,7 +64,7 @@ asyncTest('Gateway never resubmits an unconfirmed post-dispatch send', async () 
   gateway._ensureRequestedWorkspace = async () => {};
   gateway.driver = {
     checkQueueStatus: async () => ({ queued: false, running: false, canSubmit: true }),
-    newChat: async () => { newChats++; },
+    newChat: async () => { newChats++; return true; },
     sendMessage: async () => {
       sends++;
       const { TraeCNAutomationError } = require('../../cdp/errors');

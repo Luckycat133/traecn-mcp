@@ -72,10 +72,9 @@ class QueueStateMachine {
     return typeof switchResult === 'object' && switchResult !== null
       ? switchResult
       : {
-          success:
-            !String(switchResult || '').startsWith('model_switch_blocked') &&
-            !String(switchResult || '').startsWith('no model items') &&
-            !String(switchResult || '').startsWith('model not found'),
+          // Keep known historical positive sentinels, not arbitrary missing
+          // values or unrecognized failures as a successful selection.
+          success: switchResult===true || (typeof switchResult==='string' && /^(?:switched$|clicked:|already.selected\b)/i.test(switchResult.trim())),
           switchResult,
         };
   }

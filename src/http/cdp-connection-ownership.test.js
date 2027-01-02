@@ -325,6 +325,7 @@ test('post-launch diagnostics verify the chosen endpoint and release a temporary
   let result;
   await handleOpenProject(req, res, {
     _json(_req, _res, payload) { result = payload; },
+    _withUiActionLock: require('./gateway').Gateway.prototype._withUiActionLock,
     _waitForDelay: async () => {},
     _shutdownInProgress: null
   });

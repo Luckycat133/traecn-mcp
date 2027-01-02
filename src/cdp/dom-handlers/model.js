@@ -32,9 +32,9 @@ async function checkQueueStatus(driver, timeoutMs = 5000) {
     return result;
   } catch (e) {
     if (e.message === 'checkQueueStatus timeout') {
-      return { queued: false, timedOut: true };
+      return { queued:false,timedOut:true,queueStatusConfirmed:false,canSubmit:false };
     }
-    return { queued: false, error: e.message };
+    return { queued:false,error:e.message,queueStatusConfirmed:false,canSubmit:false };
   } finally {
     if (timeoutId) clearTimeout(timeoutId);
   }
@@ -44,11 +44,21 @@ async function _checkQueueStatusRaw(driver) {
   const triggerResult = await driver.client.send('Runtime.evaluate', {
     expression: `
       (function() {
-        const sendBtn = document.querySelector('.chat-input-v2-send-button');
-        const sendDisabled = sendBtn ?
-          (sendBtn.disabled || /disabled/.test(sendBtn.className)) : false;
-        const trigger = document.querySelector('.chat-model-label,[role="combobox"],[class*="model-select"],[class*="ai-model-select"]');
-        const currentModel = trigger ? (trigger.textContent?.replace(/\\s+/g, ' ').trim() || '') : '';
+        function visible(el) {
+          const rect=el?.getBoundingClientRect?.();
+          const style=el && window.getComputedStyle?.(el);
+          return Boolean(rect && rect.width>0 && rect.height>0 && rect.bottom>0 && rect.top<window.innerHeight && style?.display!=='none' && style?.visibility!=='hidden');
+        }
+        const sendButtons=Array.from(document.querySelectorAll('.chat-input-v2-send-button')).filter(visible);
+        const firstSend=document.querySelector('.chat-input-v2-send-button');
+        const sendBtn=sendButtons.length===1?sendButtons[0]:(!sendButtons.length && visible(firstSend)?firstSend:null);
+        const nativeRunning=(sendButtons.length?sendButtons:(sendBtn?[sendBtn]:[])).some(button=>
+          visible(button.querySelector?.('.chat-input-v2-send-button-stop-icon,.codicon-stop-circle,[class*="stop-circle"]')));
+        const sendDisabled=Boolean(sendBtn && (sendBtn.disabled || /disabled/.test(sendBtn.className) || sendBtn.getAttribute?.('aria-disabled')==='true'));
+        const coreTrigger=(${readCoreTrigger.toString()})(document,${safeJsValue(CORE_MODEL_TRIGGER)});
+        const trigger=document.querySelector('.chat-model-label,.icd-model-select-trigger,[class*="ai-model-select"] [role="combobox"],[class*="model-select"]');
+        const label=trigger?.querySelector?.('.icd-model-select-trigger-value-name') || trigger;
+        const currentModel=coreTrigger?coreTrigger.current || '':trigger && visible(trigger)?((label.innerText || label.textContent || '').replace(/\\s+/g,' ').replace(/\\s*Beta\\s*/i,'').trim()):'';
         const queueCandidates = Array.from(document.querySelectorAll('div,span,p,section,[role="alert"],[class*="queue"],[class*="toast"],[class*="notice"]'))
           .map((el) => {
             const text = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
@@ -81,24 +91,25 @@ async function _checkQueueStatusRaw(driver) {
           return {
             found: true,
             queued: true,
+            running: nativeRunning,
             position: queueNotice.position,
             message: queueNotice.position ? ('排在第 ' + queueNotice.position + ' 位') : queueNotice.text,
             sendDisabled,
-            canSubmit: !sendDisabled,
+            canSubmit: Boolean(sendBtn && !sendDisabled && !nativeRunning),
             currentModel
           };
         }
 
-        if (!trigger) return { found: false, queued: false };
-        const isDisabled = trigger.disabled ||
-                          trigger.getAttribute('aria-disabled') === 'true';
-        const wrapper = trigger.closest('.ai-model-select') ||
-                      trigger.closest('[class*="ai-model-select"]');
+        if(nativeRunning)return {found:true,queued:false,running:true,currentModel,canSubmit:false};
+        if(!currentModel || (!coreTrigger && !visible(trigger)))return {found:false,queued:false};
+        const isDisabled=coreTrigger?coreTrigger.disabled:trigger.disabled || trigger.getAttribute('aria-disabled')==='true';
+        const wrapper=trigger?.closest('.ai-model-select') || trigger?.closest('[class*="ai-model-select"]');
         const hasDisabledClass = wrapper ?
           /ai-model-select-disabled|model-select-disabled/.test(wrapper.className) : false;
         return {
           found: true,
           queued: false,
+          running: false,
           isDisabled,
           hasDisabledClass,
           sendDisabled,
@@ -109,7 +120,11 @@ async function _checkQueueStatusRaw(driver) {
     returnByValue: true
   });
 
-  const info = triggerResult.result?.value || {};
+  const info=triggerResult.result?.value;
+  if(!info || info.found!==true || triggerResult.exceptionDetails) {
+    return {queued:false,queueStatusConfirmed:false,canSubmit:false,error:'Native queue controls could not be observed'};
+  }
+  if(info.running===true)return {queued:info.queued===true,running:true,canSubmit:false,currentModel:info.currentModel || ''};
 
   if (info.queued) {
     return {
@@ -129,7 +144,7 @@ async function _checkQueueStatusRaw(driver) {
     };
   }
 
-  return { queued: false };
+  return {queued:false,running:false,currentModel:info.currentModel || ''};
 }
 
 async function getCurrentModel(driver) {

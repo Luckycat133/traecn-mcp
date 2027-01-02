@@ -7,7 +7,8 @@ const { readIdempotencyKey } = require('../response-idempotency');
 const { isGenericQueueProbeTask } = require('../../shared/utils');
 const { TraeCNAutomationError } = require('../../cdp/errors');
 const { isKnownStandaloneAgentVersion } = require('../../trae-adapters/registry');
-const { withOwnedUiTurn, captureUiOwner, ensureRequestActive } = require('../ui-turn-ownership');
+const { withOwnedUiTurn, ensureRequestActive } = require('../ui-turn-ownership');
+const {exactWorkspaceProof}=require('../workspace-proof');
 
 const ROUTES = [
   { method: 'POST', path: '/api/tasks/submit', handler: '_handleUnifiedSubmit', idempotency: 'durable-task', requiresAuth: true, requiresRateLimit: true, requiresBody: true },
@@ -162,17 +163,18 @@ async function handleSubmit(req, res, ctx) {
         // This explicitly requested workspace operation may legitimately attach
         // a different native page. Recapture only here, within the same turn,
         // and verify the requested workspace on the new connection.
-        await ctx._ensureRequestedWorkspace(projectPath);
-        ensureRequestActive(req,res);
-        owner=captureUiOwner(ctx);
-        await ctx._assertProjectWorkspace?.(projectPath,{driver:owner.view,check:owner.check});
+        await ctx._ensureRequestedWorkspace(projectPath,{owner,check:()=>ensureRequestActive(req,res),
+          onOwner:next=>{if(owner!==initialOwner)owner.dispose();owner=next;},allowNewDraft:body.newConversation===true});
+        ensureRequestActive(req,res);owner.check();
+        await ctx._assertProjectWorkspace?.(projectPath,{driver:owner.view,check:owner.check,requireExact:true});
         owner.check();
       }
       if (!projectPath && ctx._selectedWorkspacePath && typeof ctx._assertProjectWorkspace === 'function') {
         try {
-          await ctx._assertProjectWorkspace(ctx._selectedWorkspacePath,{driver:owner.view,check:owner.check});
+          const proof=await ctx._assertProjectWorkspace(ctx._selectedWorkspacePath,{driver:owner.view,check:owner.check,requireExact:true});
           owner.check();
-          projectPath = ctx._selectedWorkspacePath;
+          if(ctx.mockBridge || exactWorkspaceProof(proof))projectPath=ctx._selectedWorkspacePath;
+          else ctx._selectedWorkspacePath=null;
         } catch {
           owner.check();
           ctx._selectedWorkspacePath = null;
@@ -247,25 +249,27 @@ async function handleListConversations(req,res,ctx) {
 }
 
 async function handleListModels(req, res, ctx) {
-  await ctx._ensureConnection();
-  return ctx._withUiActionLock(async () => {
+  try {return await withOwnedUiTurn(ctx,req,res,async owner=>{
     if (ctx._shutdownInProgress || !ctx.driver) {
       throw TraeCNAutomationError.cdpDisconnected(ctx._shutdownInProgress
         ? 'Gateway is shutting down'
         : 'TraeCN driver is unavailable');
     }
-    if (typeof ctx.driver.listModels !== 'function') {
+    if (typeof owner.view.listModels !== 'function') {
       return ctx._json(req, res, { error: 'model listing is not supported by the active TraeCN driver' }, 501);
     }
     if ((ctx.traeTarget?.workspaceKind === 'agent' || isKnownStandaloneAgentVersion(ctx.traeEnvironment?.appVersion)) &&
-        (await ctx.driver.inspectWorkspaceBlockers()).loginVisible) {
+        (await owner.call('inspectWorkspaceBlockers')).loginVisible) {
       return ctx._json(req, res, {
         error: 'Sign in to TraeCN before reading available models.',
         code: 'LOGIN_REQUIRED'
       }, 409);
     }
-    return ctx._json(req, res, await ctx.driver.listModels());
-  });
+    return ctx._json(req, res, await owner.call('listModels'));
+  });}catch(error){
+    if(error?.code==='DRIVER_NOT_READY')throw TraeCNAutomationError.cdpDisconnected('TraeCN driver is unavailable');
+    throw error;
+  }
 }
 
 async function handleManageConversation(req, res, ctx) {

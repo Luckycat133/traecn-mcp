@@ -6,6 +6,7 @@ const { isGenericQueueProbeTask, withoutTaskTrace } = require('../shared/utils')
 const { TraeCNAutomationError } = require('../cdp/errors');
 const { resolveQueueWaitDeadlines } = require('./queue-wait-policy');
 const { batchChildTaskId } = require('./batch-state');
+const { normalizeSoloChatTarget: normalizeNativeTarget } = require('./solo-ownership');
 
 /**
  * Owns construction and durable acceptance of a background task.
@@ -31,7 +32,7 @@ class TaskOrchestrator {
     normalizeFallbackModels = (items) => (Array.isArray(items) ? items : []),
     modelProbeIntervalMs = (value) => Number(value) || 60000,
     normalizeAutoApproveDialog = (value) => value || null,
-    normalizeSoloChatTarget = (value) => value || null,
+    normalizeSoloChatTarget = normalizeNativeTarget,
     syncTaskHistoryMirror = () => {},
     now = () => Date.now(),
     isGenericQueueProbeTask: isQueueProbe = isGenericQueueProbeTask,

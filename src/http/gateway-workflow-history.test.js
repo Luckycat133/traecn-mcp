@@ -148,6 +148,7 @@ function setup(dir, mirror, historyOptions = {}) {
         assert.strictEqual(f.service.restore(f.queue), 1);
         const child = f.queue.get(childId);
         assert.strictEqual(child.workflowParentTaskId, parent.taskId);
+        assert.strictEqual(child.soloChat, null, "an untargeted workflow must not invent a native chat identity");
         assert.strictEqual(f.gateway._workflowDependencyConfirmed(child), true, 'the original child must not depend on retained history');
         assert.strictEqual(f.service.taskStore.load().tasks[0].workflowParentCompleted, true);
         let poll;
@@ -158,7 +159,7 @@ function setup(dir, mirror, historyOptions = {}) {
         f.gateway._captureTaskSoloChat = async () => {};
         f.gateway.driver = {
           checkQueueStatus: async () => ({ running: false, queued: false, canSubmit: true }),
-          newChat: async () => {},
+          newChat: async () => true,
           sendMessage: async message => { sends.push([child.taskId, message]); },
           collectResponse: async () => ({ text: 'Original followup complete', stable: true })
         };

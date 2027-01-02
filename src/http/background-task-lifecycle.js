@@ -17,6 +17,8 @@ const crypto = require('node:crypto');
 const { isGenericQueueProbeTask } = require('../shared/utils');
 const { DEFAULT_FALLBACK_MODELS } = require('../shared/models');
 const { isInactiveBackgroundTask, hardQueueDeadlineExpired, hasUncertainSubmission } = require('./task-lifecycle-guards');
+const { confirmedQueueStatus,queueAllowsDispatch,queueIsIdle,observedModel,sameModel }=require('./native-admission');
+const {captureUiOwner}=require('./ui-turn-ownership');
 
 function normalizeAutoApproveDialog(value) {
   if (value === true) return 'auto';
@@ -101,7 +103,7 @@ async function probeFallbackModels(ctx, task, options = {}) {
       check();
       if (stopped()) return interrupted();
       const normalizedSwitch = ctx._normalizeModelSwitchResult(switchResult);
-      if (!normalizedSwitch.success) {
+      if (normalizedSwitch?.success!==true) {
         // A failed later switch can leave the native selection unknown; do
         // not carry a previous candidate's queue admission forward.
         selectedModel = null;
@@ -118,7 +120,14 @@ async function probeFallbackModels(ctx, task, options = {}) {
       const status = await driver.checkQueueStatus();
       check();
       if (stopped()) return interrupted();
-      const ready = status.running !== true && status.queued !== true;
+      const observed=await observedModel(driver,status,check);
+      if(stopped())return interrupted();
+      if(!confirmedQueueStatus(status) || !observed.confirmed || (observed.model && !sameModel(normalizedSwitch.model || model,observed.model))) {
+        selectedQueueStatus=null;selectedModel=null;
+        results.push({model,ok:false,error:'Native model/queue observation is unconfirmed',elapsedMs:Date.now()-startedAt});
+        continue;
+      }
+      const ready = queueIsIdle(status);
       const probeResult = {
         model: normalizedSwitch.model || model,
         requestedModel: model,
@@ -165,8 +174,7 @@ async function probeFallbackModels(ctx, task, options = {}) {
         attemptedModels: models,
         selectedModel,
         ready: selectedQueueStatus
-          ? selectedQueueStatus.running !== true &&
-            (selectedQueueStatus.queued !== true || selectedQueueStatus.canSubmit === true)
+          ? queueAllowsDispatch(selectedQueueStatus)
           : false,
         results: results.map((result) => ({
           model: result.model,
@@ -183,7 +191,7 @@ async function probeFallbackModels(ctx, task, options = {}) {
   return {
     attempted: true,
     ready: selectedQueueStatus
-      ? selectedQueueStatus.running !== true && selectedQueueStatus.queued !== true
+      ? queueIsIdle(selectedQueueStatus)
       : false,
     selectedModel,
     queueStatus: selectedQueueStatus,
@@ -195,16 +203,33 @@ async function refreshTaskSnapshot(ctx, task, expectedStatus) {
   const stopped = () => isInactiveBackgroundTask(ctx, task) ||
     task.status !== expectedStatus || task.submissionPending === true ||
     (expectedStatus === 'queued' && hardQueueDeadlineExpired(task));
-  if (stopped() || ctx.mockBridge) return;
+  if (stopped() || ctx.mockBridge || ctx.uiActionInFlight>0 || ctx._uiTurnWaiters?.size>0) return;
   // Status reads update the same mutable record as the poller. If another
   // operation owns it, return the last committed snapshot instead of racing.
   const canClaim = task.taskId && typeof ctx.taskQueueService?.tryAcquire === 'function';
   if (canClaim && !ctx.taskQueueService.tryAcquire(task.taskId)) return;
   try {
-    await ctx._ensureConnection();
-    if (stopped()) return;
-    const queueStatus = await ctx.driver.checkQueueStatus();
-    if (!stopped()) ctx._updateQueuedTaskSnapshot(task, queueStatus);
+    // Return the committed snapshot instead of waiting behind a long-running
+    // native operation. A refresh which is admitted holds its own short turn
+    // through the conversation, queue and model observations.
+    await ctx._withUiActionLock(async()=>{
+      if(stopped())return;
+      await ctx._ensureConnection();
+      if (stopped()) return;
+      const owner=captureUiOwner(ctx);
+      try {
+        const expectedSessionId=task.submittedToTrae===true?task.soloChat?.sessionId:null;
+        const matches=async()=>!expectedSessionId || (typeof owner.view.getActiveSoloChat==='function' &&
+          (await owner.call('getActiveSoloChat'))?.active?.sessionId===expectedSessionId);
+        if(!await matches() || stopped())return;
+        const queueStatus=await owner.call('checkQueueStatus');
+        if(stopped() || !await matches() || stopped())return;
+        const expectedModel=task.currentModel || task.desiredModel;
+        if(!expectedModel || !queueStatus?.currentModel || sameModel(expectedModel,queueStatus.currentModel)) {
+          ctx._updateQueuedTaskSnapshot(task,queueStatus);
+        }
+      }finally{owner.dispose();}
+    });
   } catch (err) {
     if (!stopped()) console.error('[TaskStatus] queue snapshot refresh failed:', err.message);
   } finally {

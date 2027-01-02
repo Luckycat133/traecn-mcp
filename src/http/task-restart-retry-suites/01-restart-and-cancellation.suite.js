@@ -439,7 +439,7 @@ asyncTest('queued task cancelled during preparation is never submitted or requeu
   gateway._withUiActionLock = callback => callback();
   gateway.driver = {
     checkQueueStatus: async () => ({ queued: false, running: false }),
-    newChat: async () => {},
+    newChat: async () => true,
     sendMessage: async () => { sends++; },
     collectResponse: async () => ({ text: 'A queued cancelled task must never reach this result.', stable: true })
   };

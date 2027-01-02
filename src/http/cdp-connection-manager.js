@@ -6,9 +6,6 @@
  * status snapshot assembly, and daily check-in orchestration for Gateway.
  */
 
-const fs = require('fs');
-const os = require('os');
-const path = require('path');
 const packageInfo = require('../../package.json');
 const {
   discoverTarget,
@@ -25,6 +22,9 @@ const { CheckInDriver } = require('../cdp/check-in-driver');
 const { isInactiveBackgroundTask, hardQueueDeadlineExpired, waitForGatewayDelay } = require('./task-lifecycle-guards');
 const { isTraeCNRunning } = require('../config/quickstart');
 const { manualRestartActive }=require('./desktop-transition');
+const { captureUiOwner,uiError }=require('./ui-turn-ownership');
+const { canonicalWorkspacePath,assertWorkspaceSnapshot,exactWorkspaceProof }=require('./workspace-proof');
+const { queueAllowsDispatch }=require('./native-admission');
 const {
   adapterHandshake,
   isKnownStandaloneAgentVersion,
@@ -390,208 +390,187 @@ function startAutoCheckIn(ctx) {
   ctx._setInterval(tick, 60 * 60 * 1000);
 }
 
-async function assertProjectWorkspace(ctx, projectPath, {driver=ctx.driver,check}={}) {
-  const requestedPath = typeof projectPath === 'string' ? projectPath.trim() : '';
-  if (!requestedPath || ctx.mockBridge) return null;
-  if (!driver || typeof driver.getWorkspaceContext !== 'function') return null;
-
-  check?.();
-  const workspace = await driver.getWorkspaceContext();
-  check?.();
-  const canonicalPath = (value) => {
-    const resolved = path.resolve(value);
-    try {
-      return fs.realpathSync(resolved);
-    } catch {
-      return resolved;
-    }
-  };
-  const normalizedRequestedPath = canonicalPath(requestedPath);
-  const requestedFolder = path.basename(normalizedRequestedPath);
-  const observedFolder = String(workspace?.folderName || '').trim();
-  const observedTitle = String(workspace?.title || '').trim();
-  const currentFolder =
-    observedFolder && observedTitle === requestedFolder ? observedTitle : observedFolder;
-  if (!currentFolder) {
-    throw TraeCNAutomationError.workspaceContextUnavailable(requestedPath);
+async function assertProjectWorkspace(ctx,projectPath,{driver=ctx.driver,check,requireExact=false}={}) {
+  if(typeof projectPath!=='string' || !projectPath.trim() || ctx.mockBridge)return null;
+  if(!driver || typeof driver.getWorkspaceContext!=='function') {
+    if(requireExact)throw TraeCNAutomationError.workspaceContextUnavailable(projectPath);
+    return null;
   }
-  const rawCurrentPath = String(workspace?.rootPath || '').trim();
-  const expandedCurrentPath = rawCurrentPath.startsWith('~/')
-    ? path.join(os.homedir(), rawCurrentPath.slice(2))
-    : rawCurrentPath;
-  const currentPath = expandedCurrentPath ? canonicalPath(expandedCurrentPath) : null;
-  if (
-    (currentPath && currentPath !== normalizedRequestedPath) ||
-    (!currentPath && currentFolder !== requestedFolder)
-  ) {
-    throw TraeCNAutomationError.projectNotOpen(
-      normalizedRequestedPath,
-      requestedFolder,
-      currentFolder,
-      currentPath
-    );
-  }
-  return {
-    requestedPath: normalizedRequestedPath,
-    requestedFolder,
-    currentFolder,
-    currentPath,
-  };
+  check?.();const workspace=await driver.getWorkspaceContext();check?.();
+  return assertWorkspaceSnapshot(projectPath,workspace,{requireExact});
 }
 
-async function ensureRequestedWorkspace(ctx, projectPath) {
-  const ensureActive = () => {
-    if (ctx._shutdownInProgress) throw TraeCNAutomationError.cdpDisconnected('Gateway is shutting down');
-    if(manualRestartActive(ctx)) throw TraeCNAutomationError.cdpDisconnected('Trae CN restart in progress');
+async function ensureRequestedWorkspace(ctx,projectPath,options={}) {
+  const {check:checkTask=()=>{},onOwner,allowNewDraft=false,onDraftPrepared}=options;
+  const ensureActive=()=>{
+    checkTask();
+    if(ctx._shutdownInProgress)throw TraeCNAutomationError.cdpDisconnected('Gateway is shutting down');
+    if(manualRestartActive(ctx))throw TraeCNAutomationError.cdpDisconnected('Trae CN restart in progress');
   };
-  ensureActive();
-  if (!projectPath) return null;
+  ensureActive();if(!projectPath || ctx.mockBridge)return null;
+  const owner=options.owner || captureUiOwner(ctx);
+  const ownsInitial=!options.owner;
+  const requested=canonicalWorkspacePath(projectPath.trim());
+  const observe=async current=>{
+    current.check();ensureActive();
+    const proof=await ctx._assertProjectWorkspace(requested,{driver:current.view,check:current.check,requireExact:true});
+    current.check();ensureActive();
+    if(!exactWorkspaceProof(proof))throw TraeCNAutomationError.workspaceContextUnavailable(requested);
+    return proof;
+  };
   try {
-    return await ctx._assertProjectWorkspace(projectPath);
-  } catch {
-    ensureActive();
-    const { findTraeCNBinary, openProjectInExistingWindow } = require('../config/quickstart');
-    const binPath = findTraeCNBinary();
-    if (!binPath) {
-      const error = new Error('TraeCN binary not found. Set TRAECN_BIN environment variable.');
-      error.code = 'TRAE_BINARY_NOT_FOUND';
-      throw error;
+    try{return await observe(owner);}catch{owner.check();ensureActive();}
+    const {findTraeCNBinary,openProjectInExistingWindow}=require('../config/quickstart');
+    // The standalone workspace selector is bound to an actual empty draft.
+    // Creating a draft is allowed only when the original task explicitly
+    // requests a new conversation, and only after a fresh queue preflight.
+    if(ctx.traeTarget?.workspaceKind==='agent') {
+      if(typeof owner.view.selectAgentWorkspace!=='function')throw TraeCNAutomationError.workspaceContextUnavailable(requested);
+      let selected=await owner.call('selectAgentWorkspace',requested);ensureActive();
+      if(selected?.reason==='agent_workspace_draft_required' && allowNewDraft) {
+        const queue=await owner.call('checkQueueStatus');ensureActive();
+        if(!queueAllowsDispatch(queue))throw uiError('WORKSPACE_PREPARATION_PENDING','Wait for the native task before preparing a new workspace.');
+        const opened=await owner.call('newChat');ensureActive();
+        if(opened!==true && opened?.success!==true)throw TraeCNAutomationError.freshChatFailed('native draft was not confirmed');
+        onDraftPrepared?.();selected=await owner.call('selectAgentWorkspace',requested);ensureActive();
+      }
+      if(selected?.reason==='agent_workspace_not_found') {
+        const binPath=findTraeCNBinary();if(!binPath)throw uiError('TRAE_BINARY_NOT_FOUND','TraeCN binary not found.',404);
+        await openProjectInExistingWindow({binPath,projectPath:requested,signal:ctx._connectionAbortController?.signal});
+        owner.check();ensureActive();
+        for(let attempt=0;attempt<3 && selected?.reason==='agent_workspace_not_found';attempt++) {
+          await waitForGatewayDelay(ctx,400);owner.check();ensureActive();
+          selected=await owner.call('selectAgentWorkspace',requested);ensureActive();
+        }
+      }
+      if(selected?.success!==true || selected.projectPath!==requested)throw TraeCNAutomationError.workspaceContextUnavailable(requested);
+      return await observe(owner);
     }
-    await openProjectInExistingWindow({ binPath, projectPath,signal:ctx._connectionAbortController?.signal });
-    ensureActive();
-    const deadline = Date.now() + 15000;
-    let lastError = null;
-    while (Date.now() < deadline) {
+    // The explicitly authorized workspace open may legitimately replace the
+    // Workbench attachment. Only adopt a replacement after exact-path proof.
+    const binPath=findTraeCNBinary();
+    if(!binPath)throw Object.assign(new Error('TraeCN binary not found. Set TRAECN_BIN environment variable.'),{code:'TRAE_BINARY_NOT_FOUND'});
+    owner.check();ensureActive();
+    await openProjectInExistingWindow({binPath,projectPath:requested,signal:ctx._connectionAbortController?.signal});
+    ensureActive();const deadline=Date.now()+15000;let lastError=null;
+    while(Date.now()<deadline) {
+      let candidate;
       try {
-        await ctx._ensureConnection();
-        return await ctx._assertProjectWorkspace(projectPath);
-      } catch (error) {
-        lastError = error;
-        ensureActive();
-        await waitForGatewayDelay(ctx, 250);
+        await ctx._ensureConnection();ensureActive();
+        candidate=owner.isCurrent()?owner:captureUiOwner(ctx);
+        const proof=await observe(candidate);ensureActive();
+        if(candidate!==owner) {
+          if(onOwner)onOwner(candidate);else candidate.dispose();
+        }
+        return proof;
+      }catch(error){
+        if(candidate && candidate!==owner)candidate.dispose();
+        lastError=error;ensureActive();await waitForGatewayDelay(ctx,250);
       }
     }
-    const error = new Error(`Timed out verifying TraeCN workspace switch to ${projectPath}`);
-    error.code = 'WORKSPACE_SWITCH_TIMEOUT';
-    error.cause = lastError;
-    throw error;
-  }
+    const error=new Error(`Timed out verifying TraeCN workspace switch to ${requested}`);error.code='WORKSPACE_SWITCH_TIMEOUT';error.cause=lastError;throw error;
+  }finally{if(ownsInitial)owner.dispose();}
 }
 
-async function selectTraeMode(ctx, mode) {
-  return ctx._withUiActionLock(async () => {
-    await ctx._ensureConnection();
-    return ctx._switchTraeMode(mode);
-  });
+async function selectTraeMode(ctx,mode) {
+  return ctx._withUiActionLock(async()=>{await ctx._ensureConnection();return ctx._switchTraeMode(mode);});
 }
 
-async function switchTraeMode(ctx, mode, taskId) {
-  const ensureActive = () => {
-    if (ctx._shutdownInProgress) throw TraeCNAutomationError.cdpDisconnected('Gateway is shutting down');
-    if(manualRestartActive(ctx)) throw TraeCNAutomationError.cdpDisconnected('Trae CN restart in progress');
+async function switchTraeMode(ctx,mode,taskId,options={}) {
+  const {check:checkTask=()=>{},onOwner}=options;
+  const owner=options.owner || captureUiOwner(ctx);
+  const ownsInitial=!options.owner;
+  const ensureActive=()=>{
+    checkTask();
+    if(ctx._shutdownInProgress)throw TraeCNAutomationError.cdpDisconnected('Gateway is shutting down');
+    if(manualRestartActive(ctx))throw TraeCNAutomationError.cdpDisconnected('Trae CN restart in progress');
   };
-  ensureActive();
-  if (!isKnownStandaloneAgentVersion(ctx.traeEnvironment?.appVersion)) {
-    return ctx.driver.switchMode(mode);
-  }
-
-  const current = (await ctx.driver.detectMode()).mode;
-  ensureActive();
-  const surface = mode === 'solo' ? 'agent' : 'workbench';
-  if (ctx.traeTarget?.workspaceKind === surface) return ctx.driver.switchMode(mode);
-  if (
-    [...ctx.taskQueue.values()].some(
-      (task) => task.taskId !== taskId && !ctx._isTerminalTaskStatus(task.status)
-    )
-  ) {
-    return {
-      success: false,
-      previousMode: current,
-      error: 'Wait for active gateway tasks before changing TraeCN windows',
-    };
-  }
-
-  let target;
+  const confirmed=raw=>raw===true || (raw?.success===true && (!raw.currentMode || raw.currentMode===mode));
+  const normalize=raw=>confirmed(raw)?(raw===true?{success:true,currentMode:mode}:raw):{...raw,success:false,error:raw?.error || `Trae did not confirm ${mode} mode`};
   try {
-    target = await discoverTarget({ surface,signal:ctx._connectionAbortController?.signal });
-  } catch {
-    ensureActive();
-    if (surface === 'agent' && current !== 'solo') {
-      const switched = await ctx.driver.switchMode('solo');
-      ensureActive();
-      if (!switched.success) return switched;
+    ensureActive();owner.check();
+    if(!isKnownStandaloneAgentVersion(ctx.traeEnvironment?.appVersion))return normalize(await owner.call('switchMode',mode));
+    const current=(await owner.call('detectMode')).mode;ensureActive();
+    const surface=mode==='solo'?'agent':'workbench';
+    if(ctx.traeTarget?.workspaceKind===surface)return normalize(await owner.call('switchMode',mode));
+    if([...ctx.taskQueue.values()].some(task=>task.taskId!==taskId && !ctx._isTerminalTaskStatus(task.status))) {
+      return {success:false,previousMode:current,error:'Wait for active gateway tasks before changing TraeCN windows'};
     }
-    if (!(await ctx.driver.openModeWindow(surface))) {
-      return {
-        success: false,
-        previousMode: current,
-        error: 'TraeCN window switch control is unavailable',
-      };
-    }
-    for (let attempt = 0; attempt < 12 && !target; attempt++) {
-      ensureActive();
-      try {
-        target = await discoverTarget({ surface,signal:ctx._connectionAbortController?.signal });
-      } catch {
-        await waitForGatewayDelay(ctx, 250);
+    let target;
+    try{target=await discoverTarget({surface,signal:ctx._connectionAbortController?.signal});owner.check();ensureActive();}
+    catch {
+      owner.check();ensureActive();
+      if(surface==='agent' && current!=='solo') {
+        const switched=normalize(await owner.call('switchMode','solo'));ensureActive();if(!switched.success)return switched;
+      }
+      if(!await owner.call('openModeWindow',surface))return {success:false,previousMode:current,error:'TraeCN window switch control is unavailable'};
+      for(let attempt=0;attempt<12 && !target;attempt++) {
+        owner.check();ensureActive();
+        try{target=await discoverTarget({surface,signal:ctx._connectionAbortController?.signal});}
+        catch{await waitForGatewayDelay(ctx,250);}
       }
     }
-  }
-  ensureActive();
-  if (!target) {
-    return {
-      success: false,
-      previousMode: current,
-      error: 'Requested TraeCN window did not appear',
-    };
-  }
-
-  const result = await ctx._connectTraeTarget(target, (driver) => driver.switchMode(mode));
-  ensureActive();
-  if (result.success) {
-    ctx.preferredTraeWorkspaceKind = surface;
-    await ctx.client.send('Page.bringToFront').catch(() => {});
-  }
-  return { ...result, previousMode: current, alreadyInMode: false };
+    ensureActive();owner.check();
+    if(!target)return {success:false,previousMode:current,error:'Requested TraeCN window did not appear'};
+    const result=await ctx._connectTraeTarget(target,async driver=>normalize(await driver.switchMode(mode)),{
+      isCurrent:()=>{try{ensureActive();return owner.isCurrent();}catch{return false;}},
+    });
+    ensureActive();
+    if(result?.success) {
+      if(ctx.traeTarget!==target || ctx.traeTarget.workspaceKind!==surface)throw uiError('UI_CONTEXT_CHANGED','The requested mode attachment was replaced.');
+      const next=captureUiOwner(ctx);let adopted=false;
+      try{
+        ctx.preferredTraeWorkspaceKind=surface;
+        await next.view.client?.send('Page.bringToFront').catch(()=>{});next.check();ensureActive();
+        if(onOwner){onOwner(next);adopted=true;}
+      }finally{if(!adopted)next.dispose();}
+    }else owner.check();
+    return {...result,previousMode:current,alreadyInMode:false};
+  }finally{if(ownsInitial)owner.dispose();}
 }
 
-async function prepareQueuedTask(ctx, task) {
-  const stopped = () => isInactiveBackgroundTask(ctx, task) || hardQueueDeadlineExpired(task);
-  if (stopped()) return false;
-  // Preparation is an observation of the current UI, not a durable lease.
-  // Another task or a restart can invalidate an earlier successful attempt.
+/** Prepare the actual mode and workspace, transferring a guarded attachment
+ * only for an explicitly verified transition. The caller retains the owner
+ * through final conversation/model proof and native dispatch. */
+async function prepareQueuedTask(ctx,task,options={}) {
+  const stopped=()=>isInactiveBackgroundTask(ctx,task) || hardQueueDeadlineExpired(task);
+  if(stopped())return false;
   delete task.gatewayPrepared;
-  if (task.projectPath) await ctx._ensureRequestedWorkspace(task.projectPath);
-  if (stopped()) return false;
-  if (task.desiredMode && typeof ctx.driver.switchMode === 'function') {
-    const result = await ctx._switchTraeMode(task.desiredMode, task.taskId);
-    if (stopped()) return false;
-    if (result && result.success === false) {
-      throw new Error(`Failed to switch TraeCN mode to ${task.desiredMode}`);
+  let owner=options.owner || captureUiOwner(ctx);
+  const ownsInitially=!options.owner;
+  const checkTask=()=>{if(stopped())throw uiError('TASK_INACTIVE','The task is no longer active.');};
+  const adoptOwner=next=>{if(next===owner)return;const previous=owner;owner=next;
+    if(options.onOwner)options.onOwner(next);else previous.dispose();};
+  try {
+    if(task.desiredMode) {
+      const result=await ctx._switchTraeMode(task.desiredMode,task.taskId,{owner,onOwner:adoptOwner,check:checkTask});
+      if(stopped())return false;owner.check();
+      if(result?.success!==true)throw new Error(`Failed to switch TraeCN mode to ${task.desiredMode}`);
     }
-  }
-  if (stopped()) return false;
-  const queueStatus =
-    typeof ctx.driver.checkQueueStatus === 'function'
-      ? await ctx.driver.checkQueueStatus()
-      : { running: false, queued: false };
-  if (stopped()) return false;
-  if (queueStatus.running === true || (queueStatus.queued === true && queueStatus.canSubmit !== true)) {
-    return false;
-  }
-  if (task.desiredModel && typeof ctx.driver.switchModel === 'function') {
-    const switched = await ctx.driver.switchModel(task.desiredModel);
-    if (stopped()) return false;
-    const result = ctx._normalizeModelSwitchResult(switched);
-    if (!result.success) {
-      throw new Error(result.error || `Failed to switch TraeCN model to ${task.desiredModel}`);
+    // A specific existing Solo conversation is selected later, then its
+    // workspace is checked in-place rather than reopened underneath it.
+    if(task.projectPath && !task.soloChat) {
+      await ctx._ensureRequestedWorkspace(task.projectPath,{owner,onOwner:adoptOwner,check:checkTask,
+        allowNewDraft:task.newConversation!==false,onDraftPrepared:()=>{options.draftPrepared=true;}});
+      if(stopped())return false;owner.check();
+      if(task.desiredMode && typeof owner.view.detectMode==='function' &&
+          (await owner.call('detectMode'))?.mode!==task.desiredMode)throw uiError('UI_CONTEXT_CHANGED','The workspace transition changed the requested native mode.');
     }
-    task.currentModel = result.model || task.desiredModel;
-  }
-  if (stopped()) return false;
-  task.gatewayPrepared = true;
-  task.preparedAt = Date.now();
-  return true;
+    if(stopped())return false;
+    const queue=typeof owner.view.checkQueueStatus==='function'?await owner.call('checkQueueStatus'):{queued:false,running:false};
+    if(stopped())return false;
+    if(!queueAllowsDispatch(queue))return false;
+    if(task.desiredModel) {
+      if(typeof owner.view.switchModel!=='function')throw new Error('Requested model cannot be selected by the active driver');
+      const result=ctx._normalizeModelSwitchResult(await owner.call('switchModel',task.desiredModel));
+      if(stopped())return false;
+      if(result?.success!==true)throw new Error(result?.error || `Failed to switch TraeCN model to ${task.desiredModel}`);
+      task.currentModel=result.model || task.desiredModel;options.model=task.currentModel;
+    }
+    if(stopped())return false;
+    owner.check();task.gatewayPrepared=true;task.preparedAt=Date.now();return true;
+  }catch(error){if(stopped())return false;throw error;}
+  finally{if(ownsInitially && !options.onOwner)owner.dispose();}
 }
 
 async function buildStatusSnapshot(ctx) {

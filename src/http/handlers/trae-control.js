@@ -1,6 +1,9 @@
 'use strict';
 
 const { waitForGatewayDelay } = require('../task-lifecycle-guards');
+const { withOwnedUiTurn,captureUiOwner,ensureRequestActive,uiError }=require('../ui-turn-ownership');
+const { confirmedQueueStatus,queueIsIdle,pendingQueueObservation,observedModel,sameModel }=require('../native-admission');
+const { operationDeadline,raceAbort }=require('../../shared/operation-deadline');
 
 const { parseBody } = require('../request-gate');
 const { buildConfirmationPlan } = require('../../shared/operation-confirmation');
@@ -253,13 +256,10 @@ async function handleReviewGateResolve(req, res, ctx) {
     : { success: false, reason: 'driver_does_not_support_review_gate' };
   ctx._json(req, res, result, result.success === false ? 409 : 200);
 }
-async function handleDetectMode(req, res, ctx) {
-  await ctx._ensureConnection();
-  const modeInfo = await ctx.driver.detectMode();
-  ctx._json(req, res, {
-    mode: modeInfo.mode,
-    confidence: modeInfo.confidence,
-    indicators: modeInfo.indicators
+async function handleDetectMode(req,res,ctx) {
+  return withOwnedUiTurn(ctx,req,res,async owner=>{
+    const modeInfo=await owner.call('detectMode');
+    return ctx._json(req,res,{mode:modeInfo.mode,confidence:modeInfo.confidence,indicators:modeInfo.indicators});
   });
 }
 async function handleSwitchMode(req, res, ctx) {
@@ -283,79 +283,80 @@ async function handleSwitchMode(req, res, ctx) {
     ...(result.error ? { error: result.error } : {})
   });
 }
-async function handleSwitchModel(req, res, ctx) {
-  const body = await parseBody(req);
-  if (!body.model) {
-    return rejectBadRequest(req, res, ctx, 'model is required');
-  }
-
-  await ctx._ensureConnection();
-  const switchResult = await ctx.driver.switchModel(body.model);
-  const normalizedSwitch = ctx._normalizeModelSwitchResult(switchResult);
-
-  if (!normalizedSwitch.success) {
-    return ctx._json(req, res, {
-      success: false,
-      model: normalizedSwitch.model || null,
-      requestedModel: body.model,
-      switchResult: normalizedSwitch.switchResult || switchResult,
-      error: normalizedSwitch.error || 'Model switch failed'
-    }, 502);
-  }
-
-  if (body.waitForQueue === false) {
-    const status = await ctx.driver.checkQueueStatus();
-    return ctx._json(req, res, {
-      success: true,
-      model: normalizedSwitch.model || body.model,
-      requestedModel: body.model,
-      switchResult: normalizedSwitch.switchResult || switchResult,
-      previousModel: normalizedSwitch.previousModel || null,
-      alreadySelected: normalizedSwitch.alreadySelected || false,
-      queued: status.queued === true,
-      running: status.running === true,
-      canSubmit: status.canSubmit === true,
-      queueDetails: ctx._queueDetailsFromStatus(status, normalizedSwitch.model || body.model)
+async function handleSwitchModel(req,res,ctx) {
+  const body=await parseBody(req);
+  if(typeof body.model!=='string' || !body.model.trim())return rejectBadRequest(req,res,ctx,'model is required');
+  const controller=new AbortController();
+  const abandon=()=>controller.abort(uiError('REQUEST_ABANDONED','Model queue observation was abandoned.',408));
+  req?.once?.('aborted',abandon);res?.once?.('close',abandon);
+  let scope;
+  try {
+    // The selection and its first native observation share one exclusive
+    // turn. Waiting for a queue must not hold the desktop for ten minutes.
+    const initial=await withOwnedUiTurn(ctx,req,res,async owner=>{
+      const switchResult=await owner.call('switchModel',body.model);
+      const normalized=ctx._normalizeModelSwitchResult(switchResult);
+      if(normalized?.success!==true)return {failure:{success:false,model:normalized?.model || null,requestedModel:body.model,
+        switchResult:normalized?.switchResult || switchResult,error:normalized?.error || 'Model switch failed'}};
+      const model=normalized.model || body.model;
+      const base={model,requestedModel:body.model,switchResult:normalized.switchResult || switchResult,
+        previousModel:normalized.previousModel || null,alreadySelected:normalized.alreadySelected || false};
+      const timeout=owner.view.config?.queueWaitTimeoutMs || 600000;
+      const interval=owner.view.config?.queuePollIntervalMs || 15000;
+      const status=await observeOwnedModel(owner,model);
+      return {owner,base,timeout,interval,status};
     });
-  }
-
-  // Wait for model to become available (up to 10 minutes)
-  const queueWaitTimeoutMs = ctx.driver.config.queueWaitTimeoutMs || 600000;
-  const queuePollIntervalMs = ctx.driver.config.queuePollIntervalMs || 15000;
-  const maxRetries = Math.ceil(queueWaitTimeoutMs / queuePollIntervalMs);
-
-  let waitedMs = 0;
-  for (let attempt = 0; attempt < maxRetries; attempt++) {
-    const status = await ctx.driver.checkQueueStatus();
-    if (!status.queued) {
-      // Model is ready
-      return ctx._json(req, res, {
-        success: true,
-        model: normalizedSwitch.model || body.model,
-        requestedModel: body.model,
-        switchResult: normalizedSwitch.switchResult || switchResult,
-        previousModel: normalizedSwitch.previousModel || null,
-        alreadySelected: normalizedSwitch.alreadySelected || false,
-        queueWaitMs: waitedMs,
-        queueWaitAttempts: attempt
-      });
+    if(initial.failure)return ctx._json(req,res,initial.failure,502);
+    const {owner:original,base,timeout,interval}=initial;
+    let status=initial.status;
+    if(body.waitForQueue===false) {
+      const snapshot=pendingQueueObservation(status);
+      return ctx._json(req,res,{success:true,...base,queued:snapshot.queued===true,running:snapshot.running===true,
+        canSubmit:snapshot.canSubmit===true,...(!confirmedQueueStatus(status)?{queueStatusConfirmed:false}:{}),
+        queueDetails:ctx._queueDetailsFromStatus(snapshot,base.model)});
     }
-
-    // Still queued — wait and retry
-    await waitForGatewayDelay(ctx, queuePollIntervalMs);
-    waitedMs += queuePollIntervalMs;
+    const waitStartedAt=performance.now();
+    scope=operationDeadline(timeout,{signal:controller.signal,label:'Model queue wait'});
+    const maxRetries=Math.ceil(timeout/interval);
+    let waitedMs=0;
+    const timeoutResponse=()=>ctx._json(req,res,{success:false,...base,error:'Model queue wait timeout',
+      queueWaitMs:Math.max(waitedMs,Math.ceil(performance.now()-waitStartedAt)),queueWaitAttempts:maxRetries},504);
+    try {
+      for(let attempt=0;attempt<maxRetries;attempt++) {
+        scope.check();ensureRequestActive(req,res);original.check();
+        if(queueIsIdle(status))return ctx._json(req,res,{success:true,...base,queueWaitMs:waitedMs,queueWaitAttempts:attempt});
+        await raceAbort(waitForGatewayDelay(ctx,interval,{signal:scope.signal}),scope.signal);
+        waitedMs+=interval;
+        if(attempt+1===maxRetries)break;
+        // Reacquire only for an observation of the ORIGINAL connection and
+        // model; never switch the selection back behind another UI owner.
+        status=await ctx._withUiActionLock(async()=>{
+          scope.check();ensureRequestActive(req,res);original.check();
+          const owner=captureUiOwner(ctx);
+          try{return await observeOwnedModel(owner,base.model);}
+          finally{owner.dispose();}
+        },{signal:scope.signal});
+      }
+      return timeoutResponse();
+    } catch(error) {
+      if(error?.code==='TRAE_OPERATION_TIMEOUT')return timeoutResponse();
+      throw error;
+    }
+  }catch(error){
+    if(error?.code==='UI_CONTEXT_CHANGED' || error?.code==='MODEL_CONTEXT_CHANGED')return ctx._json(req,res,{success:false,error:error.message,code:error.code},409);
+    throw error;
+  }finally{
+    scope?.dispose();req?.removeListener?.('aborted',abandon);res?.removeListener?.('close',abandon);
   }
+}
 
-  // Timed out waiting for model to become available
-  return ctx._json(req, res, {
-    success: false,
-    model: normalizedSwitch.model || body.model,
-    requestedModel: body.model,
-    switchResult: normalizedSwitch.switchResult || switchResult,
-    error: 'Model queue wait timeout',
-    queueWaitMs: waitedMs,
-    queueWaitAttempts: maxRetries
-  }, 504);
+async function observeOwnedModel(owner,model) {
+  const status=await owner.call('checkQueueStatus');
+  const observed=await observedModel(owner.view,status,owner.check);
+  if(!observed.confirmed || (observed.model && !sameModel(model,observed.model))) {
+    throw uiError('MODEL_CONTEXT_CHANGED','The selected native model changed or could not be confirmed. Inspect the current model before waiting again.');
+  }
+  return status;
 }
 
 module.exports = {

@@ -258,7 +258,8 @@ test('TaskQueueService: getDetailsFromStatus mirrors state mapping', () => {
   const svc = new TaskQueueService({ persistencePath: PERSIST_PATH });
   assert.strictEqual(svc.getDetailsFromStatus({ running: true }).state, 'running');
   assert.strictEqual(svc.getDetailsFromStatus({ queued: true }).state, 'queued');
-  assert.strictEqual(svc.getDetailsFromStatus({}).state, 'ready');
+  assert.strictEqual(svc.getDetailsFromStatus({}).state,'unknown');
+  assert.strictEqual(svc.getDetailsFromStatus({queued:false}).state,'ready');
 });
 
 test('TaskQueueService: normalizeModelSwitchResult extracts sentinel blocks', () => {

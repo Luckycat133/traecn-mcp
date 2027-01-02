@@ -270,9 +270,17 @@ class Gateway {
     return TraeCNAutomationError.cdpDisconnected('Gateway is shutting down');
   }
 
-  _waitForDelay(delay) {
+  _waitForDelay(delay, {signal}={}) {
     if (this._shutdownInProgress) return Promise.reject(this._shutdownError());
-    return new Promise((resolve, reject) => this._setTimeout(resolve, delay, reject));
+    if (signal?.aborted) return Promise.reject(signal.reason);
+    return new Promise((resolve,reject)=>{
+      let timer=null;
+      const finish=(callback,value)=>{signal?.removeEventListener('abort',abort);callback(value);};
+      const abort=()=>{if(timer)this._clearTimeout(timer);finish(reject,signal.reason);};
+      signal?.addEventListener('abort',abort,{once:true});
+      timer=this._setTimeout(()=>finish(resolve),delay,error=>finish(reject,error));
+      if(signal?.aborted)abort();
+    });
   }
 
   _clearAllTimers() {
@@ -642,11 +650,11 @@ Object.assign(Gateway.prototype, {
   _runCheckIn(options) { return cdpConnectionManager.runCheckIn(this, options); },
   _startAutoCheckIn() { return cdpConnectionManager.startAutoCheckIn(this); },
   _assertProjectWorkspace(projectPath, options) { return cdpConnectionManager.assertProjectWorkspace(this, projectPath, options); },
-  _ensureRequestedWorkspace(projectPath) { return cdpConnectionManager.ensureRequestedWorkspace(this, projectPath); },
+  _ensureRequestedWorkspace(projectPath, options) { return cdpConnectionManager.ensureRequestedWorkspace(this, projectPath, options); },
   ...cdpConnectionManager.CONNECTION_PROTOTYPE_METHODS,
   _selectTraeMode(mode) { return cdpConnectionManager.selectTraeMode(this, mode); },
-  _switchTraeMode(mode, taskId) { return cdpConnectionManager.switchTraeMode(this, mode, taskId); },
-  _prepareQueuedTask(task) { return cdpConnectionManager.prepareQueuedTask(this, task); },
+  _switchTraeMode(mode, taskId, options) { return cdpConnectionManager.switchTraeMode(this, mode, taskId, options); },
+  _prepareQueuedTask(task, options) { return cdpConnectionManager.prepareQueuedTask(this, task, options); },
   _statusSnapshot() { return cdpConnectionManager.buildStatusSnapshot(this); },
   // Queue state machine & result classification
   _isTerminalTaskStatus: isTerminalGatewayTaskStatus,

@@ -215,8 +215,10 @@ function buildWorkspaceAndReadinessPaths() {
           { requiredFields: ['projectPath'], requiredBody: true }
         ),
         responses: descResponses({
-          '200': 'Project opened and exact workspace path verified',
+          '200': 'Exact workspace verified on the gateway attachment, or a separate process/window launch receipt (started does not prove workspace selection)',
+          '409': 'Desktop transition or original workspace context changed',
           '404': 'TraeCN binary or bundled CLI was not found',
+          '503': 'Native workspace observation is unavailable or the gateway is shutting down',
         }),
       }),
     },

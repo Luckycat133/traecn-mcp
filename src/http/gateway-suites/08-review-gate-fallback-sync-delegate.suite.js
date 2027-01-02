@@ -35,7 +35,7 @@ asyncTest('Gateway acknowledged sync delegate_async recovers its review gate int
   gateway.mockBridge = true;
   gateway.driver = {
     config: { queuePerTaskTimeoutMs: 1234 },
-    checkQueueStatus: async () => ({ queued: false, running: false, canSubmit: false }),
+    checkQueueStatus: async () => ({ queued: false, running: false, canSubmit: true }),
     delegate: async (_task,options) => {
       await options.onSubmitted();
       throw new Error('Owned response stopped at review gate');
@@ -281,16 +281,20 @@ asyncTest('Gateway probes fallback models and selects first ready candidate', as
 asyncTest('Gateway delegate-async queues with fallback model probe evidence when all candidates are queued', async () => {
   const gateway = new Gateway();
   gateway.mockBridge = true;
+  let currentModel = 'DeepSeek-V4-Pro';
   gateway.driver = {
     config: { queuePerTaskTimeoutMs: 1000 },
     checkQueueStatus: async () => ({
       queued: true,
       running: false,
       canSubmit: false,
-      currentModel: 'DeepSeek-V4-Pro',
+      currentModel,
       queueMessage: 'Queue notice is visible'
     }),
-    switchModel: async (model) => ({ success: true, model, switchResult: 'clicked: ' + model })
+    switchModel: async (model) => {
+      currentModel=model;
+      return { success: true, model, switchResult: 'clicked: ' + model };
+    }
   };
   gateway._ensureConnection = async () => {};
   gateway._ensureBackgroundPolling = () => {};

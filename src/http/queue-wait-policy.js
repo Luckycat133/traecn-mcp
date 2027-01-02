@@ -8,6 +8,7 @@
 
 const { findTask } = require('./task-lookup');
 const { getEnvWithFallback, parsePositiveInt } = require('../shared/utils');
+const {confirmedQueueStatus}=require('./native-admission');
 
 const DEFAULT_QUEUE_FLICKER_GRACE_MS = 45000;
 const DEFAULT_QUEUE_PER_TASK_TIMEOUT_MS = 600000;
@@ -101,7 +102,7 @@ function maybeExtendQueuedTaskDeadline(
 ) {
   if (!task || !task.deadline || !task.maxDeadline) return false;
   if (now <= task.deadline) return false;
-  const queueStillActive = queueStatus.queued === true || queueStatus.running === true;
+  const queueStillActive = confirmedQueueStatus(queueStatus) && (queueStatus.queued===true || queueStatus.running===true);
   if (!queueStillActive) return false;
   if (now >= task.maxDeadline) return false;
 
@@ -162,6 +163,13 @@ function updateQueuedTaskSnapshot(
   queueStatus = {},
   { graceMs = DEFAULT_QUEUE_FLICKER_GRACE_MS, now = Date.now() } = {}
 ) {
+  if(!confirmedQueueStatus(queueStatus)) {
+    // Unknown is not a fresh queue timestamp or model observation and may
+    // not extend a durable task's admission deadline.
+    task.queueState='unknown';task.queueCanSubmit=false;
+    task.queueMessage=queueStatus?.queueMessage || 'Native queue status is unconfirmed';
+    return;
+  }
   const queueActive = queueStatus.running === true || queueStatus.queued === true;
   if (queueActive) {
     task.lastQueueSeenAt = now;
@@ -220,12 +228,13 @@ function applyRecentQueueSnapshot(
 
 function queueDetailsFromStatus(queueStatus = {}, fallbackModel = null) {
   return {
-    state: queueStatus.running ? 'running' : queueStatus.queued ? 'queued' : 'ready',
+    state: !confirmedQueueStatus(queueStatus)
+      ? 'unknown' : queueStatus.running ? 'running' : queueStatus.queued ? 'queued' : 'ready',
     currentModel: queueStatus.currentModel || fallbackModel || null,
     queuePosition: queueStatus.queuePosition || queueStatus.position || null,
     queueEstimatedWait: queueStatus.queueEstimatedWait || null,
     queueMessage: queueStatus.queueMessage || queueStatus.message || null,
-    canSubmit: queueStatus.canSubmit === true,
+    canSubmit: confirmedQueueStatus(queueStatus) && queueStatus.canSubmit===true,
   };
 }
 
