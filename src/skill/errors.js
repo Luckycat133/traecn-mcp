@@ -50,7 +50,7 @@ class TraeCNSkillError extends Error {
     return new TraeCNSkillError(
       `Unknown model: ${model}. Available: ${availableModels.join(', ')}`,
       'UNKNOWN_MODEL',
-      { model, availableModels }
+      { model, availableModels: [...availableModels] }
     );
   }
 

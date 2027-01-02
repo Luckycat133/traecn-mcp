@@ -462,3 +462,24 @@ surface evidence and the dispatch recommendation. Legacy successful Skill
 receipts without optional summaries remain readable, but missing evidence is
 not upgraded to confirmed observations. These read-only projections neither
 change actual admission/confirmation policy nor perform native actions.
+
+### Public discovery catalog snapshots
+
+Static command, prompt, OpenAPI and MCP descriptors are module-owned catalog
+data. Their nested definition objects and arrays are read-only, while callers
+of list, discovery, prompt-profile and document APIs receive owned copies.
+Editing one response in process cannot change another consumer's catalog or the
+underlying tool definitions. A generated OpenAPI document still preserves the
+existing aliases within that document, and the MCP wire schemas, names, order,
+annotations and protocol cache metadata are unchanged.
+
+The compact capability catalog keeps the existing HTTP `accepts` field as
+JSON request-body property names and the existing `required` list. When the
+published OpenAPI operation has a request body, `bodyRequired` distinguishes
+whether the body itself is mandatory. Operations with inline parameters add a
+`parameters` list of exact `name`, location (`in`) and `required` values,
+including optional query and header parameters that are not body fields.
+Operation-level entries override the corresponding inherited path-level
+description; path metadata is not reported as another HTTP operation.
+These are read-only discovery descriptions, not new routes, permissions or
+confirmation rules; the full OpenAPI document remains the schema reference.

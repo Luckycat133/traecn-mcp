@@ -27,7 +27,9 @@ const { buildDriverPaths } = require('./openapi/driver-paths');
 
 function generateOpenAPISpec() {
   const settingsAndDialog = buildSettingsAndDialogPaths();
-  return {
+  // Keep aliases within one document, but never lend shared descriptor data
+  // (including reusable nested schemas) to later callers.
+  return structuredClone({
     openapi: '3.0.3',
     info: {
       title: 'TraeCN MCP Gateway API',
@@ -57,7 +59,7 @@ function generateOpenAPISpec() {
         },
       },
     },
-  };
+  });
 }
 
 module.exports = { generateOpenAPISpec };

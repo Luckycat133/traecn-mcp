@@ -305,7 +305,7 @@ function createMcpHandlers(context = envContext(), authContext = {}) {
         assertAuthorized('traecn_cancel_task', { taskId: params.taskId });
         return finish(await taskAdapter.cancel(params.taskId, ...taskOptions));
       }
-      if (method === 'tools/list') return finish({ tools: MCP_TOOLS }, { cacheable: true });
+      if (method === 'tools/list') return finish({ tools: MCP_TOOLS.map(tool => structuredClone(tool)) }, { cacheable: true });
       if (method === 'tools/call') {
         try {
           const taskAugmented = modern

@@ -1,5 +1,7 @@
 'use strict';
 
+const { freezeCatalog } = require('../shared/catalog-snapshot');
+
 /**
  * Reusable structured-output families for the contract-v5 MCP tools.
  *
@@ -11,7 +13,7 @@
  * validate against the same per-tool declaration.
  */
 
-const COMMON_RESULT_FIELDS = Object.freeze({
+const COMMON_RESULT_FIELDS = freezeCatalog({
   success: { type: 'boolean', description: 'Whether the operation succeeded.' },
   status: { type: 'string', description: 'Stable operation or task status.' },
   message: { type: 'string', description: 'Human-readable outcome summary.' },
@@ -187,7 +189,7 @@ const CANCEL_TASK_PROPERTIES = {
 };
 
 // ErrorResult — shared shape of tool execution errors (isError responses).
-const ERROR_RESULT_SCHEMA = Object.freeze({
+const ERROR_RESULT_SCHEMA = freezeCatalog({
   type: 'object',
   description: 'Tool execution error with actionable recovery fields.',
   properties: Object.freeze({
@@ -201,7 +203,7 @@ const ERROR_RESULT_SCHEMA = Object.freeze({
   additionalProperties: true
 });
 
-const TOOL_OUTPUT_SCHEMAS = Object.freeze({
+const TOOL_OUTPUT_SCHEMAS = freezeCatalog({
   traecn_send_message: toolOutputSchema(
     'Accepted task identity, original terminal replay, or gateway rejection with reason.',
     TASK_ACCEPTED_PROPERTIES

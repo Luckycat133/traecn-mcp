@@ -1,5 +1,7 @@
 'use strict';
 
+const { freezeCatalog } = require('../shared/catalog-snapshot');
+
 const PROMPT_LAYER_ORDER = Object.freeze([
   'identity',
   'safety',
@@ -18,7 +20,7 @@ const CORE_CAPABILITIES = Object.freeze({
   reliability: 'Prefer deterministic command routes, validate inputs before action, and report recoverable errors clearly.'
 });
 
-const COMMAND_PROFILES = Object.freeze({
+const COMMAND_PROFILES = freezeCatalog({
   status: {
     title: 'Gateway and TraeCN status check',
     capabilities: ['context', 'reliability'],
@@ -136,7 +138,7 @@ const COMMAND_PROFILES = Object.freeze({
   }
 });
 
-const MCP_PROMPTS = Object.freeze([
+const MCP_PROMPTS = freezeCatalog([
   {
     name: 'traecn_layered_command',
     title: 'TraeCN Layered Command',
@@ -158,7 +160,7 @@ const MCP_PROMPTS = Object.freeze([
   }
 ]);
 
-const MCP_RESOURCES = Object.freeze([
+const MCP_RESOURCES = freezeCatalog([
   {
     uri: 'traecn://docs/layered-architecture',
     name: 'layered-architecture',
@@ -176,7 +178,8 @@ const MCP_RESOURCES = Object.freeze([
 ]);
 
 function getCommandProfile(command) {
-  return COMMAND_PROFILES[command] || {
+  if (Object.hasOwn(COMMAND_PROFILES, command)) return structuredClone(COMMAND_PROFILES[command]);
+  return {
     title: `Custom TraeCN command: ${command}`,
     capabilities: ['nlu', 'execution', 'context', 'reliability'],
     workflow: ['Validate command inputs', 'Execute command through the registered route', 'Report result and next step']
@@ -300,10 +303,7 @@ function composeTraeCNPrompt(command, params = {}, options = {}) {
 }
 
 function listMcpPrompts() {
-  return MCP_PROMPTS.map(prompt => ({
-    ...prompt,
-    arguments: prompt.arguments.map(argument => ({ ...argument }))
-  }));
+  return structuredClone(MCP_PROMPTS);
 }
 
 function getMcpPrompt(name, args = {}) {
@@ -345,7 +345,7 @@ function getMcpPrompt(name, args = {}) {
 }
 
 function listMcpResources() {
-  return MCP_RESOURCES.map(resource => ({ ...resource }));
+  return structuredClone(MCP_RESOURCES);
 }
 
 function readMcpResource(uri) {

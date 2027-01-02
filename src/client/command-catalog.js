@@ -1,5 +1,7 @@
 'use strict';
 
+const { freezeCatalog } = require('../shared/catalog-snapshot');
+
 const COMMANDS = Object.freeze({
   CAPABILITIES: 'capabilities',
   PREFLIGHT: 'preflight',
@@ -91,7 +93,7 @@ const DELEGATE_OPTIONAL_PARAMS = Object.freeze([
   'modelProbeIntervalMs'
 ]);
 
-const COMMAND_DEFINITIONS = Object.freeze([
+const COMMAND_DEFINITIONS = freezeCatalog([
   {
     command: COMMANDS.CAPABILITIES,
     summary: '返回面向 agent 的紧凑能力目录，用于低 token 发现 HTTP、MCP、命令和 TraeCN 控制范围',
@@ -401,7 +403,7 @@ const COMMAND_DEFINITIONS = Object.freeze([
 ]);
 
 function listCommands() {
-  return COMMAND_DEFINITIONS.map(definition => ({ ...definition, optional: [...definition.optional] }));
+  return COMMAND_DEFINITIONS.map(definition => structuredClone(definition));
 }
 
 module.exports = {

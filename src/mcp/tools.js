@@ -1,5 +1,7 @@
 'use strict';
 
+const { freezeCatalog } = require('../shared/catalog-snapshot');
+
 const { isGenericQueueProbeTask } = require('../shared/utils');
 
 function schema(properties = {}, required = []) {
@@ -30,7 +32,7 @@ const TASK_ID = {
 // notifications and routine non-command interactions remain gateway-owned mechanics.
 // Descriptions answer four questions: what intent, when to call, side effects or
 // boundaries, and which stable identity comes back.
-const RAW_MCP_TOOLS = Object.freeze([
+const RAW_MCP_TOOLS = freezeCatalog([
   {
     name: 'traecn_send_message',
     description: 'Submit one user instruction to TraeCN as durable background work and return its stable taskId immediately; the gateway owns queueing, retries, recovery, and result persistence. Use this for every delegated coding request, optionally targeting an existing conversation via conversationId. Do not send follow-up messages to probe progress — track the returned task instead.',

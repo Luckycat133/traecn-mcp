@@ -1,13 +1,15 @@
 'use strict';
 
+const { freezeCatalog } = require('../../shared/catalog-snapshot');
+
 /**
  * Shared OpenAPI 3.0 schema, parameter, requestBody, response, and operation
  * builders that eliminate repetitive wrapper boilerplate across path modules.
  */
 
-const BEARER_AUTH = Object.freeze([{ bearerAuth: [] }]);
+const BEARER_AUTH = freezeCatalog([{ bearerAuth: [] }]);
 
-const completionChecksSchema = {
+const completionChecksSchema = freezeCatalog({
   type: 'object',
   properties: {
     requiredFiles: { type: 'array', items: { type: 'string' } },
@@ -28,7 +30,7 @@ const completionChecksSchema = {
       },
     },
   },
-};
+});
 
 function objectSchema(properties, required) {
   const schema = { type: 'object' };

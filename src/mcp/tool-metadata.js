@@ -1,10 +1,12 @@
 'use strict';
 
+const { freezeCatalog } = require('../shared/catalog-snapshot');
+
 const { RAW_MCP_TOOLS } = require('./tools');
 const { assertMcpContract } = require('./contract');
 const { getMcpToolOutputSchema } = require('./output-schemas');
 
-const TOOL_METADATA = Object.freeze({
+const TOOL_METADATA = freezeCatalog({
   traecn_send_message: { layer: 'task', risk: 'delegate' },
   traecn_get_task: { layer: 'task', risk: 'read' },
   traecn_cancel_task: { layer: 'task', risk: 'delegate', destructive: true },
@@ -35,13 +37,13 @@ const TOOL_METADATA = Object.freeze({
 // - every tool except send_message is confined to the local TraeCN instance
 //   and its gateway, so openWorldHint stays false there; delegated work may
 //   reach beyond that closed state.
-const TOOL_ANNOTATIONS = Object.freeze({
+const TOOL_ANNOTATIONS = freezeCatalog({
   read: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   write: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   delegate: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
 });
 
-const TOOL_ANNOTATION_OVERRIDES = Object.freeze({
+const TOOL_ANNOTATION_OVERRIDES = freezeCatalog({
   traecn_send_message: { openWorldHint: true },
   traecn_select_model: { idempotentHint: true },
   traecn_select_mode: { idempotentHint: true },
@@ -99,8 +101,8 @@ function decorateTool(tool) {
     ...(TOOL_ANNOTATION_OVERRIDES[tool.name] || {}),
     destructiveHint: DESTRUCTIVE_MCP_TOOLS.has(tool.name)
   };
-  return Object.freeze({
-    ...tool,
+  return freezeCatalog({
+    ...structuredClone(tool),
     title: TOOL_TITLES[tool.name],
     outputSchema: getMcpToolOutputSchema(tool.name),
     annotations,
@@ -108,7 +110,7 @@ function decorateTool(tool) {
   });
 }
 
-const MCP_TOOLS = Object.freeze(assertMcpContract(RAW_MCP_TOOLS.map(decorateTool)));
+const MCP_TOOLS = freezeCatalog(assertMcpContract(RAW_MCP_TOOLS.map(decorateTool)));
 
 module.exports = {
   MCP_TOOLS,

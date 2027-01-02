@@ -1,5 +1,7 @@
 'use strict';
 
+const { freezeCatalog } = require('./shared/catalog-snapshot');
+
 const { MCP_CONTRACT_VERSION } = require('./mcp/contract');
 const { SERVER_INFO } = require('./mcp/protocol');
 const { listTraeAdapters } = require('./trae-adapters');
@@ -16,7 +18,7 @@ function loadTraecnSkill() {
   return require('./skill/traecn-skill');
 }
 
-const API_FAMILIES = Object.freeze({
+const API_FAMILIES = freezeCatalog({
   discovery: ['/api/capabilities', '/api/preflight', '/api/status', '/api/workspace', '/openapi.json'],
   delegation: ['/api/delegate', '/api/delegate-async', '/api/task/adopt-current', '/api/task/{taskId}', '/api/task/{taskId}/review', '/api/task/{taskId}/cancel', '/api/task/{taskId}/interaction'],
   taskEvents: ['/api/task-events', '/api/task-events/ack'],
@@ -55,12 +57,32 @@ const OPERATION_HINTS = Object.freeze({
   approve_dialog: 'Handle permission, restricted-mode, or confirmation prompts explicitly.'
 });
 
-function compactOperation(path, method, operation) {
-  const required = [];
-  const properties = operation.requestBody?.content?.['application/json']?.schema?.properties || {};
-  const bodyRequired = operation.requestBody?.content?.['application/json']?.schema?.required || [];
-  for (const item of bodyRequired) required.push(item);
-  for (const parameter of operation.parameters || []) {
+const HTTP_METHODS = new Set(['get', 'put', 'post', 'delete', 'options', 'head', 'patch', 'trace']);
+const PARAMETER_LOCATIONS = new Set(['path', 'query', 'header', 'cookie']);
+
+function compactParameters(pathItem, operation) {
+  const byLocation = new Map();
+  // An operation overrides its path item's entry with the same name/location.
+  for (const entries of [pathItem.parameters, operation.parameters]) {
+    if (!Array.isArray(entries)) continue;
+    for (const parameter of entries) {
+      if (!parameter || typeof parameter.name !== 'string' || !PARAMETER_LOCATIONS.has(parameter.in)) continue;
+      byLocation.set(JSON.stringify([parameter.in, parameter.name]), {
+        name: parameter.name,
+        in: parameter.in,
+        required: parameter.required === true
+      });
+    }
+  }
+  return [...byLocation.values()];
+}
+
+function compactOperation(path, method, operation, pathItem) {
+  const body = operation.requestBody;
+  const schema = body?.content?.['application/json']?.schema;
+  const parameters = compactParameters(pathItem, operation);
+  const required = [...(schema?.required || [])];
+  for (const parameter of parameters) {
     if (parameter.required) required.push(parameter.name);
   }
 
@@ -70,7 +92,11 @@ function compactOperation(path, method, operation) {
     operationId: operation.operationId,
     auth: Array.isArray(operation.security) && operation.security.length > 0,
     required,
-    accepts: Object.keys(properties)
+    // Preserve legacy accepts as JSON object body keys. The location-aware
+    // projection is additive and includes required and optional parameters.
+    accepts: Object.keys(schema?.properties || {}),
+    ...(body ? { bodyRequired: body.required === true } : {}),
+    ...(parameters.length ? { parameters } : {})
   };
 }
 
@@ -78,9 +104,10 @@ function buildHttpOperations(deps = {}) {
   const generateOpenAPISpec = (deps && deps.generateOpenAPISpec) || loadOpenApiSpec();
   const spec = generateOpenAPISpec();
   const operations = [];
-  for (const [path, methods] of Object.entries(spec.paths)) {
-    for (const [method, operation] of Object.entries(methods)) {
-      operations.push(compactOperation(path, method, operation));
+  for (const [path, pathItem] of Object.entries(spec.paths)) {
+    for (const [method, operation] of Object.entries(pathItem)) {
+      if (!HTTP_METHODS.has(method) || !operation || typeof operation !== 'object') continue;
+      operations.push(compactOperation(path, method, operation, pathItem));
     }
   }
   return operations.sort((a, b) => `${a.path}:${a.method}`.localeCompare(`${b.path}:${b.method}`));
@@ -119,7 +146,7 @@ function buildCapabilities(options = {}, deps = {}) {
   const mcpToolMetadata = options.mcpToolMetadata || mcpMetadata.TOOL_METADATA;
   const operations = options.includeHttpOperations === false ? undefined : buildHttpOperations({ generateOpenAPISpec });
 
-  return {
+  return structuredClone({
     name: SERVER_INFO.name,
     version: SERVER_INFO.version,
     contractVersion: MCP_CONTRACT_VERSION,
@@ -166,7 +193,7 @@ function buildCapabilities(options = {}, deps = {}) {
       settingsSections: { ...SETTINGS_SECTIONS },
       adapters: listTraeAdapters()
     }
-  };
+  });
 }
 
 module.exports = {
