@@ -98,10 +98,10 @@ function buildDriverPaths() {
         max: {
           type: 'number',
           description:
-            'Maximum number of problems or markers to return for readAll/readModelMarkers.',
+            'Non-negative integer cap (default 500) on returned Problems rows or Monaco markers; observedTotal and truncated describe the source observation.',
         },
-        line: { type: 'number', description: 'Line coordinate for hover.' },
-        column: { type: 'number', description: 'Column coordinate for hover.' },
+        line: { type: 'number', description: 'One-based integer line coordinate for hover; provide both line and column or neither.' },
+        column: { type: 'number', description: 'One-based integer column coordinate for hover; provide both line and column or neither.' },
       }
     ),
     '/api/snapshot': driverActionPath('invokeSnapshot', 'Invoke a snapshot driver action', {

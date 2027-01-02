@@ -3,19 +3,10 @@
 const { TraeCNAutomationError } = require('./errors');
 const { evaluateJSON } = require('./browser-dom');
 
-const MARKER_SEVERITY_NAMES = Object.freeze({
-  1: 'hint',
-  2: 'info',
-  4: 'warning',
-  8: 'error'
-});
-
-function markerSeverityName(severity) {
-  if (typeof severity === 'string' && ['hint', 'info', 'warning', 'error'].includes(severity)) {
-    return severity;
-  }
-  return MARKER_SEVERITY_NAMES[severity] || 'unknown';
-}
+const {
+  nonnegativeInteger, coordinate, failure, normalizeListObservation, normalizeCountObservation, normalizeHoverObservation,
+  markerObservationExpression, panelObservationExpression
+} = require('./diagnostics-observation');
 
 /**
  * DiagnosticsDriver — read problems, errors, warnings from the workspace.
@@ -49,100 +40,49 @@ class DiagnosticsDriver {
   nextInFiles() { return this._viaPalette('workbench.action.problems.focus'); }
   showErrors() { return this._viaPalette('workbench.action.showErrors'); }
 
-  /**
-   * Read all workspace problems from the rendered Problems panel.
-   */
-  async readAll(max = 500) {
+  /** Read the currently rendered Problems rows (not a workspace-wide count). */
+  readAll(max = 500) {
+    return this._readList(panelObservationExpression, max, 'visible-panel');
+  }
+
+  /** Read bounded Monaco model markers from the existing editor snapshot. */
+  readModelMarkers(max = 500) {
+    return this._readList(markerObservationExpression, max, 'model-markers');
+  }
+
+  async _readList(expression, max, scope) {
+    const limit = nonnegativeInteger(max);
+    if (limit === null) return failure('max must be a non-negative integer');
     try {
-      return await evaluateJSON(
-        this.client,
-        `(max) => {
-          const panel = document.querySelector('.markers-panel, [class*="problems-panel"], [class*="markers"]');
-          if (!panel) return { ok: false, error: 'problems panel not open' };
-          const rows = Array.from(panel.querySelectorAll('.monaco-list-row, [class*="marker"]'));
-          const out = [];
-          for (let i = 0; i < Math.min(rows.length, max); i++) {
-            const row = rows[i];
-            const severity = /severity-error/.test(row.className) ? 'error'
-                           : /severity-warning/.test(row.className) ? 'warning'
-                           : /severity-info/.test(row.className) ? 'info' : 'unknown';
-            const file = row.querySelector('.file')?.innerText || '';
-            const line = row.querySelector('.line')?.innerText || '';
-            const source = row.querySelector('.source')?.innerText || '';
-            const message = (row.querySelector('.description')?.innerText || row.innerText || '').trim().slice(0, 300);
-            out.push({ severity, file, line, source, message });
-          }
-          return { ok: true, items: out, count: out.length };
-        }`,
-        [max]
-      );
+      return normalizeListObservation(await evaluateJSON(this.client, expression, [limit]), scope);
     } catch (err) {
-      return { ok: false, error: err.message };
+      return failure(err.message);
     }
   }
 
-  /**
-   * Read all Monaco model markers across all open files.
-   * This is the in-editor version (faster, doesn't require the panel open).
-   */
-  async readModelMarkers(max = 500) {
-    try {
-      const result = await evaluateJSON(
-        this.client,
-        `(max) => {
-          if (!window.monaco?.editor) return { ok: false, error: 'monaco not present' };
-          const markers = window.monaco.editor.getModelMarkers({});
-          const out = markers.slice(0, max).map(m => ({
-            severity: m.severity,
-            message: (m.message || '').slice(0, 300),
-            source: m.source || '',
-            code: m.code ? String(m.code) : '',
-            file: m.resource?.fsPath || m.resource?.toString?.() || '',
-            startLine: m.startLineNumber,
-            startColumn: m.startColumn,
-            endLine: m.endLineNumber,
-            endColumn: m.endColumn
-          }));
-          return { ok: true, items: out, count: out.length };
-        }`,
-        [max]
-      );
-      if (!result || !Array.isArray(result.items)) return result;
-      return {
-        ...result,
-        items: result.items.map(item => ({
-          ...item,
-          severity: markerSeverityName(item.severity)
-        }))
-      };
-    } catch (err) {
-      return { ok: false, error: err.message };
-    }
-  }
-
-  /**
-   * Count problems by severity.
-   */
+  /** Aggregate the full observed Monaco array without returning its messages. */
   async count() {
-    const markers = await this.readModelMarkers(5000);
-    if (!markers.ok) return { ok: false, error: markers.error };
-    const counts = { error: 0, warning: 0, info: 0, hint: 0 };
-    for (const m of markers.items) {
-      counts[m.severity] = (counts[m.severity] || 0) + 1;
+    try {
+      return normalizeCountObservation(await evaluateJSON(this.client, markerObservationExpression, [null]));
+    } catch (err) {
+      return failure(err.message);
     }
-    return { ok: true, total: markers.count, ...counts };
   }
 
   /**
-   * Read hover info at the current cursor (or at a specific line/column
-   * if provided). Uses the editor's hover provider.
+   * Read the word and containing line at the current cursor or at an
+   * explicit one-based Monaco coordinate. Does not move the cursor.
    */
   async hover(line, column) {
-    const pos = (line !== undefined && column !== undefined)
-      ? { line: Number(line), column: Number(column) }
-      : undefined;
+    const explicit = line !== undefined || column !== undefined;
+    const lineNumber = coordinate(line);
+    const columnNumber = coordinate(column);
+    if (explicit && (lineNumber === null || columnNumber === null)) {
+      return failure('line and column must be positive integers');
+    }
+    const pos = explicit ? { lineNumber, column: columnNumber } : null;
     try {
-      return await evaluateJSON(
+      return normalizeHoverObservation(await evaluateJSON(
         this.client,
         `(pos) => {
           const editors = window.monaco?.editor?.getEditors?.() || [];
@@ -152,16 +92,22 @@ class DiagnosticsDriver {
           if (!position) return { ok: false, error: 'no position' };
           const model = ed.getModel();
           if (!model) return { ok: false, error: 'no model' };
+          if (!Number.isSafeInteger(position.lineNumber) || position.lineNumber < 1 ||
+              !Number.isSafeInteger(position.column) || position.column < 1 ||
+              (typeof model.getLineCount === 'function' && position.lineNumber > model.getLineCount()) ||
+              (typeof model.getLineMaxColumn === 'function' && position.column > model.getLineMaxColumn(position.lineNumber))) {
+            return { ok: false, error: 'position outside model' };
+          }
           const word = model.getWordAtPosition(position);
           return {
             ok: true,
-            position,
+            position: pos ? { ...position, line: position.lineNumber } : position,
             word: word ? { text: word.word, startColumn: word.startColumn, endColumn: word.endColumn } : null,
             lineContent: model.getLineContent(position.lineNumber) || ''
           };
         }`,
         [pos]
-      );
+      ));
     } catch (err) {
       return { ok: false, error: err.message };
     }

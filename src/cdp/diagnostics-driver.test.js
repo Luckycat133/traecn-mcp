@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('assert');
+const vm = require('node:vm');
 const { DiagnosticsDriver } = require('./diagnostics-driver');
 const { CommandPaletteDriver } = require('./command-palette-driver');
 
@@ -22,7 +23,15 @@ function mockClient() {
         ] });
         // readModelMarkers uses monaco.editor.getModelMarkers
         if (expr.indexOf('getModelMarkers') !== -1) {
-          return Promise.resolve({ result: { value: json } });
+          // Exercise the real aggregate expression rather than returning a
+          // precomputed list for both operations.
+          const markers = JSON.parse(json).items.map(item => ({
+            ...item, resource: { fsPath: item.file }
+          }));
+          const result = vm.runInNewContext(expr, { window: { monaco: { editor: {
+            getModelMarkers: () => markers
+          } } } }, { timeout: 1000 });
+          return Promise.resolve({ result: { value: JSON.stringify(result) } });
         }
         // readAll uses markers-panel / problems-panel
         if (expr.indexOf('markers-panel') !== -1 || expr.indexOf('problems-panel') !== -1 || expr.indexOf('markers') !== -1) {

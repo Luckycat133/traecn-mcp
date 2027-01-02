@@ -463,6 +463,35 @@ receipts without optional summaries remain readable, but missing evidence is
 not upgraded to confirmed observations. These read-only projections neither
 change actual admission/confirmation policy nor perform native actions.
 
+### Editor diagnostic snapshots
+
+The existing authenticated diagnostics driver keeps the same actions and
+renderer sources. `readModelMarkers` returns at most `max` projected
+Monaco markers (default 500); `readAll` returns at most `max` logical visible
+Problems-panel rows, not marker descendants, resource headers, hidden rows or
+editor decorations. Both retain the original `count` of returned items and
+add `observedTotal`, `truncated`, and `scope` (`model-markers` or
+`visible-panel`). A non-truncated visible-panel snapshot is still only a
+snapshot of rendered rows, not proof that the whole workspace is clean;
+collapsed/virtualized rows may not be represented. A zero cap returns no
+items, while retaining the observation count. Invalid caps or unavailable
+snapshots return `ok:false` rather than a successful empty diagnostic list.
+
+`count` aggregates all severities of the existing Monaco array inside the
+renderer (including `unknown` when present), not the previous 5000-item
+sample. It retains the existing `total`, `error`, `warning`, `info` and
+`hint` fields, without transferring marker messages or paths. Both list
+views keep their 300 UTF-16-unit message limits at complete grapheme
+boundaries; marker codes use the actual string or numeric value, including
+zero, and do not include a structured code's link target. Existing file
+and range fields remain intact.
+
+`hover` reads the current cursor's word and line by default. Explicit
+coordinates must both be positive one-based integers within the model;
+the response uses Monaco's `lineNumber` and retains the explicit `line`
+alias. None of these projections moves the cursor, opens additional files,
+or changes action routing or gateway permissions.
+
 ### Public discovery catalog snapshots
 
 Static command, prompt, OpenAPI and MCP descriptors are module-owned catalog
