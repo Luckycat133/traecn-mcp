@@ -18,6 +18,7 @@ const { resolveLegacySession, verifyLegacySession } = require('../legacy-session
 const { safeErrorMessage } = require('../error-mapping');
 const { isInactiveBackgroundTask, hasStableSubmissionBinding } = require('../task-lifecycle-guards');
 const { confirmedQueueStatus,pendingQueueObservation,queueAllowsDispatch }=require('../native-admission');
+const {pendingAdoptionConflict,submissionConflict}=require('../adoption-context');
 
 const ROUTES = [
   { method: 'POST', path: '/api/tasks/delegate', handler: '_handleDelegateAsync', idempotency: 'legacy-task', requiresAuth: true, requiresRateLimit: true, requiresBody: true },
@@ -291,6 +292,9 @@ async function executeLegacyTurn(req,res,ctx,body,scope,owner,publish,publishErr
   const modelProbeIntervalMs=ctx._modelProbeIntervalMs(body.modelProbeIntervalMs);
   const followupTasks=ctx._normalizeFollowupTasks(body.followupTasks);
   verifyLegacySession(ctx,scope);
+  const target=ctx._normalizeSoloChatTarget?.(body.soloChat || body.soloChatTarget || {index:body.soloChatIndex,titleIncludes:body.soloChatTitleIncludes,textIncludes:body.soloChatTextIncludes});
+  const adopted=pendingAdoptionConflict(ctx,{target,newConversation:body.newChat!==false && body.newConversation!==false});
+  if(adopted)return response(submissionConflict(adopted),409);
   await ctx._assertProjectWorkspace(scope.projectPath,{driver:owner.view,check:owner.check});
   owner.check();
   ensureRequestActive(req,res);

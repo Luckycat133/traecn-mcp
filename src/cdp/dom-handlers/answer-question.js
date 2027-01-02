@@ -29,7 +29,7 @@ async function answerQuestionDialog(driver, answer, options = {}) {
     return { success: false, actionDispatched, action: 'answer', error: 'answer is required' };
   }
 
-  const dialog = await driver.checkForApprovalDialog({ expectedSessionId: options.expectedSessionId });
+  const dialog = await driver.checkForApprovalDialog({ expectedSessionId: options.expectedSessionId, ...(options.expectedPrompt ? { expectedPrompt: options.expectedPrompt } : {}) });
   if (!dialog.needsApproval || dialog.transient || dialog.isCommandExec || dialog.dialogType !== 'review_scope_question') {
     return { success: false, actionDispatched, action: 'answer', answer: selectedAnswer, error: 'No question dialog found' };
   }
@@ -51,7 +51,7 @@ async function answerQuestionDialog(driver, answer, options = {}) {
         var isReviewScopeQuestionCard = ${isReviewScopeQuestionCard.toString()};
         var answer = ${safeJsValue(selectedAnswer)};
         var activeSessionMatches = ${activeSessionMatches.toString()};
-        if (!activeSessionMatches(${safeJsValue(options.expectedSessionId || null)})) {
+        if (!activeSessionMatches(${safeJsValue(options.expectedSessionId || null)}, ${JSON.stringify(options.expectedPrompt || null)})) {
           return { success: false, actionDispatched: false, error: 'Active conversation changed before answering' };
         }
 
@@ -190,10 +190,10 @@ async function answerQuestionDialog(driver, answer, options = {}) {
   const standalone = driver.traeAdapter?.environment?.target?.workspaceKind === 'agent';
   if (!standalone) await sleep(driver.config.postActionDelayMs);
   const deadline = Date.now() + Math.max(800, driver.config.postActionDelayMs || 0);
-  let dialogAfter = await driver.checkForApprovalDialog({ expectedSessionId: options.expectedSessionId });
+  let dialogAfter = await driver.checkForApprovalDialog({ expectedSessionId: options.expectedSessionId, ...(options.expectedPrompt ? { expectedPrompt: options.expectedPrompt } : {}) });
   while (standalone && (dialogAfter.needsApproval || dialogAfter.transient) && Date.now() < deadline) {
     await sleep(50);
-    dialogAfter = await driver.checkForApprovalDialog({ expectedSessionId: options.expectedSessionId });
+    dialogAfter = await driver.checkForApprovalDialog({ expectedSessionId: options.expectedSessionId, ...(options.expectedPrompt ? { expectedPrompt: options.expectedPrompt } : {}) });
   }
   const cleared = dialogAfter.needsApproval === false && !dialogAfter.transient;
   const nextOptions = (dialogAfter.options || []).map(item => typeof item === 'string' ? item : item.label);

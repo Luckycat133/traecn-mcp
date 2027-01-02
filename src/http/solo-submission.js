@@ -6,6 +6,7 @@ const { verifyLegacySession } = require('./legacy-session-scope');
 const { ensureRequestActive, uiError } = require('./ui-turn-ownership');
 const { isInactiveBackgroundTask, hasStableSubmissionBinding } = require('./task-lifecycle-guards');
 const { errorToBody, errorToHttpStatus, safeErrorMessage } = require('./error-mapping');
+const { pendingAdoptionConflict,submissionConflict }=require('./adoption-context');
 
 const DEFAULT_SUBMITTED_QUEUE = Object.freeze({queued:true,running:false,canSubmit:false});
 const SUBMITTED_MESSAGE = 'submitted to Solo chat';
@@ -92,6 +93,8 @@ async function prepareSoloConversation(ctx,owner,body,requested,scope,req,res) {
  * never outlive the UI turn; only a confirmed conversation is handed to polling.
  */
 async function submitSoloConversation(ctx,owner,req,res,body,scope,requested) {
+  const adopted=pendingAdoptionConflict(ctx,{target:requested,newConversation:body.newChat!==false});
+  if(adopted)return result(submissionConflict(adopted),409);
   const prepared=await prepareSoloConversation(ctx,owner,body,requested,scope,req,res);
   if(prepared.outcome)return prepared.outcome;
   owner.check();ensureRequestActive(req,res);verifyLegacySession(ctx,scope);

@@ -299,7 +299,7 @@ async function _queryTaskSidebar(driver, skipText) {
   return result.result?.value || null;
 }
 
-const { _queryIdeTaskPanel, _extractLatestIdeAssistantState, _isIncompleteResponseText, _isModelErrorResponseText } = require('./panel-state');
+const { _queryIdeTaskPanel, getAdoptableTurn, _extractLatestIdeAssistantState, _isIncompleteResponseText, _isModelErrorResponseText } = require('./panel-state');
 
 /**
  * Mode-aware version: tries sidebar in SOLO mode, chat panel in IDE mode.
@@ -421,6 +421,7 @@ module.exports = {
   _scanContentArea,
   _queryTaskSidebar,
   _queryIdeTaskPanel,
+  getAdoptableTurn,
   _extractLatestIdeAssistantState,
   _isIncompleteResponseText,
   _isModelErrorResponseText,

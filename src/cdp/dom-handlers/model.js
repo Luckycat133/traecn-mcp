@@ -18,15 +18,16 @@
 const { sleep, safeJsValue } = require('../../shared/utils');
 const { KNOWN_MODELS } = require('../../shared/models');
 const { CORE_MODEL_TRIGGER, readCoreTrigger, listCoreModels, isAutoModel, alreadySelected, switchCoreModel } = require('./model-core-picker');
+const { activeSessionMatches }=require('./interaction-dom-binding');
 
-async function checkQueueStatus(driver, timeoutMs = 5000) {
+async function checkQueueStatus(driver, timeoutMs = 5000, options = {}) {
   let timeoutId;
   try {
     const timeoutPromise = new Promise((_, reject) =>
       { timeoutId = setTimeout(() => reject(new Error('checkQueueStatus timeout')), timeoutMs); }
     );
     const result = await Promise.race([
-      _checkQueueStatusRaw(driver),
+      _checkQueueStatusRaw(driver,options),
       timeoutPromise
     ]);
     return result;
@@ -40,10 +41,14 @@ async function checkQueueStatus(driver, timeoutMs = 5000) {
   }
 }
 
-async function _checkQueueStatusRaw(driver) {
+async function _checkQueueStatusRaw(driver, options = {}) {
   const triggerResult = await driver.client.send('Runtime.evaluate', {
     expression: `
       (function() {
+        ${options.expectedSessionId || options.expectedPrompt ? `
+          const activeSessionMatches=${activeSessionMatches.toString()};
+          if(!activeSessionMatches(${safeJsValue(options.expectedSessionId || null)},${JSON.stringify(options.expectedPrompt || null)}))return {found:false,queued:false};
+        ` : ''}
         function visible(el) {
           const rect=el?.getBoundingClientRect?.();
           const style=el && window.getComputedStyle?.(el);

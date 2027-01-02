@@ -309,3 +309,38 @@ The `TRAECN_COMPOSER_SELECTORS`, `TRAECN_SEND_BUTTON_SELECTORS`,
 `TRAECN_MODE_TAB_SELECTORS` environment overrides remain available for explicit
 local diagnosis. An uncommitted `.env` override is not a shipped adapter fix.
 Prefer specific selectors before generic fallbacks.
+
+### Existing native request recovery (adopt-current)
+
+The gateway is the sole owner of `/api/task/adopt-current`. Adoption is
+**collection-only**, not delegation. The first active-queue snapshot already
+contains `executing`, `submittedToTrae`, the observed conversation binding, and
+an internal versioned adoption record. There is no intermediate unsent task.
+A lost response, model failure, incomplete result, or recovered adoption
+checkpoint does not authorize resending the optional `task` display label.
+Explicitly requested follow-up work retains its existing review policy. The
+prior no-resubmit compatibility bit is retained for snapshot readers that do
+not understand the new binding; finish or cancel adopted tasks before
+running an older gateway lacking exact adoption-context verification.
+
+Adoption observes the active native context before and after the queue probe
+under one UI turn. For the standalone Agent, the exact selected session and
+latest submitted user-message body must both be verified; only a digest of
+that body is retained as internal evidence. The collector rereads it and
+requires the corresponding native finish receipt before publishing success.
+`force=true` permits a confirmed pending turn without a queue banner, not a
+failed observation, completed/interrupted turn, or ambiguous identity. An
+existing active owner returns the original task ID; a pending acceptance
+storage failure is reconfirmed on the same record, not replaced. Identical
+prompt text repeated manually in the same native conversation does not imply
+an independently identified turn: the adapter has no verified durable native
+turn-ID field.
+
+Older Workbench surfaces retain native-session or existing legacy row/current
+composer compatibility. Where no stable native session is available, that
+legacy adoption is limited to its originally observed live attachment and
+cannot be switched/recovered by guessing a conversation after reconnect or
+restart. Cancellation of such tracking does not stop an unknown native turn.
+A new local submission targeting an actively adopted composer must wait (or
+return `ADOPTED_TASK_ACTIVE`) until original collection/cancellation releases
+it; independent stable native targets retain normal admission.

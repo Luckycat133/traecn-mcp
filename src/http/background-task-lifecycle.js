@@ -20,6 +20,7 @@ const { DEFAULT_FALLBACK_MODELS } = require('../shared/models');
 const { isInactiveBackgroundTask, hardQueueDeadlineExpired, hasUncertainSubmission } = require('./task-lifecycle-guards');
 const { confirmedQueueStatus,queueAllowsDispatch,queueIsIdle,observedModel,sameModel }=require('./native-admission');
 const {captureUiOwner}=require('./ui-turn-ownership');
+const {isAdoptedTask,verifyAdoptionBinding,nativeQueueBinding}=require('./adoption-context');
 
 function normalizeAutoApproveDialog(value) {
   if (value === true) return 'auto';
@@ -222,8 +223,10 @@ async function refreshTaskSnapshot(ctx, task, expectedStatus) {
         const expectedSessionId=task.submittedToTrae===true?task.soloChat?.sessionId:null;
         const matches=async()=>!expectedSessionId || (typeof owner.view.getActiveSoloChat==='function' &&
           (await owner.call('getActiveSoloChat'))?.active?.sessionId===expectedSessionId);
+        const adoptedTurn=isAdoptedTask(task)?await verifyAdoptionBinding(ctx,task,owner):null;
         if(!await matches() || stopped())return;
-        const queueStatus=await owner.call('checkQueueStatus');
+        const queueStatus=adoptedTurn?await owner.call('checkQueueStatus',undefined,nativeQueueBinding(adoptedTurn)):await owner.call('checkQueueStatus');
+        if(isAdoptedTask(task))await verifyAdoptionBinding(ctx,task,owner);
         if(stopped() || !await matches() || stopped())return;
         const expectedModel=task.currentModel || task.desiredModel;
         if(!expectedModel || !queueStatus?.currentModel || sameModel(expectedModel,queueStatus.currentModel)) {
@@ -317,7 +320,7 @@ function keepSubmittedTaskWaitingInQueue(ctx, taskId, task, result = {}) {
   ctx._persistActiveQueue();
 }
 
-async function tryAutoApproveTaskDialog(ctx, taskId, task, result = {}, {driver=ctx.driver,check}={}) {
+async function tryAutoApproveTaskDialog(ctx, taskId, task, result = {}, {driver=ctx.driver,check,owner:nativeOwner}={}) {
   check?.();
   if (isInactiveBackgroundTask(ctx, task)) return true;
   const action = ctx._normalizeAutoApproveDialog(task.autoApproveDialog);
@@ -325,9 +328,14 @@ async function tryAutoApproveTaskDialog(ctx, taskId, task, result = {}, {driver=
   const originalStatus = task.status;
   const stillOwned = () => !isInactiveBackgroundTask(ctx, task) &&
     ctx.taskQueue.get(taskId) === task && task.status === originalStatus;
-  let dialog,context;
+  let dialog,context,adoptedTurn;
   try {
-    ({dialog,context}=await checkpoints.observeInteraction(ctx,{driver,check:()=>{check?.();}}));
+    if(isAdoptedTask(task)) {
+      if(!nativeOwner)return false;
+      adoptedTurn=await verifyAdoptionBinding(ctx,task,nativeOwner);
+    }
+    ({dialog,context}=await checkpoints.observeInteraction(ctx,{driver,check:()=>{check?.();},expectedPrompt:adoptedTurn?.promptText}));
+    if(adoptedTurn)await verifyAdoptionBinding(ctx,task,nativeOwner);
     if(!stillOwned())return true;
   }catch{
     check?.();
@@ -366,18 +374,22 @@ async function tryAutoApproveTaskDialog(ctx, taskId, task, result = {}, {driver=
   try {
     approvalResult = question
       ? await driver.answerQuestionDialog(answer, {
-          expectedSessionId, shouldProceed: () => { try { check?.(); return checkpoints.currentTask(ctx,owner,marker); } catch { return false; } }, expectedQuestion: checkpoints.displayText(dialog.question),
+          expectedSessionId, ...(adoptedTurn?.promptText?{expectedPrompt:adoptedTurn.promptText}:{}), shouldProceed: () => { try { check?.(); return checkpoints.currentTask(ctx,owner,marker); } catch { return false; } }, expectedQuestion: checkpoints.displayText(dialog.question),
           expectedQuestionIdentity: dialog.questionIdentity, expectedDialogType: dialog.dialogType,
           expectedOptions: checkpoints.questionLabels(dialog)
         })
       : await driver.approveDialog(selectedAction, {
-          expectedSessionId, shouldProceed: () => { try { check?.(); return checkpoints.currentTask(ctx,owner,marker); } catch { return false; } }, expectedNonCommand: { dialogType: dialog.dialogType, question: dialog.question }
+          expectedSessionId, ...(adoptedTurn?.promptText?{expectedPrompt:adoptedTurn.promptText}:{}), shouldProceed: () => { try { check?.(); return checkpoints.currentTask(ctx,owner,marker); } catch { return false; } }, expectedNonCommand: { dialogType: dialog.dialogType, question: dialog.question }
         });
   } catch {
     approvalResult = { success: false, actionDispatched: true, error: 'Native automatic interaction outcome unavailable' };
   }
   try {
     check?.();
+    if(adoptedTurn && (approvalResult?.success===true || approvalResult?.nextInteraction)) {
+      try{await verifyAdoptionBinding(ctx,task,nativeOwner);}
+      catch{approvalResult={success:false,actionDispatched:true,error:'Native automatic interaction outcome unavailable'};}
+    }
     if(context.activeSessionId && (approvalResult?.success===true || approvalResult?.nextInteraction)) {
       const after=await checkpoints.currentInteractionContext(ctx,{driver,check});
       if(!checkpoints.sameInteractionContext(context,after)) {
@@ -441,7 +453,7 @@ async function retryBackgroundTaskAfterCompletionCheckFailure(
   validation,
   options = {}
 ) {
-  if (isInactiveBackgroundTask(ctx, task) || task.legacyDirect) {
+  if (isInactiveBackgroundTask(ctx, task) || task.legacyDirect || isAdoptedTask(task)) {
     return false;
   }
   const maxAttempts = Number.isFinite(Number(options.maxAttempts))
@@ -475,16 +487,26 @@ async function retryBackgroundTaskAfterCompletionCheckFailure(
   return true;
 }
 
-async function finalizeCollectedBackgroundResult(ctx, taskId, task, result, {driver=ctx.driver,check}={}) {
+async function finalizeCollectedBackgroundResult(ctx, taskId, task, result, {driver=ctx.driver,check,owner}={}) {
   check?.();
   if (isInactiveBackgroundTask(ctx, task)) {
     return;
   }
+  const adoptedTurn=owner && isAdoptedTask(task)?await verifyAdoptionBinding(ctx,task,owner):null;
+  if(isInactiveBackgroundTask(ctx,task))return;
   if(task.reviewGateDecisionPending) {
     // A pending native decision cannot license resubmission or a terminal
     // result. Keep the task available for original-conversation observation.
     ctx._keepSubmittedTaskWaitingForOwnedResult(taskId,task,{...result,stable:false,reviewGatePending:true},
       'Native review decision awaits original-conversation confirmation; do not repeat it automatically');
+    return;
+  }
+  if(isAdoptedTask(task) && !ctx._resultBelongsToSubmittedTask(result,task)) {
+    // Do not retain foreign or unproven output in the adopted task's
+    // durable result slot, even as a provisional snapshot.
+    const unconfirmed={text:'',stable:false,elapsedMs:result?.elapsedMs || 0,interactionObservationPending:true};
+    if(await retryBackgroundTaskAfterResult(ctx,taskId,task,unconfirmed))return;
+    await ctx._finalizeBackgroundTask(taskId,task,'error',{result:unconfirmed,error:'Native adopted result ownership could not be confirmed'});
     return;
   }
   task.result = result;
@@ -506,7 +528,7 @@ async function finalizeCollectedBackgroundResult(ctx, taskId, task, result, {dri
   } else if (result.needsApproval) {
     const currentDialog =
       typeof driver?.checkForApprovalDialog === 'function'
-        ? await driver.checkForApprovalDialog({expectedSessionId:task.soloChat?.sessionId})
+        ? await driver.checkForApprovalDialog({expectedSessionId:task.soloChat?.sessionId,...(adoptedTurn?.promptText?{expectedPrompt:adoptedTurn.promptText}:{})})
         : { needsApproval: true };
     check?.();
     if (isInactiveBackgroundTask(ctx, task)) {
@@ -530,7 +552,8 @@ async function finalizeCollectedBackgroundResult(ctx, taskId, task, result, {dri
       ctx._keepSubmittedTaskWaitingForOwnedResult(taskId,task,result,'The collected approval prompt changed before publication');
       return;
     }
-    if (await ctx._tryAutoApproveTaskDialog(taskId,task,result,{driver,check})) return;
+    if(adoptedTurn)await verifyAdoptionBinding(ctx,task,owner);
+    if (await ctx._tryAutoApproveTaskDialog(taskId,task,result,{driver,check,owner})) return;
     check?.();
     if (isInactiveBackgroundTask(ctx, task)) return;
     await ctx._finalizeBackgroundTask(taskId, task, 'approval_required', {
@@ -620,7 +643,7 @@ async function finalizeCollectedBackgroundResult(ctx, taskId, task, result, {dri
 }
 
 async function finalizePersistedResultIfComplete(ctx, taskId, task) {
-  if(!task || !task.result || task.reviewGateDecisionPending)return false;
+  if(!task || !task.result || task.reviewGateDecisionPending || isAdoptedTask(task))return false;
   // A stored prompt is historical native evidence, not permission to
   // inspect/approve the current desktop outside the owned collector.
   if(task.result.needsApproval)return false;
@@ -634,7 +657,8 @@ async function retryBackgroundTaskAfterResult(ctx, taskId, task, result, options
     return false;
   }
   const retryMode = ctx._backgroundResultRetryMode(result, task);
-  if (!retryMode || (task.legacyDirect && retryMode === 'resubmit')) return false;
+  if (!retryMode || ((task.legacyDirect || isAdoptedTask(task)) && retryMode === 'resubmit')) return false;
+  if(isAdoptedTask(task) && task.submittedToTrae!==true)return false;
 
   const maxAttempts = Number.isFinite(Number(options.maxAttempts))
     ? Number(options.maxAttempts)
@@ -683,7 +707,7 @@ async function retryBackgroundTaskAfterError(ctx, taskId, task, err, options = {
   if (isInactiveBackgroundTask(ctx, task)) {
     return false;
   }
-  if (hasUncertainSubmission(task) ||
+  if ((isAdoptedTask(task) && task.submittedToTrae!==true) || hasUncertainSubmission(task) ||
       (err?.code === 'SEND_FAILED' && err?.details?.submissionDispatched === true)) return false;
   const maxAttempts = Number.isFinite(Number(options.maxAttempts))
     ? Number(options.maxAttempts)

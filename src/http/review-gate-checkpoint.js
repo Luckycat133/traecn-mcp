@@ -3,6 +3,7 @@
 const crypto=require('node:crypto');
 const {isInactiveBackgroundTask,hasStableSubmissionBinding}=require('./task-lifecycle-guards');
 const {confirmedReviewGateObservation}=require('../cdp/dom-handlers/review-gate');
+const {isAdoptedTask,verifyAdoptionBinding}=require('./adoption-context');
 
 /**
  * The collector's automatic native review decision is a durable, one-shot
@@ -40,6 +41,7 @@ function createReviewGateAuthority(ctx,task,owner) {
           typeof owner.view.getActiveSoloChat!=='function')return false;
       const observed=await owner.call('getActiveSoloChat');
       if(observed?.active?.sessionId!==marker.expectedSessionId)return false;
+      if(isAdoptedTask(task))await verifyAdoptionBinding(ctx,task,owner);
       return clear(marker);
     },
     prepare(gate,action) {

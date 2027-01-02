@@ -1,6 +1,6 @@
 'use strict';
 const {
-  assert, Readable,
+  assert, fs, os, path, Readable,
   cleanupPersistenceFiles, Gateway, 
   restoreEnv, createSuiteHarness
 } = require('./helpers');
@@ -340,49 +340,62 @@ asyncTest('Gateway ignores collected result after submitted task is cancelled', 
 
 asyncTest('Gateway adopts current queued Trae request as submitted background task', async () => {
   const gateway = new Gateway();
-  gateway._ensureConnection = async () => {};
-  gateway._ensureBackgroundPolling = () => {};
-  gateway.driver = {
-    config: { queuePerTaskTimeoutMs: 1000 },
-    checkQueueStatus: async () => ({
-      queued: true,
-      running: false,
-      canSubmit: true,
-      queuePosition: 12,
-      queueMessage: '排在第 12 位',
-      currentModel: 'DeepSeek-V4-Pro'
-    })
-  };
-  gateway.taskHistoryStore = {
-    createTask: () => 'task_adopted_current',
-    recordStep: () => {},
-    ensureTask: () => {}
-  };
+  const adoptionRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gateway-adoption-fixture-'));
+  try {
+    // Keep the accepted native owner on this test's own real snapshot.
+    // Subsequent suite fixtures must not inherit an unrelated adopted
+    // composer that correctly blocks their new native submissions.
+    gateway.taskQueueService.setPersistencePath(path.join(adoptionRoot, 'active-queue.json'));
+    // This fixture represents untracked current Workbench work, not the
+    // active queue left by another collection test in the shared suite.
+    gateway.taskQueue.clear();
+    gateway._ensureConnection = async () => {};
+    gateway._ensureBackgroundPolling = () => {};
+    gateway.driver = {
+      config: { queuePerTaskTimeoutMs: 1000 },
+      checkQueueStatus: async () => ({
+        queued: true,
+        running: false,
+        canSubmit: true,
+        queuePosition: 12,
+        queueMessage: '排在第 12 位',
+        currentModel: 'DeepSeek-V4-Pro'
+      })
+    };
+    gateway.taskHistoryStore = {
+      createTask: () => 'task_adopted_current',
+      recordStep: () => {},
+      ensureTask: () => {}
+    };
 
-  let responseData = null;
-  let responseStatus = null;
-  gateway._json = (req, res, data, status = 200) => {
-    responseData = data;
-    responseStatus = status;
-    return data;
-  };
+    let responseData = null;
+    let responseStatus = null;
+    gateway._json = (req, res, data, status = 200) => {
+      responseData = data;
+      responseStatus = status;
+      return data;
+    };
 
-  const req = new Readable({
-    read() {
-      this.push(JSON.stringify({ task: 'review repo', reviewRequired: true }));
-      this.push(null);
-    }
-  });
-  req.headers = { 'content-type': 'application/json' };
+    const req = new Readable({
+      read() {
+        this.push(JSON.stringify({ task: 'review repo', reviewRequired: true }));
+        this.push(null);
+      }
+    });
+    req.headers = { 'content-type': 'application/json' };
 
-  await gateway._handleAdoptCurrentTask(req, {});
-  const task = gateway.taskQueue.get('task_adopted_current');
-  assert.strictEqual(responseStatus, 202);
-  assert.strictEqual(responseData.status, 'executing');
-  assert.strictEqual(responseData.submittedToTrae, true);
-  assert.strictEqual(responseData.queueDetails.queuePosition, 12);
-  assert.strictEqual(task.status, 'executing');
-  assert.strictEqual(task.submittedToTrae, true);
+    await gateway._handleAdoptCurrentTask(req, {});
+    const task = gateway.taskQueue.get('task_adopted_current');
+    assert.strictEqual(responseStatus, 202);
+    assert.strictEqual(responseData.status, 'executing');
+    assert.strictEqual(responseData.submittedToTrae, true);
+    assert.strictEqual(responseData.queueDetails.queuePosition, 12);
+    assert.strictEqual(task.status, 'executing');
+    assert.strictEqual(task.submittedToTrae, true);
+  } finally {
+    gateway.taskQueueService.close();
+    fs.rmSync(adoptionRoot, { recursive: true, force: true });
+  }
 });
 
 asyncTest('Gateway adopt-current returns existing submitted Solo task for the same active chat', async () => {
@@ -468,6 +481,9 @@ asyncTest('Gateway adopt-current returns existing submitted Solo task for the sa
 
 asyncTest('Gateway refuses to adopt when no submitted Trae request is visible', async () => {
   const gateway = new Gateway();
+  // This fixture represents untracked current Workbench work, not the
+  // active queue left by another collection test in the shared suite.
+  gateway.taskQueue.clear();
   gateway._ensureConnection = async () => {};
   gateway.driver = {
     checkQueueStatus: async () => ({ queued: false, running: false, canSubmit: true, currentModel: 'DeepSeek-V4-Pro' })

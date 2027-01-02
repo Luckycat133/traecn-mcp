@@ -41,8 +41,9 @@ function buildQueueAndTaskLifecyclePaths() {
           requestBody: jsonObjectBody({
             task: {
               type: 'string',
-              description: 'Optional task text to store with the recovered background task',
+              description: 'Optional display label stored with the recovered task; never sent as a prompt or used as native turn identity',
             },
+            projectPath: { type: 'string', description: 'Optional existing workspace path; adoption verifies it without opening or switching workspaces' },
             reviewRequired: { type: 'boolean' },
             followupTasks: { type: 'array', items: { type: 'object' } },
             chatId: { type: 'string' },
@@ -57,11 +58,13 @@ function buildQueueAndTaskLifecyclePaths() {
             autoModelFallback: { type: 'boolean' },
             modelProbeIntervalMs: { type: 'number' },
             submittedAt: { type: 'number' },
-            force: { type: 'boolean' },
+            force: { type: 'boolean', description: 'Allow a verified still-pending current request without a visible queue banner. Does not override unconfirmed identity, failed queue observation, or conflicting ownership.' },
           }),
           responses: descResponses({
-            '202': 'Current Trae request adopted and will be tracked in the background',
-            '409': 'No queued or running Trae request is visible',
+            '200': 'The exact current request already has a tracked task; original taskId returned without changing its policy',
+            '202': 'Existing request durably adopted as collection-only; the original prompt is never resubmitted',
+            '409': 'No visible pending request, unconfirmed native conversation/turn, or conflicting task ownership',
+            '503': 'Original adoption or task storage could not be durably confirmed; retry the same native request after restoring storage',
           }),
         }
       ),
@@ -85,6 +88,7 @@ function buildQueueAndTaskLifecyclePaths() {
             {
               taskId: { type: 'string' },
               status: { type: 'string' },
+              adoptedCurrent: { type: 'boolean', description: 'Existing native request is tracked for collection only, not prompt submission' },
               cancelPersistencePending: {
                 type: 'boolean',
                 description:

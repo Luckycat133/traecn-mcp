@@ -3,7 +3,8 @@
 const { parseBody } = require('../request-gate');
 const { batchExecutionBlocked } = require('../batch-state');
 const { taskStatusProjection } = require('../task-state-projection');
-const { hasDriverCapability } = require('./helpers');
+const { handleAdoptCurrentTask } = require('../task-adoption');
+const { isAdoptedTask }=require('../adoption-context');
 const { resolveInteractionBody } = require('./unified-agent');
 const checkpoints = require('../interaction-checkpoint');
 const { visibleInteractionMatches } = checkpoints;
@@ -179,6 +180,7 @@ async function handleTaskStatus(req, res, ctx, taskId) {
   if (task.interactionResolutionPending && !task.statePersistencePending && !task.cancelPersistencePending) {
     return ctx._json(req, res, {
       taskId, status: 'approval_required', interactionResolutionPending: true,
+      ...(isAdoptedTask(task)?{adoptedCurrent:true}:{}),
       interactionRecoveryRequired: !['applied', 'notDispatched'].includes(task.interactionResolutionPending.phase),
       createdAt: task.createdAt, elapsed: Date.now() - task.createdAt,
       message: '交互已进入确认过程，请等待恢复；不要重复点击原始操作。', result: null
@@ -196,6 +198,7 @@ async function handleTaskStatus(req, res, ctx, taskId) {
       taskId,
       status: task.statePersistencePending.previousStatus,
       statePersistencePending: true,
+      ...(isAdoptedTask(task)?{adoptedCurrent:true}:{}),
       ...(task.cancelPersistencePending ? { cancelPersistencePending: true } : {}),
       createdAt: task.createdAt,
       elapsed: Date.now() - task.createdAt,
@@ -217,6 +220,7 @@ async function handleTaskStatus(req, res, ctx, taskId) {
   const response = {
     taskId,
     status: task.cancelPersistencePending?.previousStatus || task.status,
+    ...(isAdoptedTask(task)?{adoptedCurrent:true}:{}),
     createdAt: task.createdAt,
     elapsed: Date.now() - task.createdAt,
     ...(Object.keys(metadata).length ? { metadata } : {}),
@@ -246,10 +250,11 @@ async function handleTaskStatus(req, res, ctx, taskId) {
       };
       break;
     case 'executing':
-      response.message = task.submissionPending === true
+      response.message = task.acceptancePersistencePending ? '任务接收等待存储确认' : task.submissionPending === true
         ? task.submittedToTrae === true ? '提交确认等待存储恢复' : '等待 Trae 提交确认'
         : 'Trae 正在执行';
       if (task.submissionPending === true) response.submissionPending = true;
+      if (task.acceptancePersistencePending) response.acceptancePersistencePending = true;
       response.submittedToTrae = task.submittedToTrae === true;
       response.submittedAt = task.submittedAt || null;
       response.queueDetails = {
@@ -392,111 +397,6 @@ async function handleTaskCancel(req, res, ctx, taskId) {
   if (ctx._shutdownInProgress && committed !== true) throw ctx._shutdownError();
   ctx.taskLocks.delete(taskId);
   ctx._json(req, res, { taskId, status: 'cancelled', stopResult: task.stopResult || null });
-}
-async function handleAdoptCurrentTask(req, res, ctx) {
-  const body = await parseBody(req);
-  const taskText = typeof body.task === 'string' && body.task.trim()
-    ? body.task
-    : 'Adopt existing Trae request from current chat';
-  if (taskText.length > 100000) {
-    return ctx._json(req, res, { error: 'task must be a string with max 100000 characters' }, 400);
-  }
-
-  await ctx._ensureConnection();
-  const queueStatus = await ctx.driver.checkQueueStatus();
-  const hasSubmittedWork = queueStatus.queued === true || queueStatus.running === true || body.force === true;
-  if (!hasSubmittedWork) {
-    return ctx._json(req, res, {
-      error: 'No visible queued or running Trae request to adopt. Pass force=true only if the current chat is already producing a response.',
-      queueDetails: ctx._queueDetailsFromStatus(queueStatus)
-    }, 409);
-  }
-
-  let activeSnapshot = null;
-  if (ctx.driver && hasDriverCapability(ctx, 'getActiveSoloChat')) {
-    try {
-      activeSnapshot = await ctx.driver.getActiveSoloChat();
-    } catch (err) {
-      ctx.taskHistoryStore?.recordStep?.('adopt-current', 'active_solo_chat_probe_failed', {
-        success: false,
-        error: err.message
-      });
-    }
-  }
-  const existing = ctx._findSubmittedTaskForActiveSoloChat?.(activeSnapshot?.active || null);
-  if (existing) {
-    const existingTask = existing.task;
-    existingTask.queueMessage = queueStatus.queueMessage || queueStatus.message || existingTask.queueMessage || 'adopted existing Trae request';
-    existingTask.currentModel = queueStatus.currentModel || existingTask.currentModel || null;
-    existingTask.queuePosition = queueStatus.queuePosition || queueStatus.position || existingTask.queuePosition || null;
-    existingTask.queueEstimatedWait = queueStatus.queueEstimatedWait || existingTask.queueEstimatedWait || null;
-    existingTask.queueCanSubmit = queueStatus.canSubmit === true;
-    existingTask.queueState = queueStatus.running ? 'running' : (queueStatus.queued ? 'queued' : (existingTask.queueState || 'running'));
-    ctx._syncTaskHistoryMirror(existingTask);
-    ctx._persistActiveQueue();
-    ctx._ensureBackgroundPolling();
-    return ctx._json(req, res, {
-      taskId: existing.taskId,
-      status: existingTask.status,
-      submittedToTrae: true,
-      deduped: true,
-      reviewRequired: existingTask.reviewRequired,
-      followupCount: existingTask.followupTasks?.length || 0,
-      queueDetails: {
-        state: existingTask.queueState || (queueStatus.running ? 'running' : 'queued'),
-        currentModel: existingTask.currentModel || queueStatus.currentModel || null,
-        queuePosition: existingTask.queuePosition || null,
-        queueEstimatedWait: existingTask.queueEstimatedWait || null,
-        queueMessage: existingTask.queueMessage || null,
-        canSubmit: existingTask.queueCanSubmit === true
-      },
-      message: '当前 Trae 请求已被本地任务接管；返回已有 taskId，不重复创建任务'
-    }, 200);
-  }
-
-  const task = ctx._createQueuedTask({
-    task: taskText,
-    projectPath: body.projectPath || null,
-    reviewRequired: body.reviewRequired === true,
-    autoContinue: body.autoContinue === true,
-    followupTasks: ctx._normalizeFollowupTasks(body.followupTasks),
-    autoApproveDialog: body.autoApproveDialog,
-    chatId: body.chatId || null,
-    includeProcessText: body.includeProcessText === true,
-    notifyUrl: body.notifyUrl,
-    fallbackModels: body.fallbackModels,
-    autoModelFallback: body.autoModelFallback === true,
-    modelProbeIntervalMs: body.modelProbeIntervalMs
-  }, {
-    ...queueStatus,
-    queued: queueStatus.queued !== false,
-    queueMessage: queueStatus.queueMessage || queueStatus.message || 'adopted existing Trae request'
-  });
-  task.status = 'executing';
-  task.submittedToTrae = true;
-  task.submittedAt = Number.isFinite(Number(body.submittedAt)) ? Number(body.submittedAt) : Date.now();
-  task.queueMessage = queueStatus.queueMessage || queueStatus.message || 'adopted existing Trae request';
-  await ctx._captureTaskSoloChat(task);
-  ctx._syncTaskHistoryMirror(task);
-  ctx._persistActiveQueue();
-  ctx._ensureBackgroundPolling();
-
-  return ctx._json(req, res, {
-    taskId: task.taskId,
-    status: task.status,
-    submittedToTrae: true,
-    reviewRequired: task.reviewRequired,
-    followupCount: task.followupTasks.length,
-    queueDetails: {
-      state: task.queueState || (queueStatus.running ? 'running' : 'queued'),
-      currentModel: task.currentModel || queueStatus.currentModel || null,
-      queuePosition: task.queuePosition || null,
-      queueEstimatedWait: task.queueEstimatedWait || null,
-      queueMessage: task.queueMessage || null,
-      canSubmit: task.queueCanSubmit === true
-    },
-    message: '已接管当前 Trae 请求；后台将只等待/收集现有结果，不会重新发送任务'
-  }, 202);
 }
 
 module.exports = {

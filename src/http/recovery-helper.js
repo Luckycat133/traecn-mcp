@@ -19,6 +19,7 @@
 
 const { isGenericQueueProbeTask } = require('../shared/utils');
 const { TaskStore } = require('./task-store');
+const { isAdoptedTask } = require('./adoption-context');
 
 class RecoveryHelper {
   constructor({
@@ -137,7 +138,8 @@ class RecoveryHelper {
       metadata: {
         ...(existingMetadata && typeof existingMetadata === 'object' && !Array.isArray(existingMetadata) ? existingMetadata : {}),
         ...(task.metadata && typeof task.metadata === 'object' && !Array.isArray(task.metadata) ? task.metadata : {}),
-        source: 'delegate_async_restore',
+        source: isAdoptedTask(task) ? 'adopt_current' : 'delegate_async_restore',
+        ...(isAdoptedTask(task) ? { adoptedCurrent: true } : {}),
         acceptancePersistencePending: task.acceptancePersistencePending === true,
         reviewRequired: task.reviewRequired === true,
         autoContinue: task.autoContinue === true,
@@ -287,8 +289,8 @@ class RecoveryHelper {
           confirmedCheckpoints++;
         }
         if (snapshot.source === 'backup' && this._settleBackupUncertainty(task, now)) confirmedCheckpoints++;
-        if (task.status === 'queued' && task.submissionPending === true) task.status = 'executing';
-        if (task.status === 'executing' && task.submittedToTrae !== true && task.submissionPending !== true) {
+        if (!isAdoptedTask(task) && task.status === 'queued' && task.submissionPending === true) task.status = 'executing';
+        if (!isAdoptedTask(task) && task.status === 'executing' && task.submittedToTrae !== true && task.submissionPending !== true) {
           task.status = 'queued';
         }
         // A durable pending marker retains the original identity. The

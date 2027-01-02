@@ -1,6 +1,7 @@
 'use strict';
 
 const checkpoints = require('../interaction-checkpoint');
+const {isAdoptedTask,verifyAdoptionBinding,pendingAdoptionConflict,submissionConflict}=require('../adoption-context');
 const { findTask } = require('../task-lookup');
 const { parseBody } = require('../request-gate');
 const { readIdempotencyKey } = require('../response-idempotency');
@@ -151,6 +152,8 @@ async function handleSubmit(req, res, ctx) {
         const replay=ctx._resolveTaskIdempotency(idempotencyKey,requestIntent);
         if(replay)return ctx._json(req,res,replay.data,replay.statusCode);
       }
+      const adopted=pendingAdoptionConflict(ctx,{target:soloChat,newConversation:body.newConversation===true});
+      if(adopted)return ctx._json(req,res,submissionConflict(adopted),409);
       if ((ctx.traeTarget?.workspaceKind === 'agent' || isKnownStandaloneAgentVersion(ctx.traeEnvironment?.appVersion)) &&
           (await owner.call('inspectWorkspaceBlockers')).loginVisible) {
         return ctx._json(req, res, {
@@ -509,7 +512,10 @@ async function resolveInteractionBody(body, req, res, ctx, options = {}) {
       }
       body.answer = checkpoints.displayText(body.answer);
     }
+    const adoptedTurn=owner && isAdoptedTask(owner.task)?await verifyAdoptionBinding(ctx,owner.task,nativeOwner):null;
+    checkNative();
     const nativeOptions = {
+      ...(adoptedTurn?.promptText?{expectedPrompt:adoptedTurn.promptText}:{}),
       ...(commandDialog ? { expectedCommand: actualCommand } : {}),
       ...(!commandDialog && !questionDialog ? { expectedNonCommand: { dialogType: dialog.dialogType, question: checkpoints.exactText(dialog.question) } } : {}),
       ...(questionDialog ? {
@@ -544,6 +550,7 @@ async function resolveInteractionBody(body, req, res, ctx, options = {}) {
         : await nativeOwner.call('approveDialog',action,nativeOptions);
       // The actual driver checks its expected session during dispatch and
       // confirmation; independently fence a successful legacy receipt too.
+      if(adoptedTurn && (result?.success===true || result?.nextInteraction))await verifyAdoptionBinding(ctx,owner.task,nativeOwner);
       if(context.activeSessionId && (result?.success===true || result?.nextInteraction)) {
         const after=await checkpoints.currentInteractionContext(ctx,{driver:nativeOwner.view,check:nativeOwner.check});
         if(!checkpoints.sameInteractionContext(context,after))throw checkpoints.conflict();

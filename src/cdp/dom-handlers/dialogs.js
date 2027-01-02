@@ -100,7 +100,7 @@ async function checkForApprovalDialog(driver, options = {}) {
       expression: `
         (function() {
           var activeSessionMatches = ${activeSessionMatches.toString()};
-          if (!activeSessionMatches(${safeJsValue(options.expectedSessionId || null)})) return { transient: true, error: 'Active conversation changed before dialog observation' };
+          if (!activeSessionMatches(${safeJsValue(options.expectedSessionId || null)}, ${JSON.stringify(options.expectedPrompt || null)})) return { transient: true, error: 'Active conversation changed before dialog observation' };
           var reviewButtonText = ${reviewQuestionButtonText.toString()};
           var isReviewScopeQuestionCard = ${isReviewScopeQuestionCard.toString()};
           var reviewCardIdentity = ${reviewCardIdentity.toString()};
@@ -397,7 +397,7 @@ async function checkForApprovalDialog(driver, options = {}) {
 async function approveDialog(driver, action, options = {}) {
   let actionDispatched = false;
   try {
-    const dialog = await driver.checkForApprovalDialog({ expectedSessionId: options.expectedSessionId });
+    const dialog = await driver.checkForApprovalDialog({ expectedSessionId: options.expectedSessionId, ...(options.expectedPrompt ? { expectedPrompt: options.expectedPrompt } : {}) });
     if (dialog.transient) {
       return { success: false, action, actionDispatched, error: dialog.error, transient: true };
     }
@@ -445,7 +445,7 @@ async function approveDialog(driver, action, options = {}) {
           var targetLabels = ${JSON.stringify(targetLabels)};
           var action = ${JSON.stringify(action)};
           var activeSessionMatches = ${activeSessionMatches.toString()};
-          if (!activeSessionMatches(${safeJsValue(options.expectedSessionId || null)})) {
+          if (!activeSessionMatches(${safeJsValue(options.expectedSessionId || null)}, ${JSON.stringify(options.expectedPrompt || null)})) {
             return { clicked: false, error: 'Active conversation changed before click' };
           }
 
@@ -657,7 +657,7 @@ async function approveDialog(driver, action, options = {}) {
       } else {
         await sleep(driver.config.postActionDelayMs);
       }
-      const dialogAfter = await driver.checkForApprovalDialog({ expectedSessionId: options.expectedSessionId });
+      const dialogAfter = await driver.checkForApprovalDialog({ expectedSessionId: options.expectedSessionId, ...(options.expectedPrompt ? { expectedPrompt: options.expectedPrompt } : {}) });
       if (dialogAfter.transient || dialogAfter.needsApproval !== false) {
         return {
           success: false,

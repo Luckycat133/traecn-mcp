@@ -1,6 +1,7 @@
 'use strict';
 
 const { batchExecutionBlocked } = require('./batch-state');
+const { isAdoptedTask }=require('./adoption-context');
 
 const PERSISTENCE_FLAGS = [
   'statePersistencePending',
@@ -22,7 +23,7 @@ function taskStatusProjection(task, ctx = null) {
       task.cancelPersistencePending?.previousStatus || status;
     if (!ACTIVE_STATUSES.has(status)) status = 'executing';
   }
-  const projection = { status };
+  const projection = { status,...(isAdoptedTask(task)?{adoptedCurrent:true}:{}) };
   for (const flag of PERSISTENCE_FLAGS) {
     if (task[flag]) projection[flag] = true;
   }

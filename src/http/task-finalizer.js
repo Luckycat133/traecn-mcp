@@ -10,6 +10,8 @@ const crypto = require('crypto');
 const { TraeCNAutomationError } = require('../cdp/errors');
 const { hasStableSubmissionBinding } = require('./task-lifecycle-guards');
 const { interactionContentFingerprint } = require('./interaction-checkpoint');
+const { isAdoptedTask,verifyAdoptionBinding }=require('./adoption-context');
+const {captureUiOwner}=require('./ui-turn-ownership');
 
 async function finalizeBackgroundTask(ctx, taskId, task, status, payload = {}) {
   if (ctx._shutdownInProgress) return false;
@@ -124,7 +126,7 @@ async function commitBackgroundTaskState(ctx, taskId, task, status, payload = {}
 
   const acknowledgedCancellation = status==='cancelled' && task.cancelRequested===true &&
     previousStatus==='executing' && task.submittedToTrae===true;
-  if (acknowledgedCancellation && (task.legacyDirect || task.legacySoloSubmission) && !hasStableSubmissionBinding(task) &&
+  if (acknowledgedCancellation && (task.legacyDirect || task.legacySoloSubmission || isAdoptedTask(task)) && !hasStableSubmissionBinding(task) &&
       !Object.prototype.hasOwnProperty.call(task,'stopResult')) {
     // Local cancellation is durable, but a missing native identity is not
     // authority to stop whichever conversation happens to be visible.
@@ -150,7 +152,15 @@ async function commitBackgroundTaskState(ctx, taskId, task, status, payload = {}
   }
   const stopNative = async () => {
     try {
-      const result = await ctx.driver.stopGeneration(task.soloChat?.sessionId);
+      let result;
+      if(isAdoptedTask(task)) {
+        const owner=captureUiOwner(ctx);
+        try {
+          const observed=await verifyAdoptionBinding(ctx,task,owner);
+          result=await owner.call('stopGeneration',task.soloChat?.sessionId,
+            observed?.promptText?{expectedPrompt:observed.promptText}:undefined);
+        }finally{owner.dispose();}
+      } else result=await ctx.driver.stopGeneration(task.soloChat?.sessionId);
       if (!ctx._shutdownInProgress) task.stopResult = result;
     } catch (error) {
       if (!ctx._shutdownInProgress) task.stopResult = { success: false, error: error.message };

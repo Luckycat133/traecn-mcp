@@ -7,8 +7,8 @@ const {activeSessionMatches}=require('./interaction-dom-binding');
 
 /** One page-side observation supplies both the gate's evidence and the
  * exact actionable element; no coordinate from a previous probe is clicked. */
-function inspectReviewGate(expectedSessionId,matchesSession,request=null) {
-  if(!matchesSession(expectedSessionId))return {awaitingReview:false,observationConfirmed:false,transient:true,error:'Active conversation changed'};
+function inspectReviewGate(expectedSessionId,matchesSession,request=null,expectedPrompt=null) {
+  if(!matchesSession(expectedSessionId,expectedPrompt))return {awaitingReview:false,observationConfirmed:false,transient:true,error:'Active conversation changed'};
   const textOf=value=>String(value || '').trim().replace(/\s+/g,' ');
   const visible=node=>{
     if(!node || node.offsetParent===null)return false;
@@ -64,9 +64,9 @@ function sameGate(left,right) {
   return left.awaitingReview===right.awaitingReview && left.reviewCount===right.reviewCount &&
     left.keepAll?.text===right.keepAll?.text && left.revertAll?.text===right.revertAll?.text;
 }
-function gateExpression(expectedSessionId,request=null) {
+function gateExpression(expectedSessionId,request=null,expectedPrompt=null) {
   return '('+inspectReviewGate.toString()+')('+safeJsValue(expectedSessionId || null)+','+
-    activeSessionMatches.toString()+','+safeJsValue(request)+')';
+    activeSessionMatches.toString()+','+safeJsValue(request)+','+JSON.stringify(expectedPrompt)+')';
 }
 function unknownGate(error) {
   return {awaitingReview:false,observationConfirmed:false,transient:true,taskCompleted:false,waitingToSend:false,
@@ -74,7 +74,7 @@ function unknownGate(error) {
 }
 async function checkTaskReviewGate(driver,options={}) {
   try{
-    const reply=await driver.client.send('Runtime.evaluate',{expression:gateExpression(options.expectedSessionId),returnByValue:true});
+    const reply=await driver.client.send('Runtime.evaluate',{expression:gateExpression(options.expectedSessionId,null,options.expectedPrompt),returnByValue:true});
     const gate=reply?.result?.value;
     return !reply?.exceptionDetails && confirmedReviewGateObservation(gate)?gate:
       unknownGate(gate?.error || 'Native review controls could not be observed');
@@ -89,7 +89,7 @@ async function resolveTaskReviewGate(driver,preferredAction='keep_all',options={
   try{
     if(!['keep_all','keep','discard_all','revert_all','discard'].includes(preferredAction))return failed('invalid_review_action');
     if(!canProceed())return failed('review_action_abandoned');
-    const gate=await driver.checkTaskReviewGate({expectedSessionId:options.expectedSessionId});
+    const gate=await driver.checkTaskReviewGate({expectedSessionId:options.expectedSessionId,...(options.expectedPrompt?{expectedPrompt:options.expectedPrompt}:{})});
     if(!confirmedReviewGateObservation(gate))return failed('review_observation_unconfirmed');
     if(options.expectedGate && !sameGate(gate,options.expectedGate))return failed('review_gate_changed');
     if(!gate.awaitingReview)return failed('no_review_gate');
@@ -98,7 +98,7 @@ async function resolveTaskReviewGate(driver,preferredAction='keep_all',options={
     if(!canProceed())return failed('review_action_abandoned');
     actionDispatched=true;
     const reply=await driver.client.send('Runtime.evaluate',{
-      expression:gateExpression(options.expectedSessionId,{action,fingerprint:gate.fingerprint || null}),returnByValue:true
+      expression:gateExpression(options.expectedSessionId,{action,fingerprint:gate.fingerprint || null},options.expectedPrompt),returnByValue:true
     });
     const click=reply?.result?.value;
     if(!reply?.exceptionDetails && click?.clicked===false) {
@@ -108,7 +108,7 @@ async function resolveTaskReviewGate(driver,preferredAction='keep_all',options={
     for(let attempt=0;attempt<12;attempt++) {
       await sleep(Math.max(driver.config?.postActionDelayMs || 0,250));
       if(!canProceed())return failed('review_action_abandoned');
-      const after=await driver.checkTaskReviewGate({expectedSessionId:options.expectedSessionId});
+      const after=await driver.checkTaskReviewGate({expectedSessionId:options.expectedSessionId,...(options.expectedPrompt?{expectedPrompt:options.expectedPrompt}:{})});
       if(!canProceed())return failed('review_action_abandoned');
       if(!confirmedReviewGateObservation(after))continue;
       if(after.awaitingReview===false)return {success:true,action:preferredAction,actionDispatched,reviewCount:gate.reviewCount,

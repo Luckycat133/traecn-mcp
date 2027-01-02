@@ -26,6 +26,7 @@ const dom = require('../browser-dom');
 const { TraeCNAutomationError } = require('../errors');
 const { sleep, safeJsValue } = require('../../shared/utils');
 const { SIDEBAR_ROWS_EXPRESSION } = require('./solo-chat-helpers');
+const { activeSessionMatches } = require('./interaction-dom-binding');
 
 function jsStringLiteral(value) {
   return JSON.stringify(String(value || ''))
@@ -289,7 +290,8 @@ async function sendMessage(driver, text, {check,expectedSessionId} = {}) {
   }
 }
 
-function standaloneStopState(expectedSessionId, click) {
+function standaloneStopState(expectedSessionId, click, expectedPrompt, matchesSession) {
+  if (expectedPrompt && !matchesSession(expectedSessionId, expectedPrompt)) return { state: 'active_request_mismatch' };
   const active = document.querySelector('.task-list-panel .taskItem.taskItemSelected')?.closest('[data-session-id]');
   const sessionId = active?.getAttribute('data-session-id');
   if (!sessionId || (expectedSessionId && expectedSessionId !== sessionId)) {
@@ -305,20 +307,21 @@ function standaloneStopState(expectedSessionId, click) {
   return { state: 'clicked', sessionId };
 }
 
-async function stopGeneration(driver, expectedSessionId) {
+async function stopGeneration(driver, expectedSessionId, options = {}) {
   if (!driver.client || typeof driver.client.send !== 'function') {
     return { success: false, reason: 'no_cdp_client' };
   }
   if (driver.traeAdapter?.environment?.target?.workspaceKind === 'agent') {
-    const before = await dom.evaluate(driver.client, standaloneStopState, [expectedSessionId || null, true]);
-    if (before.state !== 'clicked') return { success: false, reason: before.state };
-    const confirmed = await driver._waitForExpression(
-      '(' + standaloneStopState.toString() + ')(' + safeJsValue(before.sessionId) + ', false).state === "stop_button_not_found"',
-      3500, 150
-    );
+    const expression=(sessionId,click)=>'('+standaloneStopState.toString()+')('+safeJsValue(sessionId || null)+','+click+','+
+      JSON.stringify(options.expectedPrompt || null)+','+activeSessionMatches.toString()+')';
+    const beforeResult=await driver.client.send('Runtime.evaluate',{expression:expression(expectedSessionId,true),returnByValue:true,awaitPromise:true});
+    const before=beforeResult?.result?.value;
+    if (beforeResult?.exceptionDetails || before?.state !== 'clicked') return { success: false, reason: before?.state || 'stop_unconfirmed' };
+    const confirmed = await driver._waitForExpression(expression(before.sessionId,false)+'.state === "stop_button_not_found"',3500,150);
     return confirmed ? { success: true, reason: 'generation_stopped' }
       : { success: false, reason: 'stop_not_confirmed' };
   }
+  if(options.expectedPrompt)return {success:false,reason:'native_request_mismatch'};
   const result = await driver.client.send('Runtime.evaluate', {
     expression: `
       (function() {

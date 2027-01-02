@@ -173,8 +173,12 @@ class DomDriver {
    * Query the IDE chat panel for task state.
    * Used instead of _queryTaskSidebar() in IDE mode.
    */
-  async _queryIdeTaskPanel(skipText) {
-    return panelModule._queryIdeTaskPanel(this, skipText);
+  async _queryIdeTaskPanel(skipText, options) {
+    return panelModule._queryIdeTaskPanel(this, skipText, options);
+  }
+
+  async getAdoptableTurn(expectedSessionId) {
+    return panelModule.getAdoptableTurn(this, expectedSessionId);
   }
 
   _extractLatestIdeAssistantState(panelState, skipText, options) {
@@ -253,8 +257,8 @@ class DomDriver {
     return messagingModule.sendMessage(this, text, options);
   }
 
-  async stopGeneration(expectedSessionId) {
-    return messagingModule.stopGeneration(this, expectedSessionId);
+  async stopGeneration(expectedSessionId, options) {
+    return messagingModule.stopGeneration(this, expectedSessionId, options);
   }
 
   // ── Core polling ───────────────────────────────────────────────────────
@@ -386,12 +390,12 @@ class DomDriver {
 
   static KNOWN_MODELS = modelModule.KNOWN_MODELS;
 
-  async checkQueueStatus(timeoutMs = 5000) {
-    return modelModule.checkQueueStatus(this, timeoutMs);
+  async checkQueueStatus(timeoutMs = 5000, options) {
+    return modelModule.checkQueueStatus(this, timeoutMs, options);
   }
 
-  async _checkQueueStatusRaw() {
-    return modelModule._checkQueueStatusRaw(this);
+  async _checkQueueStatusRaw(options) {
+    return modelModule._checkQueueStatusRaw(this, options);
   }
 
   async getCurrentModel() {

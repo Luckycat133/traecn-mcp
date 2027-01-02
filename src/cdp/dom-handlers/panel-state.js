@@ -5,7 +5,7 @@ const { safeJsValue } = require('../../shared/utils');
 /**
  * Query the chat panel or the standalone Agent's latest turn for task state.
  */
-async function _queryIdeTaskPanel(driver, skipText, options = {}) {
+async function readIdeTaskPanel(driver) {
   const safePanelSels = driver.config.ideTaskPanelSelectors.map(s => safeJsValue(s));
   const standalone = driver.traeAdapter?.environment?.target?.workspaceKind === 'agent';
 
@@ -114,9 +114,33 @@ async function _queryIdeTaskPanel(driver, skipText, options = {}) {
     returnByValue: true
   });
 
-  const panelState = result.result?.value;
+  return result?.exceptionDetails ? null : result?.result?.value || null;
+}
+
+/** Recover the actual latest submitted user body, not the sidebar title or
+ * the operator's optional label. Standalone Agent uses a unique latest turn
+ * and native user-message body. No guessed identity is returned for drafts,
+ * ambiguous rows, legacy panels, or unavailable DOM observations. */
+async function getAdoptableTurn(driver, expectedSessionId) {
+  if (driver.traeAdapter?.environment?.target?.workspaceKind !== 'agent' || !expectedSessionId) return null;
+  const panel = await readIdeTaskPanel(driver);
+  if (!panel?.standalone || panel.sessionId !== expectedSessionId || !Array.isArray(panel.turns)) return null;
+  const users = panel.turns.filter(turn => String(turn.className || '').split(/\s+/).includes('turn__user-message'));
+  const promptText = users.length === 1 && typeof users[0].nativeUserText === 'string' ? users[0].nativeUserText.trim() : '';
+  if (!promptText) return null;
+  const following = panel.turns.slice(panel.turns.indexOf(users[0]) + 1);
+  const replies = following.filter(turn => String(turn.className || '').split(/\s+/).includes('turn__agent-message'));
+  return { sessionId: panel.sessionId, promptText,
+    completed: panel.taskInProgress !== true && replies.some(turn => turn.taskComplete === true),
+    interrupted: replies.some(turn => turn.interrupted === true) };
+}
+
+async function _queryIdeTaskPanel(driver, skipText, options = {}) {
+  const standalone = driver.traeAdapter?.environment?.target?.workspaceKind === 'agent';
+  const panelState = await readIdeTaskPanel(driver);
   if (!standalone) return _extractLatestIdeAssistantState(panelState, skipText, options);
-  const normalize = text => String(text || '').replace(/\s+/g, ' ').trim();
+  const normalize = options.exactExpectedTask === true ? text => String(text || '').trim()
+    : text => String(text || '').replace(/\s+/g, ' ').trim();
   const userMessages = (panelState?.turns || []).filter(turn => turn.className.split(/\s+/).includes('turn__user-message'));
   const expectedTask = normalize(options.expectedTask);
   const latestUser = userMessages.length === 1 ? userMessages[0] : null;
@@ -316,4 +340,4 @@ function _isModelErrorResponseText(text) {
   ].some(signal => normalized.toLowerCase().includes(signal.toLowerCase()));
 }
 
-module.exports = { _queryIdeTaskPanel, _extractLatestIdeAssistantState, _isIncompleteResponseText, _isModelErrorResponseText };
+module.exports = { _queryIdeTaskPanel, getAdoptableTurn, _extractLatestIdeAssistantState, _isIncompleteResponseText, _isModelErrorResponseText };

@@ -7,8 +7,8 @@
  */
 
 /* global document, window */
-function activeSessionMatches(expectedSessionId) {
-  if (!expectedSessionId) return true;
+function activeSessionMatches(expectedSessionId, expectedPrompt) {
+  if (!expectedSessionId) return !expectedPrompt;
   const sidebar = document.querySelector('.soloaisidebar, .task-list-panel');
   if (!sidebar) return false;
   const standalone = String(sidebar.className || '').split(/\s+/).includes('task-list-panel');
@@ -20,7 +20,19 @@ function activeSessionMatches(expectedSessionId) {
     return /(?:^|[\s_-])(?:active|selected|current|focus)(?:$|[\s_-])/i.test(String(row.className || ''))
       || row.getAttribute('aria-selected') === 'true';
   });
-  return active.length === 1 && active[0].getAttribute('data-session-id') === expectedSessionId;
+  if (active.length !== 1 || active[0].getAttribute('data-session-id') !== expectedSessionId) return false;
+  if (expectedPrompt === undefined || expectedPrompt === null) return true;
+  // An adopted native request also owns the exact latest submitted user
+  // body. Session identity alone cannot authorize a later turn in the same
+  // chat. Read it synchronously inside the actual decision/stop operation.
+  if (!standalone || typeof expectedPrompt !== 'string' || !expectedPrompt.trim()) return false;
+  const turns = Array.from(document.querySelectorAll('.turn.turn--last')).filter(turn => turn.offsetParent !== null);
+  if (turns.length !== 1) return false;
+  const users = Array.from(turns[0].querySelectorAll('.turn__user-message[data-role="user"]'))
+    .filter(user => user.offsetParent !== null && user.closest('.turn') === turns[0]);
+  if (users.length !== 1) return false;
+  const bodies = Array.from(users[0].querySelectorAll('.user-message__text-content')).filter(body => body.offsetParent !== null);
+  return bodies.length === 1 && String(bodies[0].innerText || bodies[0].textContent || '').trim() === expectedPrompt.trim();
 }
 
 function inspectInlineCommandCard(card, excludedSelector, buttonSelector) {

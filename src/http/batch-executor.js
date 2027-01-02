@@ -7,6 +7,9 @@
  */
 
 const { safeErrorMessage } = require('./error-mapping');
+const { isAdoptedTask }=require('./adoption-context');
+const { resultBelongsToSubmittedTask }=require('./solo-ownership');
+const { NATIVE_TURN_OWNERSHIP }=require('../cdp/dom-handlers/response-collection');
 const { TERMINAL_ITEM_STATUSES, FLAGS, projectCounts, pruneBatches, batchExecutionBlocked, batchStoreBlocked, persistBatchState, batchStoreError } = require('./batch-state');
 
 const DEFAULT_MODEL_PROBE_INTERVAL_MS = 60000;
@@ -436,6 +439,8 @@ class BatchExecutor {
   }
 
   _isReviewableTaskResult(result, task = null) {
+    if(isAdoptedTask(task) && task.adoption?.scope==='native-turn' &&
+        (result?.stable!==true || !resultBelongsToSubmittedTask(result,task)))return false;
     if (!result || result.interactionObservationPending || result.streaming || result.truncated || result.modelError || result.interrupted) {
       return false;
     }
@@ -449,6 +454,8 @@ class BatchExecutor {
   }
 
   _isSuccessfulTaskResult(result, task = null) {
+    if(isAdoptedTask(task) && task.adoption?.scope==='native-turn' &&
+        (result?.stable!==true || !resultBelongsToSubmittedTask(result,task)))return false;
     if (
       !result ||
       result.reviewGatePending ||
@@ -486,7 +493,9 @@ class BatchExecutor {
 
   _isEchoedTaskResult(result, task = null) {
     const text = typeof result?.text === 'string' ? result.text : '';
-    const taskText = typeof task?.task === 'string' ? task.task : '';
+    // An adoption label is not the sent prompt and cannot identify its echo.
+    const taskText = isAdoptedTask(task) ? (result?.[NATIVE_TURN_OWNERSHIP]?.taskText || '')
+      : typeof task?.task === 'string' ? task.task : '';
     if (text.length < 40 || taskText.length < 40) return false;
 
     const normalize = (value) =>

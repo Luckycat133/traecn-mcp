@@ -9,6 +9,7 @@ const { NATIVE_TURN_OWNERSHIP } = require('../cdp/dom-handlers/response-collecti
 const { TraeCNAutomationError } = require('../cdp/errors');
 const { isInactiveBackgroundTask } = require('./task-lifecycle-guards');
 const { uiError } = require('./ui-turn-ownership');
+const { isAdoptedTask,validAdoptionBinding,promptDigest } = require('./adoption-context');
 
 function normalizeSoloChatTarget(value = {}) {
   if (!value || typeof value !== 'object') return null;
@@ -147,8 +148,17 @@ function taskOwnershipSignals(task) {
 function resultBelongsToSubmittedTask(result, task) {
   if (!task || task.submittedToTrae !== true) return true;
   const text = String(result?.text || '');
-  if (!text.trim()) return true;
+  if (!text.trim() && !isAdoptedTask(task)) return true;
   const native = result?.[NATIVE_TURN_OWNERSHIP];
+  if (isAdoptedTask(task)) {
+    if (!validAdoptionBinding(task)) return false;
+    // A caller's adoption label is not the prompt that Trae executed. Native
+    // standalone success requires its actual finish-turn receipt. Legacy
+    // surfaces are checked by the live adoption context at collection time.
+    if (task.adoption.scope!=='native-turn' || result?.stable!==true || result?.needsApproval) return true;
+    return Boolean(native?.sessionId===task.soloChat.sessionId && typeof native.taskText==='string' &&
+      promptDigest(native.taskText)===task.adoption.promptDigest);
+  }
   const normalize = (value) =>
     String(value || '')
       .replace(/\s+/g, ' ')

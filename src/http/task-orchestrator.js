@@ -7,6 +7,7 @@ const { TraeCNAutomationError } = require('../cdp/errors');
 const { resolveQueueWaitDeadlines } = require('./queue-wait-policy');
 const { batchChildTaskId } = require('./batch-state');
 const { normalizeSoloChatTarget: normalizeNativeTarget } = require('./solo-ownership');
+const { validAdoptionBinding } = require('./adoption-context');
 
 /**
  * Owns construction and durable acceptance of a background task.
@@ -57,13 +58,19 @@ class TaskOrchestrator {
     this.taskStoreUnavailable = taskStoreUnavailable;
   }
 
-  createQueuedTask(body = {}, queueStatus = {}, { deferPersistence = false, batchOwner = null, legacySessionSubmission = false, legacyDirect = false, legacySoloSubmission = false, initialModelProbe = null } = {}) {
+  createQueuedTask(body = {}, queueStatus = {}, { deferPersistence = false, batchOwner = null, legacySessionSubmission = false, legacyDirect = false, legacySoloSubmission = false, initialModelProbe = null, adoption = null, submittedAt = null } = {}) {
     if (this.isGenericQueueProbeTask(body && body.task)) {
       throw TraeCNAutomationError.invalidInput(
         'task',
         '[generic queue probe]',
         'generic_queue_probe_task_rejected'
       );
+    }
+
+    if (adoption && (deferPersistence || legacyDirect || legacySoloSubmission || batchOwner ||
+        !validAdoptionBinding({ adoption, soloChat: this._soloChatTargetForRequest(body) }) ||
+        !Number.isFinite(submittedAt) || submittedAt <= 0)) {
+      throw Object.assign(new Error('Invalid existing-request adoption binding'), { code: 'INVALID_ADOPTION_BINDING' });
     }
 
     const ownedKey = typeof body.idempotencyKey === 'string' ? body.idempotencyKey.trim() : '';
@@ -90,7 +97,7 @@ class TaskOrchestrator {
         ? body.projectPath.trim()
         : null;
     const metadata = {
-      source: 'delegate_async', projectPath, reviewRequired, autoContinue,
+      source: adoption ? 'adopt_current' : 'delegate_async', projectPath, reviewRequired, autoContinue,
       followupCount: followupTasks.length, notifyUrl: body.notifyUrl || null,
       autoApproveDialog, fallbackModels,
       ...(batchOwner ? { batchOwner } : {})
@@ -129,7 +136,11 @@ class TaskOrchestrator {
       sessionId:
         typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : null,
       ...(legacySessionSubmission && body.sessionId ? {legacySessionSubmission:true} : {}),
-      ...(legacyDirect ? {legacyDirect:true} : {}),
+      // The previous reader also recognizes legacyDirect's no-resubmit
+      // policy. Retain that conservative compatibility bit on adoption;
+      // the versioned adoption binding owns the new context semantics.
+      ...(legacyDirect || adoption ? {legacyDirect:true} : {}),
+      ...(adoption ? { adoption: { ...adoption } } : {}),
       // A synchronous Solo send is admitted directly into its conservative
       // native-dispatch checkpoint. There is no recoverable queued window
       // in which another worker can send it before the originating request.
@@ -154,7 +165,7 @@ class TaskOrchestrator {
         body.desiredMode === 'solo' || body.desiredMode === 'ide' ? body.desiredMode : null,
       newConversation: body.newConversation !== false,
       ...(batchOwner ? { batchOwner: { ...batchOwner } } : {}),
-      status: legacySoloSubmission ? 'executing' : 'queued',
+      status: legacySoloSubmission || adoption ? 'executing' : 'queued',
       createdAt: now,
       deadline,
       maxDeadline,
@@ -167,9 +178,10 @@ class TaskOrchestrator {
       completionChecks,
       autoApproveDialog,
       notifyUrl: typeof body.notifyUrl === 'string' ? body.notifyUrl : null,
-      submittedToTrae: false,
-      submittedAt: null,
-      queueState: legacySoloSubmission || queueStatus.running ? 'running' : 'queued',
+      submittedToTrae: Boolean(adoption),
+      submittedAt: adoption ? submittedAt : null,
+      queueState: legacySoloSubmission || queueStatus.running ? 'running' : adoption && !queueStatus.queued ? 'submitted' : 'queued',
+      ...(adoption ? { queueCanSubmit: queueStatus.canSubmit === true } : {}),
       queuePosition: queueStatus.queuePosition || queueStatus.position || null,
       currentModel: queueStatus.currentModel || null,
       queueEstimatedWait: queueStatus.queueEstimatedWait || null,
@@ -186,8 +198,9 @@ class TaskOrchestrator {
       nextTaskId: null,
     };
 
-    if (!existingHistory?.steps?.some(step=>step.action==='queued')) this.taskHistoryStore.recordStep(historyTaskId, 'queued', {
+    if (!existingHistory?.steps?.some(step=>step.action==='queued')) this.taskHistoryStore.recordStep(historyTaskId, adoption ? 'adopted_current' : 'queued', {
       details: {
+        ...(adoption ? { soloChat: task.soloChat, submittedAt } : {}),
         queueState: task.queueState,
         queuePosition: queueStatus.queuePosition || queueStatus.position || null,
         queueMessage: task.queueMessage,

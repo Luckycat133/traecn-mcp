@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const { HttpError } = require('./request-gate');
 const { batchExecutionBlocked } = require('./batch-state');
 const { captureUiOwner } = require('./ui-turn-ownership');
+const { isAdoptedTask,verifyAdoptionBinding }=require('./adoption-context');
 
 const reviewClaims = new WeakSet();
 const ATTENTION_FLAGS = ['statePersistencePending', 'cancelPersistencePending',
@@ -147,14 +148,14 @@ function sameInteractionContext(left,right) {
 // A native dialog is evidence only for the same mounted conversation and
 // attachment before AND after the observation. The expectedSessionId is
 // also enforced at the DOM read/click boundary by the real driver.
-async function observeInteraction(ctx,{driver=ctx.driver,check=()=>{}}={},expectedContext) {
+async function observeInteraction(ctx,{driver=ctx.driver,check=()=>{},expectedPrompt}={},expectedContext) {
   const context=await currentInteractionContext(ctx,{driver,check});
   check();
   if(expectedContext && !sameInteractionContext(expectedContext,context))throw conflict();
   if(!ctx.mockBridge && ctx.traeTarget?.workspaceKind==='agent' && !context.activeSessionId) {
     throw conflict('The original standalone Agent conversation could not be verified.');
   }
-  const dialog=await driver.checkForApprovalDialog(context.activeSessionId?{expectedSessionId:context.activeSessionId}:undefined);
+  const dialog=await driver.checkForApprovalDialog(context.activeSessionId?{expectedSessionId:context.activeSessionId,...(expectedPrompt?{expectedPrompt}:{})}:undefined);
   check();
   const after=await currentInteractionContext(ctx,{driver,check});
   if(!sameInteractionContext(context,after))throw conflict('The native conversation changed during dialog observation.');
@@ -403,7 +404,9 @@ async function reconcilePendingInteraction(ctx, taskId, task, ensureConnected) {
     const nativeOwner=captureUiOwner(ctx);
     try {
       if(typeof nativeOwner.view.checkForApprovalDialog!=='function')return false;
-      const {dialog,context}=await observeInteraction(ctx,{driver:nativeOwner.view,check:nativeOwner.check});
+      const adoptedTurn=isAdoptedTask(task)?await verifyAdoptionBinding(ctx,task,nativeOwner):null;
+      const {dialog,context}=await observeInteraction(ctx,{driver:nativeOwner.view,check:nativeOwner.check,expectedPrompt:adoptedTurn?.promptText});
+      if(adoptedTurn)await verifyAdoptionBinding(ctx,task,nativeOwner);
       nativeOwner.check();
       if (!currentTask(ctx,owner,marker) || context.activeSessionId!==nativeId ||
           !confirmedDialogObservation(dialog) || dialog.needsApproval!==false) return false;
