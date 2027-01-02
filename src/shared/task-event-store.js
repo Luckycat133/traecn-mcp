@@ -56,6 +56,7 @@ class TaskEventStore extends SnapshotStore {
     this.lastLoadError = null;
     this.lastRecovery = null;
     this.emitter = new EventEmitter();
+    this._committedObservers = new Set();
     this._waiters = new Set();
     this._wakeWaiters = () => {
       for (const finish of Array.from(this._waiters)) finish();
@@ -216,8 +217,30 @@ class TaskEventStore extends SnapshotStore {
       return { ok: false, operation: null };
     }
     this._pendingSnapshot = null;
-    if (pending.operation.kind === 'append') this.emitter.emit('append');
+    if (pending.operation.kind === 'append') this._publishCommittedAppend(pending.operation.event);
     return { ok: true, operation: pending.operation };
+  }
+
+  // Observers are best-effort, read-only projections of a committed receipt,
+  // separate from the existing append signal used by waiting HTTP clients.
+  // Do not expose prompt/result content or change the persisted event shape.
+  subscribeCommitted(observer) {
+    if (typeof observer !== 'function') return ()=>{};
+    this._committedObservers.add(observer);
+    return ()=>this._committedObservers.delete(observer);
+  }
+
+  _publishCommittedAppend(event) {
+    if (this._committedObservers.size) {
+      const receipt = Object.freeze({
+        eventId:event.eventId, taskId:event.taskId, type:event.type,
+        status:event.status, terminal:event.terminal
+      });
+      for (const observer of Array.from(this._committedObservers)) {
+        try { observer(receipt); } catch { /* telemetry must not affect the durable append */ }
+      }
+    }
+    this.emitter.emit('append');
   }
 
   _eventFromInput(input, eventId, createdAt) {
@@ -257,7 +280,7 @@ class TaskEventStore extends SnapshotStore {
       this.events.splice(0, this.events.length - this.maxEvents);
     }
     if (!this._commitMutation(previous, { kind: 'append', event })) return null;
-    this.emitter.emit('append');
+    this._publishCommittedAppend(event);
     return event;
   }
 

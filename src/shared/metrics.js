@@ -2,13 +2,16 @@
 
 const crypto = require('crypto');
 const { getEnvWithFallback } = require('./utils');
+const { eventSequence } = require('./task-event-cursor');
+const { instrumentHttpResponse } = require('./http-metrics-observation');
 
 function getHistogramBuckets() {
   return [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000];
 }
 
 function metricHeader(name, help, type) {
-  return [`# HELP ${name} ${help}`, `# TYPE ${name} ${type}`];
+  const safeHelp = String(help).replace(/\\/g,'\\\\').replace(/\r\n|\r|\n/g,'\\n');
+  return [`# HELP ${name} ${safeHelp}`, `# TYPE ${name} ${type}`];
 }
 
 function renderSamples(lines, name, values) {
@@ -22,7 +25,7 @@ function labelKey(names, labels) {
   if (names.length === 0) return '_total';
   const parts = [];
   for (const name of names) {
-    const value = String(labels[name] ?? 'unknown')
+    const value = String(labels?.[name] ?? 'unknown')
       .replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n');
     parts.push(`${name}="${value}"`);
   }
@@ -33,7 +36,7 @@ class ScalarMetric {
   constructor(name, help, labels = []) {
     this.name = name;
     this.help = help;
-    this.labels = labels;
+    this.labels = Object.freeze([...labels]);
     this.values = new Map();
   }
 
@@ -46,13 +49,16 @@ class ScalarMetric {
   }
 
   _add(value, labels) {
+    if (!Number.isFinite(value)) return false;
     const key = this._labelKey(labels);
-    const current = this.values.get(key) || 0;
-    this.values.set(key, current + value);
+    const next = (this.values.get(key) ?? 0) + value;
+    if (!Number.isFinite(next)) return false;
+    this.values.set(key, next);
+    return true;
   }
 
   get(labels = {}) {
-    return this.values.get(this._labelKey(labels)) || 0;
+    return this.values.get(this._labelKey(labels)) ?? 0;
   }
 
   getAll() {
@@ -76,7 +82,7 @@ class ScalarMetric {
 
 class Counter extends ScalarMetric {
   incBy(value, labels = {}) {
-    this._add(value, labels);
+    return Number.isFinite(value) && value >= 0 ? this._add(value, labels) : false;
   }
 
   toPrometheus() {
@@ -86,13 +92,13 @@ class Counter extends ScalarMetric {
 
 class Gauge extends ScalarMetric {
   set(value, labels = {}) {
+    if (!Number.isFinite(value)) return false;
     this.values.set(this._labelKey(labels), value);
+    return true;
   }
 
   dec(labels = {}) {
-    const key = this._labelKey(labels);
-    const current = this.values.get(key) || 0;
-    this.values.set(key, current - 1);
+    return this._add(-1,labels);
   }
 
   toPrometheus() {
@@ -104,11 +110,12 @@ class Histogram {
   constructor(name, help, buckets = getHistogramBuckets(), labels = []) {
     this.name = name;
     this.help = help;
-    this.buckets = buckets;
-    this.labels = labels;
+    this.buckets = Object.freeze([...new Set(buckets.filter(Number.isFinite))].sort((a,b)=>a-b));
+    this.labels = Object.freeze([...labels]);
     this.counts = new Map();
     this.sums = new Map();
     this.totalCounts = new Map();
+    this.aggregate = { count:0,sum:0,buckets:new Map(this.buckets.map(bound=>[bound,0])) };
   }
 
   _labelKey(labels) {
@@ -116,69 +123,67 @@ class Histogram {
   }
 
   observe(value, labels = {}) {
+    if (!Number.isFinite(value)) return false;
     const key = this._labelKey(labels);
+    const count = (this.totalCounts.get(key) ?? 0) + 1;
+    const sum = (this.sums.get(key) ?? 0) + value;
+    const aggregateCount = this.aggregate.count + 1;
+    const aggregateSum = this.aggregate.sum + value;
+    if (!Number.isSafeInteger(count) || !Number.isSafeInteger(aggregateCount) ||
+        !Number.isFinite(sum) || !Number.isFinite(aggregateSum)) return false;
 
     let bucketCounts = this.counts.get(key);
     if (!bucketCounts) {
-      bucketCounts = new Map();
-      this.counts.set(key, bucketCounts);
-      this.sums.set(key, 0);
-      this.totalCounts.set(key, 0);
-      for (const bucket of this.buckets) {
-        bucketCounts.set(bucket, 0);
-      }
+      bucketCounts = new Map(this.buckets.map(bucket=>[bucket,0]));
+      this.counts.set(key,bucketCounts);
     }
 
     for (const bucket of this.buckets) {
       if (value <= bucket) {
-        bucketCounts.set(bucket, bucketCounts.get(bucket) + 1);
+        bucketCounts.set(bucket,bucketCounts.get(bucket)+1);
+        this.aggregate.buckets.set(bucket,this.aggregate.buckets.get(bucket)+1);
       }
     }
-
-    this.sums.set(key, this.sums.get(key) + value);
-    this.totalCounts.set(key, this.totalCounts.get(key) + 1);
+    this.sums.set(key,sum);
+    this.totalCounts.set(key,count);
+    this.aggregate.count = aggregateCount;
+    this.aggregate.sum = aggregateSum;
+    return true;
   }
 
   get(labels = {}) {
     const key = this._labelKey(labels);
     return {
-      count: this.totalCounts.get(key) || 0,
-      sum: this.sums.get(key) || 0,
+      count: this.totalCounts.get(key) ?? 0,
+      sum: this.sums.get(key) ?? 0,
       buckets: this.counts.has(key)
         ? Object.fromEntries(this.counts.get(key))
         : Object.fromEntries(this.buckets.map(b => [b, 0]))
     };
   }
 
-  // /metrics.json exposes a single summary across all labeled duration series.
+  // Both scrape formats use the same accepted observations across labels.
   getAggregate() {
-    const buckets = Object.fromEntries(this.buckets.map(bound => [bound, 0]));
-    let count = 0;
-    let sum = 0;
-    for (const [key, observations] of this.counts) {
-      count += this.totalCounts.get(key);
-      sum += this.sums.get(key);
-      for (const [bound, n] of observations) buckets[bound] += n;
-    }
-    return { count, sum, buckets };
+    return {count:this.aggregate.count,sum:this.aggregate.sum,buckets:Object.fromEntries(this.aggregate.buckets)};
   }
 
   getPercentile(labels = {}, percentile) {
+    if (!Number.isFinite(percentile) || percentile < 0 || percentile > 1) return null;
     const data = this.get(labels);
-    if (data.count === 0) return 0;
-    const targetCount = Math.ceil(data.count * percentile);
-    for (const [bucket, count] of Object.entries(data.buckets)) {
-      if (count >= targetCount) {
-        return parseFloat(bucket);
-      }
+    if (!data.count) return 0; // legacy empty-series convention
+    const targetCount = Math.max(1,Math.ceil(data.count * percentile));
+    for (const bound of this.buckets) {
+      if (data.buckets[bound] >= targetCount) return bound;
     }
-    return data.sum / data.count;
+    // The upper bound beyond the last finite bucket is +Inf, not the mean.
+    return Infinity;
   }
 
   reset() {
     this.counts.clear();
     this.sums.clear();
     this.totalCounts.clear();
+    this.aggregate = {count:0,sum:0,buckets:new Map(this.buckets.map(bound=>[bound,0]))};
   }
 
   toPrometheus() {
@@ -218,14 +223,14 @@ class MetricsCollector {
 
     this.httpRequestSize = new Histogram(
       `${this.prefix}_http_request_size_bytes`,
-      'HTTP request size in bytes',
+      'Observed positive HTTP request body size in bytes',
       getHistogramBuckets(),
       []
     );
 
     this.httpResponseSize = new Histogram(
       `${this.prefix}_http_response_size_bytes`,
-      'HTTP response size in bytes',
+      'Positive HTTP response body bytes handed to the HTTP response',
       getHistogramBuckets(),
       []
     );
@@ -237,18 +242,18 @@ class MetricsCollector {
 
     this.activeTasks = new Gauge(
       `${this.prefix}_active_tasks`,
-      'Number of active tasks'
+      'Number of active or unsettled tasks'
     );
 
     this.tasksTotal = new Counter(
       `${this.prefix}_tasks_total`,
-      'Total number of tasks',
+      'Newly committed terminal task outcomes observed in this process',
       ['status']
     );
 
     this.taskDuration = new Histogram(
       `${this.prefix}_task_duration_ms`,
-      'Task execution duration in milliseconds',
+      'Measured task execution duration in milliseconds',
       getHistogramBuckets(),
       ['type']
     );
@@ -267,59 +272,59 @@ class MetricsCollector {
 
     this.queueSize = new Gauge(
       `${this.prefix}_queue_size`,
-      'Current queue size',
+      'Current active task or batch count',
       ['type']
     );
 
     this.uptime = new Gauge(
       `${this.prefix}_uptime_seconds`,
-      'Process uptime in seconds'
+      'Collector uptime in seconds'
     );
 
-    this.startTime = Date.now();
-    this._updateTimer = null;
-
-    if (this.enabled) {
-      this._startUpdating();
-    }
+    this._now = options.now || (() => performance.now());
+    this._wallNow = options.wallNow || (() => Date.now());
+    this.startTime = this._wallNow();
+    this._startedAt = this._now();
+    this._taskEventBindings = new WeakMap();
+    this._taskEventReferences = new Set();
+    this._updateTimer = null; // compatibility: scrape-time uptime owns no timer
   }
 
-  _startUpdating() {
-    this._updateTimer = setInterval(() => {
-      this.uptime.set((Date.now() - this.startTime) / 1000);
-    }, 5000);
-    if (this._updateTimer.unref) {
-      this._updateTimer.unref();
-    }
+  _refreshUptime() {
+    if (!this.enabled) return;
+    try {
+      const seconds = (this._now() - this._startedAt) / 1000;
+      if (Number.isFinite(seconds)) this.uptime.set(Math.max(this.uptime.get(),seconds,0));
+    } catch { /* retain the last measured uptime */ }
   }
 
-  recordHttpRequest(method, path, statusCode, durationMs, requestSize = 0, responseSize = 0) {
+  recordHttpRequest(method, path, statusCode, durationMs, requestSize = 0, responseSize = 0,
+    {routeTemplate = false} = {}) {
     if (!this.enabled) return;
 
-    const normalizedPath = this._normalizePath(path);
+    const normalizedPath = this._normalizePath(path,routeTemplate);
     const normalizedMethod = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'].includes(method) ? method : 'OTHER';
-    this.httpRequestsTotal.inc({ method: normalizedMethod, path: normalizedPath, status: statusCode });
-    this.httpRequestDuration.observe(durationMs, { method: normalizedMethod, path: normalizedPath });
-    if (requestSize > 0) {
-      this.httpRequestSize.observe(requestSize);
+    const status = Number.isInteger(statusCode) && statusCode >= 100 && statusCode <= 599 ? statusCode : 'unknown';
+    this.httpRequestsTotal.inc({ method: normalizedMethod, path: normalizedPath, status });
+    if (Number.isFinite(durationMs) && durationMs >= 0) {
+      this.httpRequestDuration.observe(durationMs, { method: normalizedMethod, path: normalizedPath });
     }
-    if (responseSize > 0) {
-      this.httpResponseSize.observe(responseSize);
-    }
+    if (Number.isFinite(requestSize) && requestSize > 0) this.httpRequestSize.observe(requestSize);
+    if (Number.isFinite(responseSize) && responseSize > 0) this.httpResponseSize.observe(responseSize);
 
-    if (statusCode >= 400) {
+    if (status >= 400) {
       this.errorsTotal.inc({ type: 'http' });
     }
   }
 
   setActiveSessions(count) {
     if (!this.enabled) return;
-    this.activeSessions.set(count);
+    if (Number.isSafeInteger(count) && count >= 0) this.activeSessions.set(count);
   }
 
   setActiveTasks(count) {
     if (!this.enabled) return;
-    this.activeTasks.set(count);
+    if (Number.isSafeInteger(count) && count >= 0) this.activeTasks.set(count);
   }
 
   recordTaskStart() {
@@ -329,13 +334,76 @@ class MetricsCollector {
 
   recordTaskComplete(status, durationMs, type = 'delegate') {
     if (!this.enabled) return;
-    this.activeTasks.dec();
-    this.tasksTotal.inc({ status });
-    this.taskDuration.observe(durationMs, { type });
+    this.activeTasks.set(Math.max(0,this.activeTasks.get()-1));
+    this.recordTaskOutcome(status,durationMs,type);
+  }
 
-    if (status === 'error') {
-      this.errorsTotal.inc({ type: 'task' });
+  recordTaskOutcome(status, durationMs, type = 'delegate') {
+    if (!this.enabled) return;
+    this.tasksTotal.inc({ status });
+    if (Number.isFinite(durationMs) && durationMs >= 0) this.taskDuration.observe(durationMs,{type});
+    if (status === 'error') this.errorsTotal.inc({type:'task'});
+  }
+
+  /**
+   * A read-only observer of the existing committed-append signal. Never
+   * replay the archive at startup or couple telemetry to task settlement.
+   * Multiple owners of the same store share one listener and cursor.
+   */
+  observeTaskEvents(store, measuredElapsed = () => null) {
+    if (!this.enabled || !store || (typeof store.subscribeCommitted !== 'function' &&
+        typeof store.emitter?.on !== 'function')) return ()=>{};
+    const resolver = {measuredElapsed};
+    let binding = this._taskEventBindings.get(store);
+    if (!binding) {
+      binding = {sequence:store.sequence || 0,resolvers:new Set(),unsubscribe:null};
+      const listener = receipt => {
+        try {
+          const event = receipt || store.events?.at(-1);
+          const sequence = eventSequence(event?.eventId);
+          if (!sequence || sequence <= binding.sequence) return;
+          binding.sequence = sequence;
+          if (event.terminal !== true) return;
+          const status = ({
+            'task.completed':'success','task.error':'error','task.queue_timeout':'queue_timeout',
+            'task.cancelled':'cancelled','task.review_rejected':'review_rejected'
+          })[event.type];
+          const compatible = ({success:['done','completed'],error:['error','failed'],queue_timeout:['queue_timeout'],
+            cancelled:['cancelled'],review_rejected:['review_rejected']})[status];
+          if (!Array.isArray(compatible) || !compatible.includes(event.status)) return;
+          let duration = null;
+          for (const owner of binding.resolvers) {
+            try {
+              const measured = owner.measuredElapsed(event);
+              if (Number.isFinite(measured) && measured >= 0) {duration=measured;break;}
+            } catch { /* an unavailable duration does not erase an outcome */ }
+          }
+          this.recordTaskOutcome(status,duration);
+        } catch { /* never interfere with durable event delivery */ }
+      };
+      try {
+        if (typeof store.subscribeCommitted === 'function') {
+          binding.unsubscribe = store.subscribeCommitted(listener);
+        } else {
+          store.emitter.on('append',listener);
+          binding.unsubscribe = ()=>store.emitter.removeListener('append',listener);
+        }
+      } catch { return ()=>{}; }
+      this._taskEventBindings.set(store,binding);
+      // The collector must not keep retired stores alive solely to support close().
+      for (const reference of this._taskEventReferences) {
+        if (!reference.deref()) this._taskEventReferences.delete(reference);
+      }
+      binding.reference = new WeakRef(binding);
+      this._taskEventReferences.add(binding.reference);
     }
+    binding.resolvers.add(resolver);
+    return ()=>{
+      if (!binding.resolvers.delete(resolver) || binding.resolvers.size) return;
+      try { binding.unsubscribe?.(); } catch { /* best effort */ }
+      this._taskEventBindings.delete(store);
+      this._taskEventReferences.delete(binding.reference);
+    };
   }
 
   recordError(type) {
@@ -353,32 +421,47 @@ class MetricsCollector {
 
   setQueueSize(type, size) {
     if (!this.enabled) return;
-    this.queueSize.set(size, { type });
+    if (Number.isSafeInteger(size) && size >= 0) this.queueSize.set(size, { type });
   }
 
-  _normalizePath(path) {
-    return String(path || '/unmatched').split(/[?#]/, 1)[0]
-      .replace(/\/api\/sessions\/[^/]+/g, '/api/sessions/:id')
-      .replace(/\/api\/task\/[^/]+/g, '/api/task/:id')
-      .replace(/\/api\/tasks\/batch\/[^/:]+/g, '/api/tasks/batch/:id');
+  _normalizePath(path, routeTemplate = false) {
+    const value = String(path || '/unmatched').split(/[?#]/,1)[0];
+    if (routeTemplate) {
+      // Preserve existing :id dashboard series without mistaking a static
+      // route such as /api/task/adopt-current for a task identifier.
+      return value.replace(/^\/api\/sessions\/:[^/]+/,'/api/sessions/:id')
+        .replace(/^\/api\/task\/:[^/]+/,'/api/task/:id');
+    }
+    return value
+      .replace(/\/api\/sessions\/[^/]+/g,'/api/sessions/:id')
+      .replace(/\/api\/task\/[^/]+/g,'/api/task/:id')
+      .replace(/\/api\/tasks\/batch\/[^/:]+/g,'/api/tasks/batch/:id');
   }
 
   getMetrics() {
+    this._refreshUptime();
+    let timestamp = null;
+    try { timestamp = new Date(this._wallNow()).toISOString(); } catch { /* unavailable wall clock */ }
     return {
+      enabled:this.enabled,
       httpRequests: this.httpRequestsTotal.getAll(),
       httpDuration: this.httpRequestDuration.getAggregate(),
+      httpRequestSize: this.httpRequestSize.getAggregate(),
+      httpResponseSize: this.httpResponseSize.getAggregate(),
       activeSessions: this.activeSessions.get(),
       activeTasks: this.activeTasks.get(),
       tasksTotal: this.tasksTotal.getAll(),
+      taskDuration: this.taskDuration.getAggregate(),
       errorsTotal: this.errorsTotal.getAll(),
       cdpConnections: this.cdpConnections.getAll(),
       queueSize: this.queueSize.getAll(),
       uptime: this.uptime.get(),
-      timestamp: new Date().toISOString()
+      timestamp
     };
   }
 
   toPrometheus() {
+    this._refreshUptime();
     const lines = [
       this.httpRequestsTotal.toPrometheus(),
       this.httpRequestDuration.toPrometheus(),
@@ -394,7 +477,7 @@ class MetricsCollector {
       this.uptime.toPrometheus()
     ].filter(Boolean);
 
-    return lines.join('\n');
+    return lines.join('\n')+'\n';
   }
 
   toJson() {
@@ -409,14 +492,18 @@ class MetricsCollector {
     this.tasksTotal.reset();
     this.taskDuration.reset();
     this.errorsTotal.reset();
-    this.queueSize.reset();
   }
 
   close() {
-    if (this._updateTimer) {
-      clearInterval(this._updateTimer);
-      this._updateTimer = null;
+    // Observation ownership is independent of the durable event store.
+    for (const reference of this._taskEventReferences) {
+      const binding = reference.deref();
+      if (!binding) continue;
+      binding.resolvers.clear();
+      try { binding.unsubscribe?.(); } catch { /* diagnostics only */ }
     }
+    this._taskEventReferences.clear();
+    this._taskEventBindings = new WeakMap();
   }
 }
 
@@ -426,27 +513,9 @@ const globalMetrics = new MetricsCollector({
 
 function createMetricsMiddleware(collector) {
   return function metricsMiddleware(req, res, next) {
-    const startTime = Date.now();
     const requestId = req.headers['x-request-id'] || `req_${crypto.randomUUID()}`;
     req.requestId = requestId;
-
-    const originalEnd = res.end;
-    res.end = function(...args) {
-      const duration = Date.now() - startTime;
-      const statusCode = res.statusCode || 200;
-
-      collector.recordHttpRequest(
-        req.method,
-        req.url,
-        statusCode,
-        duration,
-        parseInt(req.headers['content-length'] || '0', 10),
-        parseInt(res.getHeader('content-length') || '0', 10)
-      );
-
-      return originalEnd.apply(this, args);
-    };
-
+    instrumentHttpResponse(req,res,collector);
     next();
   };
 }

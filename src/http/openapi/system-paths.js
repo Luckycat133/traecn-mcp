@@ -123,6 +123,7 @@ function buildObservabilityAndConfigPaths() {
     '/metrics.json': {
       get: {
         summary: 'Return gateway metrics as JSON for diagnostics',
+        description: 'A process-local snapshot of measured HTTP and committed task outcomes, current gauges, and monotonic uptime; disabled collection is explicit. Unknown durations are not zero-duration samples.',
         operationId: 'getMetricsJson',
         responses: {
           '200': jsonResponse('Metrics snapshot', { type: 'object' }),

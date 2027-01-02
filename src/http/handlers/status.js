@@ -40,7 +40,7 @@ function handleMetrics(req, res, ctx) {
   } catch {
     /* never fail the scrape */
   }
-  const body = globalMetrics.toPrometheus();
+  const body = (ctx.metricsCollector || globalMetrics).toPrometheus();
   res.writeHead(200, {
     'Content-Type': 'text/plain; version=0.0.4; charset=utf-8',
     'Cache-Control': 'no-store',
@@ -54,7 +54,7 @@ function handleMetricsJson(req, res, ctx) {
   } catch {
     /* never fail the scrape */
   }
-  ctx._json(req, res, globalMetrics.getMetrics());
+  ctx._json(req, res, (ctx.metricsCollector || globalMetrics).getMetrics());
 }
 
 module.exports = {

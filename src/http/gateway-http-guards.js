@@ -11,6 +11,8 @@ const { buildConfirmationPlan } = require('../shared/operation-confirmation');
 const { CONFIRMATION_ID_PATTERN, ConfirmationPlanError } = require('../shared/confirmation-intent');
 const requestContext = require('../shared/request-context');
 const { globalMetrics } = require('../shared/metrics');
+const { instrumentHttpResponse } = require('../shared/http-metrics-observation');
+const { PERSISTENCE_FLAGS } = require('./task-state-projection');
 const { secureCompare, resolveRateLimitKey } = require('./request-gate');
 const { safeRequestUrl, requestDiagnosticOptions } = require('../shared/audit-request-context');
 const { escapeLogLine, redactDiagnosticText } = require('../shared/log-sanitizer');
@@ -238,67 +240,29 @@ function activeTaskCount(ctx) {
   if (!ctx.taskQueue) return 0;
   let count = 0;
   for (const task of ctx.taskQueue.values()) {
-    if (!ctx._isTerminalTaskStatus(task.status)) count++;
+    if (!ctx._isTerminalTaskStatus(task.status) || PERSISTENCE_FLAGS.some(flag=>Boolean(task[flag]))) count++;
   }
   return count;
 }
 
 function refreshMetricsGauges(ctx) {
+  const collector = ctx.metricsCollector || globalMetrics;
   const activeTasks = activeTaskCount(ctx);
-  globalMetrics.setActiveSessions(ctx.sessions?.size || 0);
-  globalMetrics.setActiveTasks(activeTasks);
-  globalMetrics.setCdpConnection(
+  let activeBatches = 0;
+  for (const batch of ctx.batchTasks?.values() || []) {
+    if (batch.status === 'running' || batch.terminalPersistencePending) activeBatches++;
+  }
+  collector.setActiveSessions(ctx.sessions?.size || 0);
+  collector.setActiveTasks(activeTasks);
+  collector.setCdpConnection(
     ctx.client && ctx.client.isConnected ? 'connected' : 'disconnected'
   );
-  globalMetrics.setQueueSize('tasks', activeTasks);
-  globalMetrics.setQueueSize('batches', ctx.batchTasks?.size || 0);
+  collector.setQueueSize('tasks',activeTasks);
+  collector.setQueueSize('batches',activeBatches);
 }
 
-function measureChunkByteLength(chunk, encoding) {
-  if (typeof chunk === 'string') {
-    return Buffer.byteLength(chunk, typeof encoding === 'string' ? encoding : 'utf8');
-  }
-  if (Buffer.isBuffer(chunk) || ArrayBuffer.isView(chunk)) {
-    return chunk.byteLength;
-  }
-  return 0;
-}
-
-function instrumentResponseForMetrics(req, res) {
-  if (res.__metricsInstrumented) return;
-  res.__metricsInstrumented = true;
-  let recorded = false;
-  let responseSize = 0;
-  const finish = (statusCode) => {
-    if (recorded) return;
-    recorded = true;
-    try {
-      globalMetrics.recordHttpRequest(
-        req.method,
-        req._metricsRoute || '/unmatched',
-        statusCode,
-        Date.now() - (req._requestStart || Date.now()),
-        req._requestBodyBytes ?? (parseInt(req?.headers?.['content-length'] || '0', 10) || 0),
-        responseSize
-      );
-    } catch (err) {
-      console.error('[Metrics] recordHttpRequest failed:', err.message);
-    }
-  };
-  if (typeof res.write === 'function') {
-    const originalWrite = res.write.bind(res);
-    res.write = (...args) => {
-      responseSize += measureChunkByteLength(args[0], args[1]);
-      return originalWrite(...args);
-    };
-  }
-  const originalEnd = res.end.bind(res);
-  res.end = (...args) => {
-    if (!recorded) responseSize += measureChunkByteLength(args[0], args[1]);
-    finish(res.statusCode || 200);
-    return originalEnd(...args);
-  };
-  res.once?.('close', () => finish(res.writableFinished ? (res.statusCode || 200) : 499));
+function instrumentResponseForMetrics(req, res, collector = globalMetrics, options) {
+  instrumentHttpResponse(req,res,collector,options);
 }
 
 function resolveRequestId(req) {

@@ -20,6 +20,7 @@ const { errorToHttpStatus, errorToBody } = require('./error-mapping');
 const { ConfigManager, ConfigTransactionError } = require('../shared/config-manager');
 const { getGlobalStore, getGlobalStorePersistencePath } = require('../shared/task-history');
 const { TaskEventStore, defaultPersistencePath: defaultEventPath } = require('../shared/task-event-store');
+const { globalMetrics } = require('../shared/metrics');
 const requestContext = require('../shared/request-context');
 const { WebSocketHandler } = require('./websocket-handler');
 const { CDPHealthWatcher } = require('../cdp/health-watcher');
@@ -117,6 +118,7 @@ class Gateway {
     }
     this.taskHistoryStore = options.taskHistoryStore || getGlobalStore();
     this.taskEventStore = options.taskEventStore || new TaskEventStore();
+    this.metricsCollector = options.metricsCollector || globalMetrics;
     this.auditLogger = options.auditLogger || new AuditLogger();
     this.completionSignal =
       options.completionSignal ||
@@ -224,6 +226,13 @@ class Gateway {
     );
     this._configChangedListener = (data) => this._applyConfigChanges(data.changes, data.config);
     this.configManager.on('configChanged', this._configChangedListener);
+    // Only inspect measured duration from this task's existing record. No
+    // outcome observation owns task state, event delivery, or native work.
+    try {
+      this._detachMetricsObserver = this.metricsCollector.observeTaskEvents?.(this.taskEventStore,event=>
+        this.taskQueue.get(event.taskId)?.result?.elapsedMs ??
+        this.taskHistoryStore.getTask?.(event.taskId)?.result?.elapsedMs);
+    } catch { /* metrics are optional */ }
   }
 
   _applyConfigChanges(changes, config) { return gatewayLifecycle.applyGatewayConfigChanges(this, changes, config); }
@@ -471,7 +480,7 @@ class Gateway {
       } catch {
         /* res may already be destroyed; ignore */
       }
-      httpGuards.instrumentResponseForMetrics(req, res);
+      httpGuards.instrumentResponseForMetrics(req, res, this.metricsCollector);
       return await requestContext.run({ requestId }, () => this._handleRequestImpl(req, res));
     } finally {
       finishAuditRequest(req);

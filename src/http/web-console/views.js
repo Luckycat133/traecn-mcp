@@ -15,7 +15,7 @@
   function createTraecnConsoleViews(State, Transport) {
     'use strict';
 
-    const { basename, compactTaskMessage, formattedTime, taskStatusLabel } =
+    const { basename, compactTaskMessage, formattedTime, taskStatusLabel, describeMetrics } =
       Transport;
 
     const CONSOLE_REF_IDS = Object.freeze([
@@ -482,10 +482,6 @@
           ['Attention tasks', State.selectAttentionTasks(this.state).length],
           ['Client diagnostics', this.state.ui.diagnostics.length],
         ]);
-        const metricCount =
-          this.catalog.metrics && typeof this.catalog.metrics === 'object'
-            ? Object.keys(this.catalog.metrics).length
-            : 0;
         const openapiPaths = this.catalog.openapi?.paths
           ? Object.keys(this.catalog.openapi.paths).length
           : 0;
@@ -494,7 +490,7 @@
             ? Object.keys(this.catalog.configDiff).length
             : 0;
         this.refs['metrics-diagnostics'].textContent =
-          `Metrics：${metricCount} 个顶层字段 · OpenAPI：${openapiPaths} 条路径 · Config diff：${diffCount} 个顶层字段。敏感值不会呈现在此面板。`;
+          `${describeMetrics(this.catalog.metrics)} · OpenAPI：${openapiPaths} 条路径 · Config diff：${diffCount} 个顶层字段。仅显示汇总指标。`;
       },
     };
 

@@ -1351,6 +1351,44 @@ test('unrelated task updates do not rebuild the opened archive row DOM',()=>{
   assert.strictEqual(list.children[0],first);
 });
 
+
+function metricsPanel(payload){
+  const {controller}=controllerDouble(()=>response(200,{}));
+  controller.renderDefinitionList=()=>{};
+  Object.assign(controller.refs,{'metrics-diagnostics':{},'runtime-diagnostics':{},'durability-diagnostics':{}});
+  controller.catalog.metrics=payload;
+  controller.renderDiagnostics();
+  return controller.refs['metrics-diagnostics'].textContent;
+}
+test('metrics diagnostics shows measured aggregate values rather than a field count',()=>{
+  const copy=metricsPanel({enabled:true,httpRequests:{a:2,b:1},httpDuration:{count:3,sum:60},
+    errorsTotal:{'type="http"':1},activeTasks:2,activeSessions:0,queueSize:{'type="batches"':1},tasksTotal:{'status="success"':4},uptime:1.25});
+  assert.match(copy,/HTTP 请求 3/);
+  assert.match(copy,/HTTP 错误 1/);
+  assert.match(copy,/平均耗时 20 ms/);
+  assert.match(copy,/活跃任务 2/);
+  assert.match(copy,/活跃会话 0/);
+  assert.match(copy,/活跃批次 1/);
+  assert.match(copy,/终态事件 4/);
+  assert.match(copy,/运行 1\.25 s/);
+});
+test('missing and disabled metric snapshots are not displayed as zero measurements',()=>{
+  assert.match(metricsPanel(null),/Metrics：未加载/);
+  assert.match(metricsPanel({enabled:false,activeTasks:0}),/Metrics：已停用/);
+  const zero=metricsPanel({enabled:true,httpRequests:{},httpDuration:{count:0,sum:0},errorsTotal:{},activeTasks:0});
+  assert.match(zero,/HTTP 请求 0/);
+  assert.match(zero,/平均耗时 未知/);
+  assert.match(zero,/活跃任务 0/);
+  assert.match(zero,/活跃会话 未知/);
+});
+test('invalid metric series and durations stay unknown instead of concatenating or reporting NaN',()=>{
+  const copy=metricsPanel({httpRequests:{a:1,b:'2'},httpDuration:{count:2,sum:NaN},activeTasks:-1,uptime:Infinity});
+  assert.match(copy,/HTTP 请求 未知/);
+  assert.match(copy,/平均耗时 未知/);
+  assert.match(copy,/活跃任务 未知/);
+  assert.doesNotMatch(copy,/NaN|Infinity/);
+});
+
 (async () => {
   await pendingAsyncTests();
   summary();

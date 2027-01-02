@@ -400,3 +400,41 @@ specific display-only outcome when the latest matching terminal step proves it
 zero duration, distinguish unknown measurements and retain recorded text and
 replay steps verbatim. The cursor and summary do not change the archive schema,
 persistence, retention, execution status, or authorization.
+
+### Gateway metrics and diagnostics
+
+The metrics collector is an observer, never a task or transport owner.
+Prometheus and JSON metrics use the same accepted finite numeric samples.
+Durations are measured with a monotonic clock; uptime is refreshed on each
+scrape rather than by a background timer. Histograms use sorted, unique finite
+bucket bounds and a cumulative overflow bucket. The percentile helper returns a
+bucket upper bound (including `Infinity` for overflow), never an average
+substituted for an unobserved tail.
+
+Gateway HTTP metrics record one outcome on response `finish`, or 499 if the
+connection closes before finishing. Instrumentation does not change callbacks,
+requested status, or error handling. It uses the matched route template;
+existing dynamic session/task `:id` labels are preserved, while static routes
+remain distinct. Requests without a matched template use the existing
+unmatched label. Positive body-size samples measure bytes observed by the
+request parser (or a fully read declared body) and bytes handed to the HTTP
+response, not advertised unread lengths, suppressed HEAD/no-content bodies, or
+a guarantee that the remote peer received the bytes. Zero measured latency is
+valid; an unavailable or invalid measurement is not a zero sample.
+
+Terminal task counters count newly committed, consistent terminal receipts in
+this process, not a reconstruction from retained history. The read-only commit
+observer cannot turn a pending event into a sample and never receives task
+prompt/result text; recorded execution duration is sampled only when the
+existing task result provides a finite nonnegative measurement. Startup does
+not replay old archive entries, and shutdown detaches the observer. Metrics
+reset clears observations while preserving current gauges; active batches
+exclude retained terminal groups, and unsettled terminal task projections
+remain active until their persistence is confirmed.
+
+Both existing scrape endpoints retain their routes, authorization and rate
+limits. JSON adds matching request/response-size and task-duration summaries
+plus an explicit collection-enabled flag. The Advanced console displays
+aggregate measured requests, errors, average latency, active tasks and batches,
+terminal receipts and uptime, with unknown or disabled states identified
+explicitly rather than inferred from an object field count.

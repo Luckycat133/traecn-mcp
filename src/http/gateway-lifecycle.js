@@ -149,6 +149,8 @@ async function gracefulShutdownGateway(gateway, httpShutdownGraceMs) {
   (async () => {
     console.log('[Gateway] Starting graceful shutdown...');
 
+    try { gateway._detachMetricsObserver?.(); } catch { /* metrics are optional */ }
+    gateway._detachMetricsObserver = null;
     try {
       gateway._stopBackgroundPolling?.();
       gateway.taskQueueService?.batchExecutor?.abortCallbacks?.();

@@ -277,6 +277,39 @@
       return `${(value / 1000).toFixed(2)} s`;
     }
 
+    function describeMetrics(metrics) {
+      if (!metrics || typeof metrics !== 'object' || Array.isArray(metrics)) return 'Metrics：未加载';
+      if (metrics.enabled === false) return 'Metrics：已停用';
+      const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
+      const countMap = value => {
+        if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+        let result = 0;
+        for (const sample of Object.values(value)) {
+          if (count(sample) === null || !Number.isSafeInteger(result+sample)) return null;
+          result += sample;
+        }
+        return result;
+      };
+      const readSeries = (map,key) => countMap(map) === null ? null : count(map[key] ?? 0);
+      const sampleCount = count(metrics.httpDuration?.count);
+      const sampleSum = metrics.httpDuration?.sum;
+      const average = sampleCount > 0 && Number.isFinite(sampleSum) && sampleSum >= 0
+        ? Math.round(sampleSum/sampleCount*100)/100 : null;
+      const uptime = Number.isFinite(metrics.uptime) && metrics.uptime >= 0 ? metrics.uptime*1000 : null;
+      const show = value => value ?? '未知';
+      return [
+        'Metrics：HTTP 请求 '+show(countMap(metrics.httpRequests)),
+        'HTTP 错误 '+show(readSeries(metrics.errorsTotal,'type="http"')),
+        '平均耗时 '+formattedDuration(average),
+        '活跃任务 '+show(count(metrics.activeTasks)),
+        '活跃会话 '+show(count(metrics.activeSessions)),
+        '活跃批次 '+show(readSeries(metrics.queueSize,'type="batches"')),
+        '终态事件 '+show(countMap(metrics.tasksTotal)),
+        '运行 '+formattedDuration(uptime),
+        '更新时间 '+formattedTime(metrics.timestamp),
+      ].join(' · ');
+    }
+
     function basename(pathValue) {
       const normalized = safeText(pathValue, '').replace(/\/+$/, '');
       return normalized.split('/').pop() || '未选择';
@@ -301,6 +334,7 @@
       encodeUtf8Base64Url,
       formattedTime,
       formattedDuration,
+      describeMetrics,
       listFromModels,
       reconnectDelay,
       safeErrorMessage,
